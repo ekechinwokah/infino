@@ -2446,17 +2446,13 @@ impl SuperfileBuilder {
     /// Index FTS text columns from `batch` starting at `self.next_local_doc_id`.
     /// Null cells index as empty strings so doc_lengths stay aligned with Parquet.
     fn index_fts_batch(&mut self, batch: &RecordBatch, n_rows: u32) -> Result<(), BuildError> {
-        let Some(fb) = self.fts_builder.as_mut() else {
-            return Ok(());
-        };
-        debug_assert_eq!(n_rows as usize, batch.num_rows());
-        index_fts_rows(fb, &self.fts_col_idxs, batch, self.next_local_doc_id)?;
-        index_omitted_as_null(
-            fb,
+        index_fts_batch_at(
+            &mut self.fts_builder,
             &self.opts,
             &self.fts_col_idxs,
-            self.next_local_doc_id,
+            batch,
             n_rows,
+            self.next_local_doc_id,
         )
     }
 
@@ -4753,10 +4749,21 @@ impl SuperfileBuilder {
         for batch in batches {
             let batch = batch.map_err(|_| BuildError::BatchReadError)?;
             // The body leaves out the full-text columns null in every row
-            // (`BuilderOptions::body_omits`); they are indexed as nulls.
-            let batch = shaped_like(&batch, &self.opts.schema)?;
+            // (`BuilderOptions::body_omits`), and a sparse body leaves out
+            // most other columns too. Only the full-text columns are read
+            // here, so shape just those: a null buffer for every other
+            // column would be allocated and dropped per batch for nothing.
+            let (batch, fts_col_idxs) =
+                shaped_fts_columns(&batch, &self.opts.schema, &self.fts_col_idxs)?;
             let n_rows = u32::try_from(batch.num_rows()).map_err(|_| BuildError::BatchReadError)?;
-            self.index_fts_batch(&batch, n_rows)?;
+            index_fts_batch_at(
+                &mut self.fts_builder,
+                &self.opts,
+                &fts_col_idxs,
+                &batch,
+                n_rows,
+                self.next_local_doc_id,
+            )?;
             self.next_local_doc_id += n_rows;
         }
         self.next_local_doc_id = start;
@@ -5341,6 +5348,27 @@ fn index_list_rows<'a, O: OffsetSizeTrait, S: StringArrayType<'a>>(
     Ok(())
 }
 
+/// Index one batch's full-text columns into `fts_builder`, the rows
+/// taking document ids from `first_doc` on. `fts_col_idxs` is where each
+/// full-text column sits in `batch`'s schema, parallel to
+/// `opts.fts_columns`; one it does not carry (`None`) is recorded as an
+/// empty document of every row when the body leaves the column out.
+fn index_fts_batch_at(
+    fts_builder: &mut Option<FtsBuilder>,
+    opts: &BuilderOptions,
+    fts_col_idxs: &[Option<usize>],
+    batch: &RecordBatch,
+    n_rows: u32,
+    first_doc: u32,
+) -> Result<(), BuildError> {
+    let Some(fb) = fts_builder.as_mut() else {
+        return Ok(());
+    };
+    debug_assert_eq!(n_rows as usize, batch.num_rows());
+    index_fts_rows(fb, fts_col_idxs, batch, first_doc)?;
+    index_omitted_as_null(fb, opts, fts_col_idxs, first_doc, n_rows)
+}
+
 /// Record `n_rows` rows from `first_doc` on as empty documents of each
 /// full-text column the rows do not carry because the body leaves it out
 /// ([`BuilderOptions::body_omits`]): it is null in every one of them.
@@ -5364,24 +5392,43 @@ fn index_omitted_as_null(
     Ok(())
 }
 
-/// `batch`'s columns in `schema`'s order, by name; a nullable column it
-/// lacks is null.
-fn shaped_like(batch: &RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch, BuildError> {
-    let columns = schema
-        .fields()
-        .iter()
-        .map(|f| match batch.column_by_name(f.name()) {
-            Some(column) => Ok(Arc::clone(column)),
-            None if f.is_nullable() => Ok(new_null_array(f.data_type(), batch.num_rows())),
-            None => Err(BuildError::BatchReadError),
-        })
-        .collect::<Result<Vec<ArrayRef>, BuildError>>()?;
-    RecordBatch::try_new_with_options(
-        Arc::clone(schema),
+/// `batch`'s full-text columns in `schema`'s order, by name, and where
+/// each one sits in the returned batch. A nullable column the batch lacks
+/// is null; a required one it lacks is an error. Only the columns
+/// `fts_col_idxs` selects are materialised — the rest of `schema` is not
+/// read, so a wide, sparse batch costs nothing for the columns it leaves
+/// out.
+fn shaped_fts_columns(
+    batch: &RecordBatch,
+    schema: &Arc<Schema>,
+    fts_col_idxs: &[Option<usize>],
+) -> Result<(RecordBatch, Vec<Option<usize>>), BuildError> {
+    let mut fields: Vec<Arc<Field>> = Vec::with_capacity(fts_col_idxs.len());
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(fts_col_idxs.len());
+    let mut shaped_idxs = Vec::with_capacity(fts_col_idxs.len());
+    for idx in fts_col_idxs {
+        let Some(idx) = *idx else {
+            shaped_idxs.push(None);
+            continue;
+        };
+        let field = schema.field(idx);
+        let column = match batch.column_by_name(field.name()) {
+            Some(column) => Arc::clone(column),
+            None if field.is_nullable() => new_null_array(field.data_type(), batch.num_rows()),
+            None => return Err(BuildError::BatchReadError),
+        };
+        shaped_idxs.push(Some(columns.len()));
+        fields.push(Arc::clone(&schema.fields()[idx]));
+        columns.push(column);
+    }
+    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let batch = RecordBatch::try_new_with_options(
+        schema,
         columns,
         &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )
-    .map_err(|_| BuildError::BatchReadError)
+    .map_err(|_| BuildError::BatchReadError)?;
+    Ok((batch, shaped_idxs))
 }
 
 /// Whether a column of `data_type` can carry the full-text index `config`
@@ -10356,6 +10403,53 @@ mod tests {
             .expect("merged vectors");
         assert_eq!(got, want, "every row keeps its own vector across batches");
         assert_large_payload_merged(merged, stats);
+    }
+
+    /// Reindex's re-analysis shapes only the full-text columns: a sparse
+    /// body's other columns are never materialised, and a full-text column
+    /// it lacks is null (or an error when it may not be null).
+    #[test]
+    fn reanalyze_shapes_only_the_full_text_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("doc_id", DataType::Decimal128(38, 0), false),
+            Field::new("title", DataType::LargeUtf8, true),
+            Field::new("notes", DataType::LargeUtf8, true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "title",
+                DataType::LargeUtf8,
+                true,
+            )])),
+            vec![Arc::new(LargeStringArray::from(vec![Some("hello"), None]))],
+        )
+        .expect("batch");
+
+        // title at 1, notes at 2; the third full-text column has no index
+        // in the builder's schema (it is unstored, its postings carried).
+        let (shaped, idxs) =
+            shaped_fts_columns(&batch, &schema, &[Some(1), Some(2), None]).expect("shape");
+        assert_eq!(idxs, vec![Some(0), Some(1), None]);
+        assert_eq!(shaped.num_rows(), 2);
+        assert_eq!(shaped.num_columns(), 2, "only the full-text columns");
+        assert_eq!(shaped.schema().field(0).name(), "title");
+        assert_eq!(shaped.schema().field(1).name(), "notes");
+        assert_eq!(
+            shaped.column(1).null_count(),
+            2,
+            "a missing nullable is null"
+        );
+        assert!(
+            shaped.schema().field_with_name("doc_id").is_err(),
+            "a column no full-text index reads is not materialised"
+        );
+
+        // A full-text column that may not be null cannot be absent.
+        assert!(matches!(
+            shaped_fts_columns(&batch, &schema, &[Some(3)]),
+            Err(BuildError::BatchReadError)
+        ));
     }
 
     /// Reindex's re-analysis over the same input: every row is indexed,
