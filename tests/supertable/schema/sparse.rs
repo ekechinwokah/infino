@@ -17,8 +17,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::prelude::{col, lit};
 use infino::{
-    CompactionSettings, Connection, FtsField, IndexSpec, Metric, OptimizeOptions, Supertable,
-    connect,
+    Analyzer, ColumnIndex, CompactionSettings, Connection, FieldPatch, FtsField, IndexSpec, Metric,
+    OptimizeOptions, SchemaPatch, Supertable, connect,
 };
 use tempfile::TempDir;
 
@@ -259,8 +259,7 @@ const INDEXED_WIDTH: usize = 200;
 /// the keyword analyzer.
 const TEXT_COLUMN: usize = 30;
 
-fn indexed_table(dir: &TempDir) -> (Connection, Supertable) {
-    let db = connect(dir.path().to_str().expect("utf8")).expect("connect");
+fn indexed_spec() -> IndexSpec {
     let mut spec = IndexSpec::new();
     for i in 0..INDEXED_WIDTH {
         let field = FtsField::new(column(i));
@@ -269,8 +268,31 @@ fn indexed_table(dir: &TempDir) -> (Connection, Supertable) {
             _ => field.analyzer("keyword"),
         });
     }
+    spec
+}
+
+fn indexed_table(dir: &TempDir) -> (Connection, Supertable) {
+    let db = connect(dir.path().to_str().expect("utf8")).expect("connect");
     let t = db
-        .create_table(TABLE, wide_schema(INDEXED_WIDTH), spec)
+        .create_table(TABLE, wide_schema(INDEXED_WIDTH), indexed_spec())
+        .expect("create");
+    (db, t)
+}
+
+/// The indexed sparse table with an IVF-mergeable vector column, so a merge
+/// re-encodes through `merge_rows_to` rather than the FTS carry path.
+fn indexed_vector_table(dir: &TempDir) -> (Connection, Supertable) {
+    let db = connect(dir.path().to_str().expect("utf8")).expect("connect");
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let mut fields = vec![Field::new(
+        EMBEDDING,
+        DataType::FixedSizeList(item, DIM as i32),
+        false,
+    )];
+    fields.extend((0..INDEXED_WIDTH).map(|i| Field::new(column(i), DataType::LargeUtf8, true)));
+    let spec = indexed_spec().vector(EMBEDDING, DIM, Metric::Cosine);
+    let t = db
+        .create_table(TABLE, Arc::new(Schema::new(fields)), spec)
         .expect("create");
     (db, t)
 }
@@ -338,8 +360,99 @@ fn a_write_leaves_out_the_indexed_columns_its_rows_do_not_fill() {
     .expect("compact");
     let stored = stored_columns(&t);
     assert_eq!(stored.len(), 1, "the two files merged");
-    assert_eq!(stored[0], HashSet::from([a, b, text]));
+    assert_eq!(
+        stored[0],
+        HashSet::from([a.clone(), b.clone(), text.clone()])
+    );
     assert_eq!(answers(&db), expected);
+}
+
+/// A merge that re-analyzes indexes the columns its inputs leave null in
+/// every row as empty documents too. The table gains an indexed column
+/// after its files are written, so compacting them must re-analyze: the
+/// merged file still stores only the columns the rows set, and a search and
+/// the null checks see every row.
+#[test]
+fn a_reanalyzing_merge_records_the_indexed_columns_its_rows_do_not_fill() {
+    let dir = TempDir::new().expect("tempdir");
+    let (db, t) = indexed_vector_table(&dir);
+    let schema = t.schema();
+    let (a, b, text) = (column(10), column(20), column(TEXT_COLUMN));
+    t.append(&vector_rows_setting(&schema, &[10, TEXT_COLUMN], "a"), None)
+        .expect("append a");
+    t.append(&vector_rows_setting(&schema, &[20], "b"), None)
+        .expect("append b");
+
+    let late = column(INDEXED_WIDTH);
+    db.apply_schema(
+        TABLE,
+        &SchemaPatch::new(vec![
+            FieldPatch::named(&late)
+                .with_type(DataType::LargeUtf8)
+                .with_index(ColumnIndex::fts(Analyzer::Keyword)),
+        ]),
+        None,
+    )
+    .expect("add an indexed column");
+    let t = db.open_table(TABLE).expect("open the widened table");
+
+    t.optimize(&OptimizeOptions::compact(CompactionSettings {
+        target_superfile_size_mb: COMPACT_TARGET_MB,
+        min_fill_percent: COMPACT_MIN_FILL_PERCENT,
+        min_superfiles_for_merge: 2,
+        ..CompactionSettings::default()
+    }))
+    .expect("compact");
+
+    let stored = stored_columns(&t);
+    assert_eq!(stored.len(), 1, "the two files merged");
+    assert_eq!(
+        stored[0],
+        HashSet::from([a.clone(), b.clone(), text.clone()])
+    );
+
+    let reader = t.local_handle().reader().expect("reader");
+    let entries = reader.manifest().get_all_superfiles();
+    assert_eq!(entries.len(), 1, "the two files merged");
+    let file = reader
+        .open_superfile(&entries[0])
+        .expect("open merged superfile");
+    assert!(file.vec().is_some(), "the merge kept the vector index");
+    let fts = file.fts().expect("merged full-text index");
+    for column in [column(5), late.clone()] {
+        assert_eq!(
+            fts.column_doc_lengths(&column).expect("stored doc lengths"),
+            vec![0; 2 * ROWS],
+            "{column} counts every row as an empty document"
+        );
+    }
+
+    let rows = ROWS as i64;
+    assert_eq!(
+        [
+            count(
+                &db,
+                &format!("SELECT count(*) FROM {TABLE} WHERE {a} IS NULL")
+            ),
+            count(
+                &db,
+                &format!("SELECT count(*) FROM {TABLE} WHERE {b} IS NULL")
+            ),
+            count(
+                &db,
+                &format!("SELECT count(*) FROM {TABLE} WHERE {late} IS NULL")
+            ),
+            count(
+                &db,
+                &format!("SELECT count(*) FROM bm25_search('{TABLE}', '{text}', 'a', 1000)")
+            ),
+            count(
+                &db,
+                &format!("SELECT count(*) FROM bm25_search('{TABLE}', '{late}', 'x', 1000)")
+            ),
+        ],
+        [rows, rows, 2 * rows, rows, 0]
+    );
 }
 
 /// What a write costs per superfile follows the columns it sets, not how
