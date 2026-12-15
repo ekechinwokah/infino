@@ -86,7 +86,6 @@ enum Diagnostic {
     HybridOptimize,
     StatsDeletes,
     FtsFields,
-    Analyzers,
 }
 
 impl Diagnostic {
@@ -109,7 +108,6 @@ impl Diagnostic {
             Diagnostic::HybridOptimize => "hybrid-optimize",
             Diagnostic::StatsDeletes => "stats-deletes",
             Diagnostic::FtsFields => "fts-fields",
-            Diagnostic::Analyzers => "analyzers",
         }
     }
 
@@ -140,7 +138,6 @@ impl Diagnostic {
             Diagnostic::HybridOptimize => infino_bench_utils::hybrid_optimize::run(),
             Diagnostic::StatsDeletes => infino_bench_utils::stats_deletes::run(),
             Diagnostic::FtsFields => infino_bench_utils::fts_fields::run(),
-            Diagnostic::Analyzers => infino_bench_utils::analyzers::run(),
         }
     }
 }
@@ -491,7 +488,6 @@ fn parse_args() -> Selection {
             "hybrid-optimize" | "hybrid_optimize" => diagnostics.push(Diagnostic::HybridOptimize),
             "stats-deletes" | "stats_deletes" => diagnostics.push(Diagnostic::StatsDeletes),
             "fts-fields" | "fts_fields" => diagnostics.push(Diagnostic::FtsFields),
-            "analyzers" => diagnostics.push(Diagnostic::Analyzers),
             "diagnostic" | "diagnostics" => want_diagnostics = true,
             other => match other.split_once('=') {
                 Some(("corpus", spec)) => corpus_spec = Some(spec.to_string()),

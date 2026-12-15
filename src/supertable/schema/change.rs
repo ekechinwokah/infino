@@ -635,7 +635,6 @@ impl TableSchema {
             return None;
         }
         next.schema_id += 1;
-        next.reindex();
         Some(next)
     }
 

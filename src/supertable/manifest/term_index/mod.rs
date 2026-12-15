@@ -40,7 +40,6 @@ mod level_head_build_tests;
 pub(crate) mod tier;
 
 use std::{
-    cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, fs,
@@ -80,7 +79,6 @@ pub(crate) use tier::{BLOCK_ENTRIES, ColumnScoring, TierChunkRef, TierDirectory,
 use tokio::{
     fs as async_fs,
     io::AsyncWriteExt,
-    join,
     runtime::Handle,
     select,
     sync::{
@@ -100,11 +98,7 @@ use crate::{
     storage::{StorageError, StorageProvider, permission_denied_in_chain},
     superfile::{
         FtsError,
-        fts::{
-            bm25::BOUND_ROUNDING_SLACK,
-            fuzzy_term::{FuzzyTerm, FuzzyWalker},
-            reader::BoolMode,
-        },
+        fts::{bm25::BOUND_ROUNDING_SLACK, reader::BoolMode},
         lazy_source::RangeCoalescePlan,
     },
     supertable::{
@@ -199,33 +193,6 @@ const SMALL_SLICE_BYTES: u64 = 256 * 1024;
 /// ([`TierChunks`]), at about 100 bytes each, so about 6 MiB per set when
 /// full.
 const READ_WHOLE_SLICES: usize = 1 << 16;
-
-/// Most bytes of slice block indexes [`TermIndex::preload_block_indexes`] reads at open: an
-/// eighth of the resident budget they are kept under, so a table whose indexes are larger than
-/// that leaves them to the lookups that need them rather than crowd out what the lookups keep.
-const PRELOADED_INDEX_MAX_BYTES: u64 = (RESIDENT_SLICE_BUDGET_BYTES / 8) as u64;
-
-/// Most slices whose block indexes [`TermIndex::preload_block_indexes`] reads at open: one round of
-/// [`SLICE_REQUESTS_AT_ONCE`] reads. A table with more leaves them to the lookups that need them,
-/// as one with more bytes of them does, so an open costs at most one round of reads however many
-/// slices the table has, and a query reads only the slices its terms fall in.
-const PRELOADED_INDEX_MAX_SLICES: usize = SLICE_REQUESTS_AT_ONCE;
-
-/// Most bytes of a term's head one read takes: the level a query asks for
-/// and the levels stored after it, while they all fit. Levels grow eightfold,
-/// so this holds the first four of a common term's head (about 110 KiB) and
-/// spares a query reading down to them three round trips; a deeper level is
-/// read on its own when a query reaches it.
-const HEAD_LEVELS_READ_BYTES: u64 = 128 * 1024;
-
-/// Largest span of runs a lookup reads beside the dictionary block that
-/// holds them, rather than after it. A block's terms' runs of a few hundred
-/// bytes each span a few tens of KiB, which one request reads in about the
-/// time of its first byte. The span is read before the lookup knows whether
-/// its term is in the block, and whole though it wants one run, so this also
-/// bounds what a lookup reads for nothing; a block holding a long run is read
-/// first, and the term's run alone after it.
-const BLOCK_RUNS_READ_MAX_BYTES: u64 = 64 * 1024;
 
 /// Largest gap between two pieces of a slice that one read spans. Reading
 /// 256 KiB more costs less than the first byte of another request, so
@@ -518,13 +485,6 @@ pub(crate) struct TierChunks {
     /// Block indexes being read for the first time, one read per slice shared
     /// the same way.
     index_reads: SharedReads<IndexRead>,
-    /// Slices whose block index an open read before any lookup did
-    /// ([`TermIndex::preload_block_indexes`]), until a lookup through it has
-    /// finished. Such an index is resident without the slice having been asked
-    /// for, so the lookups through it until then count as first reads, not
-    /// reuses: promotion reads a slice whole only once lookups come back to it.
-    /// As many as [`READ_WHOLE_SLICES`], like the sets above.
-    preloaded: Resident<ContentHash, ()>,
 }
 
 impl TierChunks {
@@ -684,21 +644,6 @@ impl SliceSpan {
             len: (slice.len > 0).then_some(slice.len),
             index_end: (slice.index_end > 0).then_some(slice.index_end),
         }
-    }
-}
-
-/// The term of index key `key`, past its column's `head` bytes; `None` for
-/// a key that is not UTF-8 there.
-fn term_of(key: &[u8], head: usize) -> Option<&str> {
-    key.get(head..).and_then(|term| str::from_utf8(term).ok())
-}
-
-/// The longest whole-character start of `bytes`: a shared prefix of keys
-/// can end inside a character.
-fn utf8_prefix(bytes: &[u8]) -> &str {
-    match str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
     }
 }
 
@@ -869,7 +814,6 @@ fn tier_chunk_cache(budget: usize) -> TierChunkCache {
         unpromotable: Resident::new(READ_WHOLE_SLICES, |_| 1),
         disk_reads: HashMap::new(),
         index_reads: HashMap::new(),
-        preloaded: Resident::new(READ_WHOLE_SLICES, |_| 1),
     }))
 }
 
@@ -3155,12 +3099,6 @@ pub(crate) struct TermIndex {
     runs: std::sync::Mutex<Resident<Vec<u8>, Arc<Vec<SliceRun>>>>,
     /// Checked slices up to this size are read whole; see [`SMALL_SLICE_BYTES`].
     small_slice_bytes: u64,
-    /// Most block-index bytes an open reads ahead; see [`PRELOADED_INDEX_MAX_BYTES`].
-    preload_max_bytes: u64,
-    /// Most slices whose block indexes an open reads ahead; see [`PRELOADED_INDEX_MAX_SLICES`].
-    preload_max_slices: usize,
-    /// Largest span of runs read beside its block; see [`BLOCK_RUNS_READ_MAX_BYTES`].
-    block_runs_max_bytes: u64,
     /// Which slices read by range are read whole in the background.
     promote: Promote,
     /// Bytes of each batched lookup's [`FetchBudget`].
@@ -3170,12 +3108,6 @@ pub(crate) struct TermIndex {
     requests_at_once: usize,
 }
 
-/// The first tick a use of a [`Resident`] entry takes. Entries taken in
-/// ahead of any use ([`Resident::insert_unused`]) count up from 0 below it, so
-/// every one of them is older than every entry used, and the first taken in is
-/// the oldest of them.
-const RESIDENT_FIRST_USE_TICK: u64 = 1 << 62;
-
 /// A bounded resident set, least recently used first out: `weigh` gives
 /// each value's cost against `budget`, and a read refreshes recency, so a
 /// burst that cycles through more than fits keeps what it keeps touching.
@@ -3183,8 +3115,6 @@ pub(crate) struct Resident<K, V> {
     map: HashMap<K, (V, u64)>,
     by_use: std::collections::BTreeMap<u64, K>,
     tick: u64,
-    /// The tick the next entry taken in ahead of any use takes.
-    unused_tick: u64,
     total: usize,
     budget: usize,
     weigh: fn(&V) -> usize,
@@ -3195,8 +3125,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Resident<K, V> {
         Self {
             map: HashMap::new(),
             by_use: std::collections::BTreeMap::new(),
-            tick: RESIDENT_FIRST_USE_TICK,
-            unused_tick: 0,
+            tick: 0,
             total: 0,
             budget,
             weigh,
@@ -3267,41 +3196,6 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Resident<K, V> {
         self.map.insert(key, (value, self.tick));
         evicted
     }
-
-    /// Insert `value` for `key`, unless resident, as an entry no read has used
-    /// yet: older than every used entry, so the first to go, and never pushing
-    /// one of those out. It evicts only other unused entries to fit, the
-    /// oldest first, and is left out, evicting nothing, when they cannot make
-    /// room. A read of it ([`Self::get`]) makes it used. Returns the evicted
-    /// values.
-    fn insert_unused(&mut self, key: K, value: V) -> Vec<V> {
-        let mut evicted = Vec::new();
-        if self.map.contains_key(&key) || self.unused_tick == RESIDENT_FIRST_USE_TICK {
-            return evicted;
-        }
-        let weight = (self.weigh)(&value);
-        // The oldest unused entries that make room, before any is evicted.
-        let mut room = self.room();
-        let mut out = Vec::new();
-        for (_, old) in self.by_use.range(..RESIDENT_FIRST_USE_TICK) {
-            if room >= weight {
-                break;
-            }
-            room += self.weight_of(old);
-            out.push(old.clone());
-        }
-        if room < weight {
-            return evicted;
-        }
-        for old in out {
-            evicted.extend(self.remove(&old));
-        }
-        self.total += weight;
-        self.by_use.insert(self.unused_tick, key.clone());
-        self.map.insert(key, (value, self.unused_tick));
-        self.unused_tick += 1;
-        evicted
-    }
 }
 
 /// Whether the term index can answer `leaf`: a non-empty term list or a
@@ -3320,38 +3214,6 @@ fn routable(leaf: &PruneLeaf, snapshot: &ManifestSnapshot) -> bool {
             .all(|branch| branch.iter().any(|leaf| routable(leaf, snapshot))),
         _ => false,
     }
-}
-
-/// A routable term leaf's column, terms and mode; `None` for any other leaf.
-fn term_leaf<'a>(
-    leaf: &'a PruneLeaf,
-    snapshot: &ManifestSnapshot,
-) -> Option<(FieldId, &'a [String], BoolMode)> {
-    match leaf {
-        PruneLeaf::TermPresence {
-            column,
-            terms,
-            mode,
-        } if !terms.is_empty() => Some((snapshot.field_id(column)?, terms, *mode)),
-        _ => None,
-    }
-}
-
-/// `sets` joined under `mode`: their union for `Or`, their intersection
-/// for `And`. Empty when there are no sets.
-fn combine<'a>(sets: impl IntoIterator<Item = &'a HashSet<Uuid>>, mode: BoolMode) -> HashSet<Uuid> {
-    let mut sets = sets.into_iter();
-    let Some(first) = sets.next() else {
-        return HashSet::new();
-    };
-    let mut out = first.clone();
-    for set in sets {
-        match mode {
-            BoolMode::Or => out.extend(set),
-            BoolMode::And => out.retain(|id| set.contains(id)),
-        }
-    }
-    out
 }
 
 impl TermIndex {
@@ -3378,9 +3240,6 @@ impl TermIndex {
             tier_chunks: new_tier_chunk_cache(),
             runs: std::sync::Mutex::new(Resident::new(RESIDENT_RUNS, |_| 1)),
             small_slice_bytes: SMALL_SLICE_BYTES,
-            preload_max_bytes: PRELOADED_INDEX_MAX_BYTES,
-            preload_max_slices: PRELOADED_INDEX_MAX_SLICES,
-            block_runs_max_bytes: BLOCK_RUNS_READ_MAX_BYTES,
             promote,
             fetch_budget_bytes: SLICE_FETCH_BUDGET_BYTES,
             requests_at_once: SLICE_REQUESTS_AT_ONCE,
@@ -3391,30 +3250,6 @@ impl TermIndex {
     /// request; see [`SMALL_SLICE_BYTES`].
     fn is_small(&self, len: Option<u64>) -> bool {
         len.is_some_and(|len| len <= self.small_slice_bytes)
-    }
-
-    /// This index reading spans of runs of at most `bytes` beside their
-    /// blocks, so a test can put a block's runs over the limit.
-    #[cfg(test)]
-    fn with_block_runs_max_bytes(mut self, bytes: u64) -> Self {
-        self.block_runs_max_bytes = bytes;
-        self
-    }
-
-    /// This index reading at most `bytes` of block indexes at open, so a test
-    /// can put a table's indexes over the limit.
-    #[cfg(test)]
-    fn with_preload_max_bytes(mut self, bytes: u64) -> Self {
-        self.preload_max_bytes = bytes;
-        self
-    }
-
-    /// This index reading the block indexes of at most `slices` slices at open, so a test can
-    /// put a table's slices over the limit.
-    #[cfg(test)]
-    fn with_preload_max_slices(mut self, slices: usize) -> Self {
-        self.preload_max_slices = slices;
-        self
     }
 
     /// This index reading checked slices up to `bytes` whole, so a test's
@@ -3523,27 +3358,13 @@ impl TermIndex {
             }
             // An `OR`: the union over branches of what each branch's routable
             // leaves all allow. Checked up front so an unroutable branch
-            // costs no index reads. The branches' terms are looked up first,
-            // all together, so an `OR` of many values (an `IN` list of
-            // multi-token ids) waits on one round of slice reads, not one
-            // round per value.
+            // costs no index reads.
             PruneLeaf::AnyOf(branches) if routable(leaf, snapshot) => {
-                let sets = self.branch_term_sets(branches, snapshot).await?;
                 let mut union = HashSet::new();
                 for branch in branches {
                     let mut kept: Option<HashSet<Uuid>> = None;
                     for leaf in branch {
-                        let routed = match term_leaf(leaf, snapshot) {
-                            Some((column, terms, mode)) => Some(combine(
-                                terms.iter().map(|term| {
-                                    sets.get(&column.term_key(term))
-                                        .expect("every branch term was looked up")
-                                }),
-                                mode,
-                            )),
-                            None => Box::pin(self.route_leaf(leaf, snapshot)).await?,
-                        };
-                        let Some(routed) = routed else {
+                        let Some(routed) = Box::pin(self.route_leaf(leaf, snapshot)).await? else {
                             continue;
                         };
                         match &mut kept {
@@ -3577,55 +3398,18 @@ impl TermIndex {
         terms: &[&str],
         mode: BoolMode,
     ) -> Result<HashSet<Uuid>, TermIndexError> {
-        Ok(combine(&self.term_sets(column, terms).await?, mode))
-    }
-
-    /// For each of `terms` in `column`, in order, the superfiles that hold
-    /// it. Ordinals that no longer resolve are skipped.
-    async fn term_sets(
-        &self,
-        column: FieldId,
-        terms: &[&str],
-    ) -> Result<Vec<HashSet<Uuid>>, TermIndexError> {
-        Ok(self
-            .runs_many(column, terms)
-            .await?
-            .iter()
-            .map(|runs| {
-                postings_of(runs)
-                    .filter_map(|p| self.superfile_id(p.superfile))
-                    .collect()
-            })
-            .collect())
-    }
-
-    /// The superfiles holding each term that the term leaves of `branches`
-    /// name, keyed by term key: one [`Self::runs_many`] per column, so the
-    /// slice reads of every branch go out together. Leaves nested inside a
-    /// branch's own `OR` are left to that `OR`.
-    async fn branch_term_sets(
-        &self,
-        branches: &[Vec<PruneLeaf>],
-        snapshot: &ManifestSnapshot,
-    ) -> Result<HashMap<Vec<u8>, HashSet<Uuid>>, TermIndexError> {
-        let mut by_column: BTreeMap<FieldId, BTreeSet<&str>> = BTreeMap::new();
-        for (column, terms, _) in branches
-            .iter()
-            .flatten()
-            .filter_map(|leaf| term_leaf(leaf, snapshot))
-        {
-            by_column
-                .entry(column)
-                .or_default()
-                .extend(terms.iter().map(String::as_str));
+        let mut out: Option<HashSet<Uuid>> = None;
+        for runs in self.runs_many(column, terms).await? {
+            let set: HashSet<Uuid> = postings_of(&runs)
+                .filter_map(|p| self.superfile_id(p.superfile))
+                .collect();
+            out = Some(match (out, mode) {
+                (None, _) => set,
+                (Some(acc), BoolMode::Or) => acc.union(&set).copied().collect(),
+                (Some(acc), BoolMode::And) => acc.intersection(&set).copied().collect(),
+            });
         }
-        let mut sets = HashMap::new();
-        for (column, terms) in by_column {
-            let terms: Vec<&str> = terms.into_iter().collect();
-            let found = self.term_sets(column, &terms).await?;
-            sets.extend(terms.iter().map(|term| column.term_key(term)).zip(found));
-        }
-        Ok(sets)
+        Ok(out.unwrap_or_default())
     }
 
     /// Per-superfile score ceilings for a query: for each entry, the sum
@@ -3785,11 +3569,6 @@ impl TermIndex {
             .filter(|id| self.is_indexed(id))
             .collect();
         let mut out: HashMap<Uuid, Vec<(String, u64, Location)>> = HashMap::new();
-        // No file to place a term in: a statement whose files were all ruled out
-        // reads nothing of the index.
-        if live.is_empty() {
-            return Ok(out);
-        }
         let runs = self.runs_many(column, terms).await?;
         for (term, runs) in terms.iter().zip(runs) {
             for p in postings_of(&runs) {
@@ -3831,191 +3610,6 @@ impl TermIndex {
         })
         .await?;
         Ok(out)
-    }
-
-    /// Every term of `column` that a superfile in `live` holds and that lies
-    /// within `fuzzy`'s edits of its target, with its edits: a fuzzy term's
-    /// expansion over the superfiles the index covers. Each slice holding the
-    /// column is walked on its own ([`Self::similar_in_slice`]); a term two
-    /// layers hold comes once from each.
-    pub(crate) async fn similar_terms(
-        &self,
-        column: FieldId,
-        fuzzy: &FuzzyTerm,
-        live: &HashSet<Uuid>,
-    ) -> Result<Vec<(String, u32)>, TermIndexError> {
-        let key_prefix = column.term_key("");
-        let head = key_prefix.len();
-        let budget = FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
-        let found = try_join_all(self.root.based_slices_for_prefix(&key_prefix).map(
-            |(base, slice)| {
-                let (key_prefix, budget) = (&key_prefix, &budget);
-                async move {
-                    let terms = self
-                        .similar_in_slice(slice, key_prefix, fuzzy, budget)
-                        .await?;
-                    Ok::<_, TermIndexError>((base, terms))
-                }
-            },
-        ))
-        .await?;
-        let mut out = Vec::new();
-        for (base, terms) in found {
-            for (key, edits, postings) in terms {
-                let held = postings.iter().any(|p| {
-                    self.superfile_id(p.superfile + base)
-                        .is_some_and(|id| live.contains(&id))
-                });
-                if held && let Some(term) = term_of(&key, head) {
-                    out.push((term.to_owned(), edits));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// The keys of slice `slice` starting with `key_prefix` whose terms lie
-    /// within `fuzzy`'s edits, each with its edits and postings (ordinals
-    /// relative to the slice's layer).
-    /// - A checked slice read by range, as a lookup reads it (see
-    ///   [`Self::slice_runs`]): of its blocks holding the column, only those
-    ///   whose keys' shared prefix some match may start
-    ///   ([`FuzzyWalker::may_extend`]), then the runs of the terms that
-    ///   match. Not promoted to a whole read after: a walk touching a few
-    ///   blocks says nothing about the rest of the slice.
-    /// - Otherwise, or when a ranged read fails, read whole; postings are
-    ///   decoded for the matching terms only.
-    async fn similar_in_slice(
-        &self,
-        slice: &SliceRef,
-        key_prefix: &[u8],
-        fuzzy: &FuzzyTerm,
-        budget: &FetchBudget,
-    ) -> Result<Vec<(Vec<u8>, u32, Vec<Posting>)>, TermIndexError> {
-        let hash = &slice.content_hash;
-        let span = SliceSpan::of(slice);
-        let (resident, read_whole) = {
-            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
-            (
-                chunks.slices.get(hash),
-                chunks.read_whole.get(hash).is_some(),
-            )
-        };
-        let whole_resident = matches!(resident, Some(ResidentSlice::Whole(_)));
-        if let Some(index_end) = span.index_end
-            && !whole_resident
-            && !read_whole
-            && !self.is_small(span.len)
-        {
-            let index = match resident {
-                Some(ResidentSlice::Index(index)) => Ok(index),
-                _ => self.shared_index(hash, span.len, index_end, budget).await,
-            };
-            let ranged = match index {
-                Ok(index) => {
-                    self.similar_ranged(hash, &index, key_prefix, fuzzy, budget)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            match ranged {
-                Ok(found) => return Ok(found),
-                Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
-                    warn!(
-                        %error, slice = %hash,
-                        "term index: a slice failed its checks; reading it whole from now on"
-                    );
-                    self.tier_chunks
-                        .lock()
-                        .expect("tier chunk cache lock")
-                        .read_whole
-                        .insert(*hash, ());
-                }
-                Err(error) => {
-                    warn!(%error, slice = %hash, "term index: a ranged slice read failed");
-                }
-            }
-        }
-        let (bytes, _held) = self.whole_slice(hash, span.len, budget).await?;
-        let head = key_prefix.len();
-        let mut walker = FuzzyWalker::new(fuzzy);
-        let edits = Cell::new(None);
-        let mut found = Vec::new();
-        Slice::open(&bytes)?.for_each_prefix_where(
-            key_prefix,
-            |key| {
-                edits.set(term_of(key, head).and_then(|term| walker.edits(term)));
-                edits.get().is_some()
-            },
-            |key, postings| {
-                if let Some(edits) = edits.get() {
-                    found.push((key.to_vec(), edits, postings));
-                }
-                true
-            },
-        )?;
-        Ok(found)
-    }
-
-    /// [`Self::similar_in_slice`] by range, given checked slice `hash`'s
-    /// block `index`: the blocks some match may lie in, read together, then
-    /// the matching terms' runs.
-    async fn similar_ranged(
-        &self,
-        hash: &ContentHash,
-        index: &SliceIndex,
-        key_prefix: &[u8],
-        fuzzy: &FuzzyTerm,
-        budget: &FetchBudget,
-    ) -> Result<Vec<(Vec<u8>, u32, Vec<Posting>)>, TermIndexError> {
-        let Some(blocks) = index.prefix_blocks(key_prefix) else {
-            return Ok(Vec::new());
-        };
-        let head = key_prefix.len();
-        let mut walker = FuzzyWalker::new(fuzzy);
-        // A block whose keys share less than the column's prefix may hold
-        // another column's keys too, and is read.
-        let kept: Vec<usize> = blocks
-            .filter(
-                |&b| match index.block_shared_prefix(b).strip_prefix(key_prefix) {
-                    Some(shared) => walker.may_extend(utf8_prefix(shared)),
-                    None => true,
-                },
-            )
-            .collect();
-        let block_ranges = kept
-            .iter()
-            .map(|&b| {
-                index
-                    .block_byte_range(b)
-                    .ok_or_else(|| TermIndexError::Malformed("slice block past the index".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let entries = self
-            .read_merged(hash, &block_ranges, budget, |k, bytes| {
-                index
-                    .block(kept[k], bytes)?
-                    .runs_where(|key| key.starts_with(key_prefix))
-            })
-            .await?;
-        let (matched, run_ranges): (Vec<(Vec<u8>, u32)>, Vec<Range<u64>>) = entries
-            .into_iter()
-            .flatten()
-            .filter_map(|(key, run)| {
-                let edits = term_of(&key, head).and_then(|term| walker.edits(term))?;
-                Some(((key, edits), run))
-            })
-            .unzip();
-        let runs = self
-            .read_merged(hash, &run_ranges, budget, |_, bytes| {
-                index.decode_run(bytes)
-            })
-            .await?;
-        Ok(matched
-            .into_iter()
-            .zip(runs)
-            .map(|((key, edits), run)| (key, edits, run.postings))
-            .collect())
     }
 
     /// The superfiles holding any term with `prefix` in `column`.
@@ -4078,21 +3672,10 @@ impl TermIndex {
             && !read_whole
             && !small
         {
-            // An index an open read is a first read until a lookup has used it:
-            // the mark stays until a lookup through it has finished, so lookups
-            // in flight together all count as first reads, and one dropped
-            // midway uses nothing up.
-            let preloaded = self
-                .tier_chunks
-                .lock()
-                .expect("tier chunk cache lock")
-                .preloaded
-                .get(hash)
-                .is_some();
             let (ranged, reused) = match &resident {
                 Some(ResidentSlice::Index(index)) => (
                     self.ranged_runs(hash, index, keys, wanted, budget).await,
-                    !preloaded,
+                    true,
                 ),
                 _ => (
                     self.first_read_runs(hash, span.len, index_end, keys, wanted, budget)
@@ -4102,13 +3685,6 @@ impl TermIndex {
             };
             match ranged {
                 Ok(runs) => {
-                    if preloaded {
-                        self.tier_chunks
-                            .lock()
-                            .expect("tier chunk cache lock")
-                            .preloaded
-                            .remove(hash);
-                    }
                     self.promote_slice(hash, span.len, reused);
                     return Ok(runs);
                 }
@@ -4145,19 +3721,6 @@ impl TermIndex {
         wanted: &[usize],
         budget: &FetchBudget,
     ) -> Result<Vec<(usize, Option<Run>)>, TermIndexError> {
-        let index = self.shared_index(hash, len, index_end, budget).await?;
-        self.ranged_runs(hash, &index, keys, wanted, budget).await
-    }
-
-    /// Checked slice `hash`'s block index, read once however many lookups race for it (see
-    /// `index_reads` in [`TierChunks`]) and kept resident.
-    async fn shared_index(
-        &self,
-        hash: &ContentHash,
-        len: Option<u64>,
-        index_end: u64,
-        budget: &FetchBudget,
-    ) -> Result<Arc<SliceIndex>, TermIndexError> {
         if len.is_some_and(|len| index_end >= len) {
             return Err(TermIndexError::Malformed(
                 "slice block index ends past the slice".into(),
@@ -4181,72 +3744,17 @@ impl TermIndex {
             .await
             .clone();
         drop(reading);
-        match (outcome, own) {
-            (_, Some(error)) => Err(error),
-            (Ok(index), None) => Ok(index),
-            (Err(Some(failure)), None) => Err(failure.into()),
-            (Err(None), None) => Err(TermIndexError::Io(io::Error::other(
-                "another lookup's read of the slice's block index failed",
-            ))),
-        }
-    }
-
-    /// Reads the block index of every slice a lookup would read by range, and keeps them resident,
-    /// so each lookup after reads only its terms' blocks and the runs beside them: one round trip
-    /// per slice instead of two. Reads nothing when the indexes would take more than
-    /// [`PRELOADED_INDEX_MAX_BYTES`] or there are more than [`PRELOADED_INDEX_MAX_SLICES`] of
-    /// them, which leaves each to the first lookup that needs it, as before. A read that fails is
-    /// left to that lookup too, which reads it again.
-    pub(crate) async fn preload_block_indexes(&self) {
-        let ranged: Vec<(ContentHash, Option<u64>, u64)> = {
-            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
-            self.root
-                .layers
-                .iter()
-                .flat_map(|layer| &layer.slices)
-                .filter_map(|slice| {
-                    let span = SliceSpan::of(slice);
-                    let index_end = span.index_end?;
-                    let ranged = !self.is_small(span.len)
-                        && chunks.read_whole.get(&slice.content_hash).is_none()
-                        && chunks.slices.get(&slice.content_hash).is_none();
-                    ranged.then_some((slice.content_hash, span.len, index_end))
-                })
-                .collect()
+        let index = match (outcome, own) {
+            (_, Some(error)) => return Err(error),
+            (Ok(index), None) => index,
+            (Err(Some(failure)), None) => return Err(failure.into()),
+            (Err(None), None) => {
+                return Err(TermIndexError::Io(io::Error::other(
+                    "another lookup's read of the slice's block index failed",
+                )));
+            }
         };
-        let bytes: u64 = ranged.iter().map(|(_, _, index_end)| index_end).sum();
-        if bytes > self.preload_max_bytes {
-            debug!(bytes, "term index: block indexes too large to read at open");
-            return;
-        }
-        if ranged.len() > self.preload_max_slices {
-            debug!(
-                slices = ranged.len(),
-                "term index: too many block indexes to read at open"
-            );
-            return;
-        }
-        let budget = &FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
-        stream::iter(ranged)
-            .for_each_concurrent(self.requests_at_once, |(hash, len, index_end)| async move {
-                // Marked before the read, so a lookup that joins it is told apart.
-                let evicted = self
-                    .tier_chunks
-                    .lock()
-                    .expect("tier chunk cache lock")
-                    .preloaded
-                    .insert(hash, ());
-                drop(evicted);
-                if let Err(error) = self.shared_index(&hash, len, index_end, budget).await {
-                    self.tier_chunks
-                        .lock()
-                        .expect("tier chunk cache lock")
-                        .preloaded
-                        .remove(&hash);
-                    debug!(%error, slice = %hash, "term index: block index unread at open");
-                }
-            })
-            .await;
+        self.ranged_runs(hash, &index, keys, wanted, budget).await
     }
 
     /// Reads checked slice `hash`'s header and block index, its first
@@ -4285,12 +3793,8 @@ impl TermIndex {
     }
 
     /// The runs of `keys[i]` for each of `wanted` in slice `hash`, given its
-    /// block `index`: the terms' blocks, and with them, where the slice says
-    /// where each block's runs lie ([`SliceIndex::block_runs`]), the span of
-    /// runs each block holds, so the terms' runs arrive with their blocks. A
-    /// term whose block has no such span, or one over the index's limit
-    /// ([`BLOCK_RUNS_READ_MAX_BYTES`]), has its run read after its block. Each
-    /// piece is read once and nearby ones share a request.
+    /// block `index`: the terms' blocks, then their runs, each read once and
+    /// nearby ones sharing a request.
     async fn ranged_runs(
         &self,
         hash: &ContentHash,
@@ -4312,44 +3816,21 @@ impl TermIndex {
             .map(|(b, (range, terms))| (b, range, terms))
             .collect();
         let block_ranges: Vec<Range<u64>> = blocks.iter().map(|(_, r, _)| r.clone()).collect();
-        let spans: Vec<Range<u64>> = blocks
-            .iter()
-            .filter_map(|(b, _, _)| index.block_runs(*b))
-            .filter(|span| span.end - span.start <= self.block_runs_max_bytes)
-            .collect();
-        // Both reads run to the end even when one fails, so a slice whose
-        // pieces fail their checks costs one wave of reads, whichever lands
-        // first, before the lookup reads it whole.
-        let (found, span_bytes) = join!(
-            self.read_merged(hash, &block_ranges, budget, |k, bytes| {
+        let found = self
+            .read_merged(hash, &block_ranges, budget, |k, bytes| {
                 let (b, _, terms) = &blocks[k];
                 let block = index.block(*b, bytes)?;
                 terms
                     .iter()
                     .map(|&i| Ok((i, block.run_range(&keys[i])?)))
                     .collect::<Result<Vec<_>, TermIndexError>>()
-            }),
-            self.read_merged(hash, &spans, budget, |_, bytes| {
-                Ok(Bytes::copy_from_slice(bytes))
-            }),
-        );
-        let (found, span_bytes) = (found?, span_bytes?);
+            })
+            .await?;
         let mut runs = Vec::new();
         for (i, range) in found.into_iter().flatten() {
-            let Some(range) = range else {
-                out.push((i, None));
-                continue;
-            };
-            let within = spans
-                .iter()
-                .zip(&span_bytes)
-                .find(|(span, _)| span.start <= range.start && range.end <= span.end);
-            match within {
-                Some((span, bytes)) => {
-                    let at = (range.start - span.start) as usize..(range.end - span.start) as usize;
-                    out.push((i, Some(index.decode_run(&bytes[at])?)));
-                }
-                None => runs.push((i, range)),
+            match range {
+                None => out.push((i, None)),
+                Some(range) => runs.push((i, range)),
             }
         }
         let run_ranges: Vec<Range<u64>> = runs.iter().map(|(_, r)| r.clone()).collect();
@@ -4635,16 +4116,6 @@ impl TermIndex {
             .collect())
     }
 
-    /// Whether `term`'s runs in `column` are resident, so a lookup of it reads nothing.
-    #[cfg(test)]
-    pub(crate) fn run_resident(&self, column: FieldId, term: &str) -> bool {
-        self.runs
-            .lock()
-            .expect("resident runs lock")
-            .get(&column.term_key(term))
-            .is_some()
-    }
-
     /// [`Self::postings`] for each of `terms`, in the same order.
     ///
     /// Terms the resident runs miss are grouped by slice and each slice read once
@@ -4868,119 +4339,57 @@ impl TermIndex {
         Ok((out.into_iter().flatten().collect(), fetched))
     }
 
-    /// The first of `levels`, a term's head from the level a query reads next,
-    /// decoded: its blocks in head order, each block's entries in
-    /// `(ordinal, row)` order with ordinals as the layer stores them. Read with
-    /// one ranged read of the slice's object, each level's CRC verified;
-    /// resident afterwards. With the bytes the call fetched.
-    ///
-    /// The levels after it that the object stores right after it come in the
-    /// same read while they all fit [`HEAD_LEVELS_READ_BYTES`], and are kept
-    /// resident too: a query that reads deeper finds its next levels in
-    /// memory rather than waiting a round trip for each.
+    /// One level of a term's head, decoded: its blocks in head order, each
+    /// block's entries in `(ordinal, row)` order with ordinals as the layer
+    /// stores them. Read with one ranged read of the slice's object and its
+    /// CRC verified; resident afterwards. With the bytes the call fetched.
     pub(crate) async fn head_level(
         &self,
         object: &ContentHash,
-        levels: &[LevelRef],
+        level: &LevelRef,
     ) -> Result<(Arc<Vec<LevelBlock>>, u64), TermIndexError> {
-        let Some(level) = levels.first() else {
-            return Err(TermIndexError::Malformed(
-                "a head read with no level".into(),
-            ));
-        };
         let key = (*object, level.offset);
-        let ahead = {
-            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
-            if let Some(blocks) = chunks.head_levels.get(&key) {
-                return Ok((blocks, 0));
-            }
-            let mut ahead = vec![*level];
-            let mut end = level
-                .offset
-                .checked_add(level.len)
-                .ok_or_else(|| TermIndexError::Malformed("head level past its object".into()))?;
-            for next in &levels[1..] {
-                let Some(next_end) = next.offset.checked_add(next.len) else {
-                    break;
-                };
-                if next.offset != end
-                    || next_end - level.offset > HEAD_LEVELS_READ_BYTES
-                    || chunks.head_levels.holds(&(*object, next.offset))
-                {
-                    break;
-                }
-                ahead.push(*next);
-                end = next_end;
-            }
-            ahead
-        };
-        let mut ahead = ahead;
-        let end = ahead
-            .last()
-            .map_or(level.offset, |last| last.offset + last.len);
+        if let Some(blocks) = self
+            .tier_chunks
+            .lock()
+            .expect("tier chunk cache lock")
+            .head_levels
+            .get(&key)
+        {
+            return Ok((blocks, 0));
+        }
+        let end = level
+            .offset
+            .checked_add(level.len)
+            .ok_or_else(|| TermIndexError::Malformed("head level past its object".into()))?;
         let bytes = self
             .storage
             .get_range(&tier_uri(object), level.offset..end)
             .await?;
-        // A read shorter than the level asked for fails it. One that ends in a
-        // level read ahead keeps the levels that arrived whole: the rest are
-        // read, and fail, only when a query reaches them.
-        if (bytes.len() as u64) < level.len {
+        if bytes.len() as u64 != level.len {
             return Err(TermIndexError::Malformed("short head level read".into()));
         }
-        let arrived = level.offset + bytes.len() as u64;
-        ahead.retain(|l| l.offset + l.len <= arrived);
         let fetched = bytes.len() as u64;
         debug!(
             bytes = fetched,
-            levels = ahead.len(),
             entries = level.n_entries,
             "head level read"
         );
-        let start = level.offset;
-        // The level asked for must decode. A level read ahead that does not is
-        // left out, so it fails only a query that reaches it, which reads it
-        // again then.
-        let decoded = run_on_pool(None, "head level decode", move || {
-            let decode = |l: &LevelRef| {
-                let at = (l.offset - start) as usize..(l.offset - start + l.len) as usize;
-                let mut blocks = Vec::new();
-                decode_segment(&bytes[at], &mut blocks).map(|()| (l.offset, Arc::new(blocks)))
-            };
-            let first = decode(&ahead[0])?;
-            let mut decoded = vec![first];
-            for next in &ahead[1..] {
-                match decode(next) {
-                    Ok(level) => decoded.push(level),
-                    Err(error) => {
-                        debug!(%error, "head level read ahead is unusable; read when reached");
-                        break;
-                    }
-                }
-            }
-            Ok::<_, TermIndexError>(decoded)
+        let blocks = run_on_pool(None, "head level decode", move || {
+            let mut blocks = Vec::new();
+            decode_segment(&bytes, &mut blocks).map(|()| blocks)
         })
         .await
         .map_err(|e| TermIndexError::Open(QueryError::Internal(e.to_string())))??;
-        let first = Arc::clone(&decoded[0].1);
-        // The level asked for is kept as used. Those read ahead are kept as unused until a query
-        // reaches them: a deeper level holds about eight times the entries of the one before, so
-        // kept as used they would push out the first levels of many other terms' heads, which
-        // every ranked query of those terms reads.
-        let evicted: Vec<_> = {
-            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
-            let mut levels = decoded.into_iter();
-            let mut evicted = Vec::new();
-            if let Some((offset, blocks)) = levels.next() {
-                evicted.extend(chunks.head_levels.insert((*object, offset), blocks));
-            }
-            for (offset, blocks) in levels {
-                evicted.extend(chunks.head_levels.insert_unused((*object, offset), blocks));
-            }
-            evicted
-        };
+        let blocks = Arc::new(blocks);
+        let evicted = self
+            .tier_chunks
+            .lock()
+            .expect("tier chunk cache lock")
+            .head_levels
+            .insert(key, Arc::clone(&blocks));
         drop(evicted);
-        Ok((first, fetched))
+        Ok((blocks, fetched))
     }
 
     /// Visit every term in `column` with `prefix`, with its postings, until
@@ -4999,26 +4408,12 @@ impl TermIndex {
             .collect();
         let mut keep_going = true;
         let budget = FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
-        // The slices the prefix reaches are read together, in order, within the
-        // budget, rather than one after another: a prefix spanning a layer of
-        // each of several levels otherwise waits a round trip per slice. Each
-        // read holds its share of the budget until its slice is visited; the
-        // budget hands its bytes out first come, so the next slice in order
-        // always gets them, and the visit frees them for the reads behind it.
-        let bases: Vec<u32> = refs.iter().map(|(base, _)| *base).collect();
-        let mut reads = Vec::with_capacity(refs.len());
-        for (_, r) in &refs {
-            reads.push(self.whole_slice(&r.content_hash, SliceSpan::of(r).len, &budget));
-        }
-        let mut fetched = stream::iter(reads).buffered(refs.len().max(1));
-        for base in bases {
+        for (base, r) in refs {
             if !keep_going {
                 break;
             }
-            let Some(read) = fetched.next().await else {
-                break;
-            };
-            let (bytes, _decoding) = read?;
+            let len = SliceSpan::of(&r).len;
+            let (bytes, _decoding) = self.whole_slice(&r.content_hash, len, &budget).await?;
             let slice = Slice::open(&bytes)?;
             slice.for_each_prefix(&key_prefix, |k, mut run| {
                 for p in &mut run {
@@ -5062,9 +4457,7 @@ mod tests {
 
     use super::{
         build::{TIER_INLINE_MAX, key_ranges},
-        format::{Layer, ROOT_MAGIC, SliceRef, slice_without_run_starts},
-        level_head::{KeyedEntry, encode_segment},
-        tier::TierEntry,
+        format::{Layer, ROOT_MAGIC, SliceRef},
         *,
     };
     use crate::{
@@ -5106,18 +4499,11 @@ mod tests {
     };
 
     fn contribution(dir: &TempDir, id: u128, terms: &[(&str, &str, u64)]) -> Contribution {
-        let keyed: Vec<(FieldId, &str, u64)> =
-            terms.iter().map(|(c, t, df)| (fid(c), *t, *df)).collect();
-        contribution_of(dir, id, &keyed)
-    }
-
-    /// [`contribution`] with each term's column given by its id.
-    fn contribution_of(dir: &TempDir, id: u128, terms: &[(FieldId, &str, u64)]) -> Contribution {
         let mut w = ContributionWriter::create(dir.path(), Uuid::from_u128(id), id as i128 * 1000)
             .expect("create");
         let mut keyed: Vec<(Vec<u8>, u64)> = terms
             .iter()
-            .map(|(c, t, df)| (c.term_key(t), *df))
+            .map(|(c, t, df)| (fid(c).term_key(t), *df))
             .collect();
         keyed.sort();
         for (i, (key, df)) in keyed.iter().enumerate() {
@@ -5481,10 +4867,6 @@ mod tests {
         assert_eq!(a.len(), b.len(), "the same terms");
         assert_eq!(a, b, "the same postings and entries per term");
     }
-
-    /// Long enough for any prefix scan over a test index; a scan that waits on
-    /// its own budget never finishes.
-    const PREFIX_SCAN_DEADLINE: Duration = Duration::from_secs(30);
 
     /// Threads in the pool the pooled build and merge tests run on: more
     /// than one, so a build's ranges run side by side and a lone writer has
@@ -6272,30 +5654,6 @@ mod tests {
             .expect("scan");
         assert_eq!(seen, 5, "the visitor can stop the scan");
 
-        // A budget smaller than any slice: the slices are read together, each
-        // holding the whole budget until it is visited, and the scan still
-        // visits every term, in key order, rather than waiting on itself.
-        let tight = TermIndex::new(
-            load_root(storage.as_ref(), &reference).await.expect("load"),
-            String::new(),
-            Arc::clone(&storage),
-            None,
-        )
-        .with_fetch_budget_bytes(1);
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        timeout(
-            PREFIX_SCAN_DEADLINE,
-            tight.for_each_prefix(fid("body"), "ab", |key, _| {
-                keys.push(key.to_vec());
-                true
-            }),
-        )
-        .await
-        .expect("the scan finishes")
-        .expect("scan");
-        assert_eq!(keys.len(), 120, "every term once under a tight budget");
-        assert!(keys.is_sorted(), "slices visited in key order");
-
         // Tamper with the root object: the hash check refuses it.
         let mut bad = reference.clone();
         bad.content_hash = ContentHash::of(b"other");
@@ -6786,7 +6144,7 @@ mod tests {
         for bytes in &folded {
             assert_eq!(
                 bytes[VERSION_BYTES],
-                format::SLICE_FORMAT_VERSION.to_le_bytes(),
+                format::CHECKED_SLICE_FORMAT_VERSION.to_le_bytes(),
                 "written in the current layout"
             );
         }
@@ -9667,100 +9025,6 @@ mod tests {
             "a nested OR routes to the union of all its branches"
         );
     }
-
-    /// Slice reads `lookup` has started on a fresh ranged index over `root`
-    /// once it stalls with every slice read held.
-    fn slice_reads_started<F, Fut>(
-        rt: &Runtime,
-        storage: &Arc<dyn StorageProvider>,
-        root: &Root,
-        lookup: F,
-    ) -> usize
-    where
-        F: FnOnce(Arc<TermIndex>) -> Fut,
-        Fut: Future<Output = ()>,
-    {
-        let slow = SlowStorage::wrap(Arc::clone(storage), Duration::ZERO);
-        slow.hold_reads_of(SLICE_URI_FRAGMENT);
-        let index = Arc::new(ranged_index(
-            root,
-            Arc::clone(&slow) as Arc<dyn StorageProvider>,
-        ));
-        rt.block_on(async {
-            let mut lookup = pin!(lookup(index));
-            for _ in 0..RACE_POLLS {
-                assert!(poll!(lookup.as_mut()).is_pending(), "slice reads are held");
-                task::yield_now().await;
-            }
-            let started = slow.reads_of(SLICE_URI_FRAGMENT);
-            slow.release_reads();
-            lookup.await;
-            started
-        })
-    }
-
-    /// A routed `OR` of one-value branches, as an `IN` list of multi-token
-    /// ids becomes, looks up every branch's terms together: with slice reads
-    /// held it has started as many as one lookup of all its terms, not only
-    /// those of its first branch. Routed branch by branch, a cold `IN` list
-    /// waited on one round of slice reads per value.
-    #[test]
-    fn a_routed_or_reads_every_branch_slice_at_once() {
-        // The table only names the column; the index is one layer of small
-        // slices over its terms, so the first and last term are far apart.
-        let (_dir, _storage, st) = fresh_table();
-        commit_layer(&st, 0);
-        let reader = st.reader().expect("reader");
-        let manifest = reader.manifest();
-        let snapshot: &ManifestSnapshot = manifest.as_ref();
-        let rt = Runtime::new().expect("runtime");
-        let dir = TempDir::new().expect("tempdir");
-        let terms: Vec<String> = (0..BATCH_TERMS).map(|i| format!("k{i:04}")).collect();
-        let planted: Vec<(FieldId, &str, u64)> =
-            terms.iter().map(|t| (title_id(), t.as_str(), 2)).collect();
-        let policy = BuildPolicy {
-            slice_target_bytes: BATCH_SLICE_TARGET_BYTES,
-            ..BuildPolicy::default()
-        };
-        let store_dir = TempDir::new().expect("store dir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
-        let built = build(&[contribution_of(&dir, 1, &planted)], &policy).expect("build");
-        let root = built.root.clone();
-        rt.block_on(write_built(&storage, built)).expect("write");
-        let ends = [terms[0].as_str(), terms[BATCH_TERMS - 1].as_str()];
-        let leaf = PruneLeaf::any_of(
-            ends.iter()
-                .map(|term| {
-                    vec![PruneLeaf::TermPresence {
-                        column: "title".to_owned(),
-                        terms: vec![(*term).to_owned()],
-                        mode: BoolMode::And,
-                    }]
-                })
-                .collect(),
-        )
-        .expect("one branch per term");
-        let first = [ends[0]];
-        let together = slice_reads_started(&rt, &storage, &root, |index| async move {
-            index.runs_many(title_id(), &ends).await.expect("lookup");
-        });
-        let first_only = slice_reads_started(&rt, &storage, &root, |index| async move {
-            index.runs_many(title_id(), &first).await.expect("lookup");
-        });
-        assert!(
-            first_only < together,
-            "the two terms sit in different slices"
-        );
-        let routed = slice_reads_started(&rt, &storage, &root, |index| async move {
-            index
-                .route_leaf(&leaf, snapshot)
-                .await
-                .expect("route")
-                .expect("routable");
-        });
-        assert_eq!(routed, together, "every branch's slice reads start at once");
-    }
     /// Every posting's bound is a true ceiling: for each term, the highest
     /// score any document in that superfile actually receives under the
     /// superfile's own statistics does not exceed the artifact's bound for
@@ -10538,74 +9802,6 @@ mod tests {
             );
         }
     }
-    /// An entry taken in ahead of any use goes before every used entry, never pushes one out,
-    /// and is kept like any other once read.
-    #[test]
-    fn resident_entries_taken_in_unused_go_first_and_push_nothing_used_out() {
-        let h = |n: u8| ContentHash([n; 32]);
-        // Three of these fit the budget; four do not.
-        let size = RESIDENT_SLICE_BUDGET_BYTES / 4 + 1;
-        let block = || Bytes::from(vec![0u8; size]);
-        let mut set: Resident<ContentHash, Bytes> =
-            Resident::new(RESIDENT_SLICE_BUDGET_BYTES, Bytes::len);
-        set.insert(h(1), block());
-        set.insert(h(2), block());
-        set.insert_unused(h(3), block());
-        // A used entry pushes out the unused one, not the older used one.
-        set.insert(h(4), block());
-        assert!(!set.holds(&h(3)), "the unused entry went first");
-        assert!(set.holds(&h(1)) && set.holds(&h(2)) && set.holds(&h(4)));
-        // With every slot used, an unused entry is left out rather than pushing one out.
-        set.insert_unused(h(5), block());
-        assert!(!set.holds(&h(5)), "nothing used was pushed out for it");
-        assert!(set.holds(&h(1)) && set.holds(&h(2)) && set.holds(&h(4)));
-        // An unused entry pushes out an older unused one.
-        assert!(set.remove(&h(4)).is_some());
-        set.insert_unused(h(6), block());
-        set.insert(h(7), block());
-        assert!(set.holds(&h(1)) && set.holds(&h(2)) && set.holds(&h(7)));
-        assert!(!set.holds(&h(6)), "the unused entry made room");
-        // Read once, an entry taken in unused is kept as used.
-        assert!(set.remove(&h(7)).is_some());
-        set.insert_unused(h(8), block());
-        assert!(set.get(&h(8)).is_some());
-        set.insert(h(9), block());
-        assert!(set.holds(&h(8)), "read, it is used");
-        assert!(!set.holds(&h(1)), "the least recently used entry went");
-        assert!(set.total <= RESIDENT_SLICE_BUDGET_BYTES);
-    }
-
-    /// Unused entries go oldest first, and one that cannot fit evicts nothing.
-    #[test]
-    fn resident_unused_entries_go_oldest_first_and_one_too_big_evicts_none() {
-        let h = |n: u8| ContentHash([n; 32]);
-        // Three of these fit the budget; four do not.
-        let size = RESIDENT_SLICE_BUDGET_BYTES / 4 + 1;
-        let block = |slots: usize| Bytes::from(vec![0u8; slots * size]);
-        //  - used 1, then unused 2, 3 and 4: 4 pushes out 2, the oldest read-ahead.
-        let mut set: Resident<ContentHash, Bytes> =
-            Resident::new(RESIDENT_SLICE_BUDGET_BYTES, Bytes::len);
-        set.insert(h(1), block(1));
-        set.insert_unused(h(2), block(1));
-        set.insert_unused(h(3), block(1));
-        set.insert_unused(h(4), block(1));
-        assert!(!set.holds(&h(2)), "the oldest unused entry went");
-        assert!(set.holds(&h(1)) && set.holds(&h(3)) && set.holds(&h(4)));
-        //  - used 1 and 2, unused 3: an unused entry two slots wide cannot fit even with 3
-        //    gone, so it is left out and 3 stays.
-        let mut set: Resident<ContentHash, Bytes> =
-            Resident::new(RESIDENT_SLICE_BUDGET_BYTES, Bytes::len);
-        set.insert(h(1), block(1));
-        set.insert(h(2), block(1));
-        set.insert_unused(h(3), block(1));
-        assert!(
-            set.insert_unused(h(4), block(2)).is_empty(),
-            "nothing evicted"
-        );
-        assert!(!set.holds(&h(4)), "too big to fit");
-        assert!(set.holds(&h(3)), "the unused entry stays");
-    }
-
     /// The resident set evicts least recently used against its budget —
     /// bytes for slices, a count for runs — and a read refreshes recency,
     /// so a burst that cycles through more than fits keeps what it keeps
@@ -10724,11 +9920,6 @@ mod tests {
     /// No checked slice counts as small, so tests read small slices by range.
     const NO_SMALL_SLICES: u64 = 0;
 
-    /// Entries per level of the head-read test's head: levels growing eightfold, as a build cuts them.
-    const HEAD_TEST_LEVELS: [u32; 3] = [64, 512, 4096];
-    /// Entries in a head level over [`HEAD_LEVELS_READ_BYTES`] encoded.
-    const HEAD_TEST_LARGE_LEVEL: u32 = 200_000;
-
     /// Reads a ranged lookup makes of a slice with nothing of it resident:
     /// header and block index, blocks, runs.
     const COLD_RANGED_READS: usize = 3;
@@ -10737,12 +9928,7 @@ mod tests {
     /// at once.
     const SMALL_BUDGET_BYTES: u32 = 4 * SliceHeader::MAX_LEN as u32;
 
-    /// Reads of a slice written before run starts whose block index is
-    /// resident: its blocks, then the runs they name.
-    const OLD_LAYOUT_WARM_READS: usize = 2;
-
-    /// Reads of a slice whose block index is resident: its blocks, and with
-    /// them the runs they hold.
+    /// Reads of a slice whose block index is resident: blocks, then runs.
     const WARM_RANGED_READS: usize = 2;
 
     /// A disk cache every test index fits in.
@@ -10819,10 +10005,6 @@ mod tests {
         most_held_past_head: AtomicU64,
         /// Block and run reads made.
         reads_past_head: AtomicUsize,
-        /// Slice reads made, of any part.
-        total_reads: AtomicUsize,
-        /// Bytes asked for by every slice read, of any part.
-        total_bytes: AtomicU64,
         /// Set to return the next block or run read one byte short, as a cloud
         /// store returns a range of a truncated object.
         cut_next: AtomicBool,
@@ -10863,8 +10045,6 @@ mod tests {
                 most_len_past_head: AtomicU64::new(0),
                 most_held_past_head: AtomicU64::new(0),
                 reads_past_head: AtomicUsize::new(0),
-                total_reads: AtomicUsize::new(0),
-                total_bytes: AtomicU64::new(0),
                 cut_next: AtomicBool::new(false),
             })
         }
@@ -10872,8 +10052,6 @@ mod tests {
         /// `read` of `len` bytes from `start`, counted as one request in
         /// flight while it runs.
         async fn watch<T>(&self, start: u64, len: u64, read: impl Future<Output = T>) -> T {
-            self.total_reads.fetch_add(1, Ordering::SeqCst);
-            self.total_bytes.fetch_add(len, Ordering::SeqCst);
             let requests = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_requests.fetch_max(requests, Ordering::SeqCst);
             let bytes = self.bytes.fetch_add(len, Ordering::SeqCst) + len;
@@ -10891,11 +10069,6 @@ mod tests {
             self.bytes.fetch_sub(len, Ordering::SeqCst);
             out
         }
-    }
-
-    /// Slice reads `watched` has made, of any part.
-    fn slice_reads(watched: &WatchedReads) -> usize {
-        watched.total_reads.load(Ordering::SeqCst)
     }
 
     #[async_trait]
@@ -10994,139 +10167,6 @@ mod tests {
         (local, root, terms, store_dir)
     }
 
-    /// Syllables the fuzzy-expansion test builds its terms from: shared
-    /// starts, so a block's keys share prefixes as real words' do.
-    const FUZZY_SYLLABLES: [&str; 12] = [
-        "con", "nec", "tion", "ser", "vice", "or", "der", "fail", "ed", "pay", "ment", "s",
-    ];
-    /// Terms the fuzzy-expansion test builds, before duplicates drop.
-    const FUZZY_TERMS: usize = 6_000;
-    /// Slice target for the fuzzy-expansion test: several slices, each of
-    /// many blocks.
-    const FUZZY_SLICE_TARGET_BYTES: usize = 32 * 1024;
-    /// Most of the slices' bytes a ranged fuzzy walk of a target sharing
-    /// little with most terms may read: a small share of them.
-    const FUZZY_RANGED_MAX_SHARE: f64 = 0.25;
-
-    /// A two-layer index for the fuzzy-expansion test: every term under
-    /// `body` in superfile 1, every third also in superfile 2, and each also
-    /// under `title`, so a walk must keep to its column. Returns the
-    /// `body` terms.
-    async fn fuzzy_index() -> (Arc<dyn StorageProvider>, Root, Vec<String>, TempDir) {
-        let dir = TempDir::new().expect("tempdir");
-        let mut terms: Vec<String> = (0..FUZZY_TERMS)
-            .map(|mut i| {
-                let mut term = String::new();
-                for _ in 0..1 + i % 4 {
-                    term.push_str(FUZZY_SYLLABLES[i % FUZZY_SYLLABLES.len()]);
-                    i /= FUZZY_SYLLABLES.len();
-                    i += 7;
-                }
-                term
-            })
-            .chain(["connection", "connections", "conection", "collection"].map(String::from))
-            .collect();
-        terms.sort();
-        terms.dedup();
-        let entries = |step: usize, df: u64| -> Vec<(&str, &str, u64)> {
-            terms
-                .iter()
-                .step_by(step)
-                .flat_map(|t| [("body", t.as_str(), df), ("title", t.as_str(), df)])
-                .collect()
-        };
-        let policy = BuildPolicy {
-            slice_target_bytes: FUZZY_SLICE_TARGET_BYTES,
-            ..BuildPolicy::default()
-        };
-        let store_dir = TempDir::new().expect("store dir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
-        let built = build(&[contribution(&dir, 1, &entries(1, 2))], &policy).expect("build");
-        let prior = built.root.clone();
-        write_built(&local, built).await.expect("write base");
-        let reference = append_delta(
-            &local,
-            Some(prior),
-            &[contribution(&dir, 2, &entries(3, 5))],
-            &policy,
-            None,
-        )
-        .await
-        .expect("append delta");
-        let root = load_root(local.as_ref(), &reference).await.expect("load");
-        (local, root, terms, store_dir)
-    }
-
-    #[tokio::test]
-    async fn a_fuzzy_walk_reads_only_the_blocks_a_match_may_lie_in() {
-        // Fuzzy terms of 0 to 2 edits, for targets present, near and absent,
-        // expanded over a two-layer index of checked slices by range, and read
-        // whole, with every superfile live and with superfile 2 alone:
-        //  - by range and read whole, each finds exactly the terms within the
-        //    edits that a live superfile holds, with their edits, by brute
-        //    force over every term;
-        //  - by range, a target sharing little with most terms reads a small
-        //    share of the slices' bytes.
-        // This test pins that skipping blocks never drops a match.
-        let (local, root, terms, _store) = fuzzy_index().await;
-        let every: HashSet<Uuid> = root.superfiles.iter().copied().collect();
-        let second: HashSet<Uuid> = [Uuid::from_u128(2)].into();
-        let second_terms: HashSet<&str> = terms.iter().step_by(3).map(String::as_str).collect();
-        let slice_bytes: u64 = root
-            .layers
-            .iter()
-            .flat_map(|layer| &layer.slices)
-            .map(|slice| slice.len)
-            .sum();
-        for (target, edits) in [
-            ("connection", 2),
-            ("connection", 1),
-            ("conection", 2),
-            ("servicer", 1),
-            ("paymentss", 2),
-            ("xyzzy", 2),
-            ("ordered", 0),
-            ("", 1),
-        ] {
-            let fuzzy = FuzzyTerm::new(target, edits);
-            for (live, held) in [(&every, None), (&second, Some(&second_terms))] {
-                let mut expected: Vec<(String, u32)> = terms
-                    .iter()
-                    .filter(|t| held.is_none_or(|h| h.contains(t.as_str())))
-                    .filter_map(|t| Some((t.clone(), fuzzy.edits(t)?)))
-                    .collect();
-                expected.sort();
-                let watched = WatchedReads::wrap(Arc::clone(&local), false);
-                let ranged = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
-                let mut got = ranged
-                    .similar_terms(fid("body"), &fuzzy, live)
-                    .await
-                    .expect("ranged");
-                got.sort();
-                got.dedup();
-                assert_eq!(got, expected, "by range: {target}~{edits}");
-                if target == "xyzzy" {
-                    let read = watched.total_bytes.load(Ordering::SeqCst);
-                    assert!(
-                        (read as f64) < slice_bytes as f64 * FUZZY_RANGED_MAX_SHARE,
-                        "read {read} of {slice_bytes} bytes"
-                    );
-                }
-                let whole = TermIndex::new(root.clone(), String::new(), Arc::clone(&local), None)
-                    .with_small_slice_bytes(u64::MAX)
-                    .with_promote(Promote::Never);
-                let mut got = whole
-                    .similar_terms(fid("body"), &fuzzy, live)
-                    .await
-                    .expect("whole");
-                got.sort();
-                got.dedup();
-                assert_eq!(got, expected, "read whole: {target}~{edits}");
-            }
-        }
-    }
-
     #[tokio::test]
     async fn a_lookup_reads_checked_slices_by_range_and_falls_back_to_whole_slices() {
         // A two-layer index of checked slices, looked up with whole-slice reads
@@ -11182,587 +10222,14 @@ mod tests {
         assert_eq!(second_reads, WARM_RANGED_READS * root.layers.len());
     }
 
-    /// A head object of levels holding `sizes` entries each, back to back, put
-    /// in `storage`, and the levels' places in it.
-    async fn head_object(
-        storage: &Arc<dyn StorageProvider>,
-        object: &ContentHash,
-        sizes: &[u32],
-    ) -> (Vec<LevelRef>, Vec<Vec<u8>>) {
-        let mut bytes = Vec::new();
-        let mut levels = Vec::new();
-        let mut segments = Vec::new();
-        let mut doc = 0u32;
-        for &n in sizes {
-            let entries: Vec<KeyedEntry> = (0..n)
-                .map(|i| {
-                    doc += 1;
-                    KeyedEntry {
-                        entry: TierEntry {
-                            superfile: 0,
-                            doc_id: doc,
-                            tf: 1,
-                            len: 1,
-                        },
-                        key: 1.0 / (doc + i) as f32,
-                    }
-                })
-                .collect();
-            let segment = encode_segment(&entries);
-            levels.push(LevelRef {
-                offset: bytes.len() as u64,
-                len: segment.len() as u64,
-                n_entries: n,
-            });
-            bytes.extend_from_slice(&segment);
-            segments.push(segment);
-        }
-        storage
-            .put_atomic(&tier_uri(object), Bytes::from(bytes))
-            .await
-            .expect("put head object");
-        (levels, segments)
-    }
-
-    /// Whether each of `levels` is held as used, rather than as read ahead of any use.
-    fn levels_used(index: &TermIndex, object: &ContentHash, levels: &[LevelRef]) -> Vec<bool> {
-        let chunks = index.tier_chunks.lock().expect("tier chunk cache lock");
-        levels
-            .iter()
-            .map(|level| {
-                let (_, tick) = &chunks.head_levels.map[&(*object, level.offset)];
-                *tick > RESIDENT_FIRST_USE_TICK
-            })
-            .collect()
-    }
-
-    fn decoded(segment: &[u8]) -> Vec<LevelBlock> {
-        let mut blocks = Vec::new();
-        decode_segment(segment, &mut blocks).expect("decode");
-        blocks
-    }
-
-    #[tokio::test]
-    async fn a_head_level_read_brings_the_levels_after_it() {
-        // A head of three levels growing eightfold, all within the read size.
-        //  - reading the first level reads the object once, all three levels;
-        //  - the next two are then answered from memory, with nothing fetched;
-        //  - each level decodes as its own segment does.
-        // This test pins one round trip for the levels a deepening query reads.
-        let dir = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let object = ContentHash([7; 32]);
-        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
-        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
-        let index = ranged_index(
-            &Root::default(),
-            Arc::clone(&slow) as Arc<dyn StorageProvider>,
-        );
-        let (first, fetched) = index.head_level(&object, &levels).await.expect("level 0");
-        assert_eq!(*first, decoded(&segments[0]));
-        assert_eq!(fetched, levels.iter().map(|l| l.len).sum::<u64>());
-        assert_eq!(slow.reads_of("tier-"), 1);
-        // The level asked for is kept as used, those read ahead as unused, first to go.
-        assert_eq!(levels_used(&index, &object, &levels), [true, false, false]);
-        for at in 1..levels.len() {
-            let (blocks, fetched) = index
-                .head_level(&object, &levels[at..])
-                .await
-                .expect("deeper level");
-            assert_eq!(*blocks, decoded(&segments[at]), "level {at}");
-            assert_eq!(fetched, 0, "level {at} from memory");
-        }
-        assert_eq!(slow.reads_of("tier-"), 1, "no read after the first");
-    }
-
-    #[tokio::test]
-    async fn a_head_level_read_stops_at_a_level_read_ahead_and_leaves_it_unused() {
-        // A head of three levels, the first read, so the two after it are held as read ahead;
-        // then the first level dropped from memory.
-        //  - reading the first level again reads it alone, stopping at the second, held;
-        //  - the levels read ahead are still held as unused: finding one held is not a use.
-        // This test pins that the read-ahead's check for a held level does not count as a use.
-        let dir = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let object = ContentHash([9; 32]);
-        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
-        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
-        let index = ranged_index(
-            &Root::default(),
-            Arc::clone(&slow) as Arc<dyn StorageProvider>,
-        );
-        index.head_level(&object, &levels).await.expect("level 0");
-        assert!(
-            index
-                .tier_chunks
-                .lock()
-                .expect("tier chunk cache lock")
-                .head_levels
-                .remove(&(object, levels[0].offset))
-                .is_some()
-        );
-        let (first, fetched) = index.head_level(&object, &levels).await.expect("level 0");
-        assert_eq!(*first, decoded(&segments[0]));
-        assert_eq!(fetched, levels[0].len, "the first level alone");
-        assert_eq!(slow.reads_of("tier-"), 2);
-        assert_eq!(levels_used(&index, &object, &levels), [true, false, false]);
-    }
-
-    #[tokio::test]
-    async fn a_head_level_read_ahead_that_fails_its_check_fails_only_when_reached() {
-        // A head of three levels whose second fails its crc32c.
-        //  - reading the first level answers it;
-        //  - the second, read when a query reaches it, fails;
-        //  - the third, read when reached, answers.
-        // This test pins that a bad level read ahead fails no query that stops
-        // above it.
-        let dir = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let object = ContentHash([8; 32]);
-        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
-        let (mut bytes, _) = local.get(&tier_uri(&object)).await.expect("object");
-        let mut spoiled = bytes.to_vec();
-        spoiled[(levels[1].offset + levels[1].len - 1) as usize] ^= 1;
-        bytes = Bytes::from(spoiled);
-        local
-            .put_overwrite(&tier_uri(&object), bytes)
-            .await
-            .expect("spoil level 1");
-        let index = ranged_index(&Root::default(), Arc::clone(&local));
-        let (first, _) = index.head_level(&object, &levels).await.expect("level 0");
-        assert_eq!(*first, decoded(&segments[0]));
-        assert!(index.head_level(&object, &levels[1..]).await.is_err());
-        let (third, _) = index
-            .head_level(&object, &levels[2..])
-            .await
-            .expect("level 2");
-        assert_eq!(*third, decoded(&segments[2]));
-    }
-
-    #[tokio::test]
-    async fn a_head_object_cut_short_in_a_level_read_ahead_answers_the_level_asked_for() {
-        // A head of three levels whose object ends halfway through the second.
-        //  - reading the first level answers it;
-        //  - the second, read when a query reaches it, fails as cut short.
-        // This test pins that a short read fails only the levels it cut.
-        let dir = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let object = ContentHash([6; 32]);
-        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
-        let (bytes, _) = local.get(&tier_uri(&object)).await.expect("object");
-        let cut = (levels[1].offset + levels[1].len / 2) as usize;
-        local
-            .put_overwrite(&tier_uri(&object), bytes.slice(..cut))
-            .await
-            .expect("cut the object short");
-        let index = ranged_index(&Root::default(), Arc::clone(&local));
-        let (first, _) = index.head_level(&object, &levels).await.expect("level 0");
-        assert_eq!(*first, decoded(&segments[0]));
-        assert!(index.head_level(&object, &levels[1..]).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_head_level_past_the_read_size_is_read_when_reached() {
-        // A head whose second level alone is over the read size.
-        //  - reading the first level reads it alone;
-        //  - the second is read when a query reaches it.
-        // This test pins the cap on what a head read takes ahead.
-        let dir = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let object = ContentHash([9; 32]);
-        let (levels, _) = head_object(&local, &object, &[64, HEAD_TEST_LARGE_LEVEL]).await;
-        assert!(
-            levels[1].len > HEAD_LEVELS_READ_BYTES,
-            "the second level is over the cap"
-        );
-        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
-        let index = ranged_index(
-            &Root::default(),
-            Arc::clone(&slow) as Arc<dyn StorageProvider>,
-        );
-        let (_, fetched) = index.head_level(&object, &levels).await.expect("level 0");
-        assert_eq!(fetched, levels[0].len);
-        let (_, fetched) = index
-            .head_level(&object, &levels[1..])
-            .await
-            .expect("level 1");
-        assert_eq!(fetched, levels[1].len);
-        assert_eq!(slow.reads_of("tier-"), 2);
-    }
-
-    /// `root`'s slices rewritten in `storage` as the layout before run starts
-    /// wrote them, and the root naming them.
-    async fn without_run_starts(storage: &Arc<dyn StorageProvider>, root: &Root) -> Root {
-        let mut old = root.clone();
-        for slice in old
-            .layers
-            .iter_mut()
-            .flat_map(|layer| layer.slices.iter_mut())
-        {
-            let (bytes, _) = storage
-                .get(&slice_uri(&slice.content_hash))
-                .await
-                .expect("read slice");
-            let (bytes, index_end) = slice_without_run_starts(&bytes);
-            slice.content_hash = ContentHash::of(&bytes);
-            slice.len = bytes.len() as u64;
-            slice.index_end = index_end;
-            storage
-                .put_atomic(&slice_uri(&slice.content_hash), Bytes::from(bytes))
-                .await
-                .expect("write slice");
-        }
-        old
-    }
-
-    #[tokio::test]
-    async fn slices_written_before_run_starts_answer_as_the_current_layout_does() {
-        // The two-layer index rewritten as the layout before run starts wrote
-        // it, looked up for every term:
-        //  - by range with nothing read ahead, after a preload, and read whole,
-        //    each answers as the current layout does;
-        //  - by range it reads each slice's index, then its block, then its run,
-        //    as that layout always did; after a preload, the block and then the
-        //    run, never the two at once.
-        // This test pins that the current reader reads slices older builds
-        // wrote.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let asked: Vec<&str> = terms.iter().map(String::as_str).collect();
-        let expected = found(
-            &ranged_index(&root, Arc::clone(&local))
-                .runs_many(fid("body"), &asked)
-                .await
-                .expect("current layout"),
-        );
-        let old = without_run_starts(&local, &root).await;
-        let one = [terms[0].as_str()];
-
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let ranged = ranged_index(&old, Arc::clone(&watched) as Arc<dyn StorageProvider>);
-        let runs = ranged.runs_many(fid("body"), &one).await.expect("ranged");
-        assert_eq!(slice_reads(&watched), COLD_RANGED_READS * old.layers.len());
-        assert_eq!(found(&runs), expected[..1]);
-        let all = ranged
-            .runs_many(fid("body"), &asked)
-            .await
-            .expect("ranged, every term");
-        assert_eq!(found(&all), expected, "by range");
-
-        // Read ahead through one index, then looked up through another sharing
-        // its cache, so the watched reads are the lookup's alone.
-        let cache = new_tier_chunk_cache();
-        ranged_index(&old, Arc::clone(&local))
-            .with_tier_chunk_cache(Arc::clone(&cache))
-            .preload_block_indexes()
-            .await;
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let runs = ranged_index(&old, Arc::clone(&watched) as Arc<dyn StorageProvider>)
-            .with_tier_chunk_cache(cache)
-            .runs_many(fid("body"), &one)
-            .await
-            .expect("preloaded");
-        assert_eq!(found(&runs), expected[..1]);
-        assert_eq!(
-            slice_reads(&watched),
-            OLD_LAYOUT_WARM_READS * old.layers.len()
-        );
-        assert_eq!(
-            watched.most_requests.load(Ordering::SeqCst),
-            old.layers.len(),
-            "each slice's block, then its run"
-        );
-
-        let whole = TermIndex::new(old, String::new(), Arc::clone(&local), None)
-            .with_small_slice_bytes(u64::MAX)
-            .with_promote(Promote::Never);
-        let all = whole.runs_many(fid("body"), &asked).await.expect("whole");
-        assert_eq!(found(&all), expected, "read whole");
-    }
-
-    #[tokio::test]
-    async fn a_preloaded_index_leaves_a_lookup_one_read_per_slice() {
-        // Block indexes read ahead, as an open reads them, then a lookup of a term in both
-        // layers, every read watched.
-        //  - the preload reads every slice's header and block index, and nothing else;
-        //  - the lookup reads no index, only each slice's block and the runs beside it;
-        //  - it answers as a lookup with nothing read ahead.
-        // This test pins the lookup an open leaves a text query: one wave per slice.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let expected = found(
-            &ranged_index(&root, Arc::clone(&local))
-                .runs_many(fid("body"), &[terms[0].as_str()])
-                .await
-                .expect("lookup"),
-        );
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
-        index.preload_block_indexes().await;
-        assert_eq!(
-            watched.reads_past_head.load(Ordering::SeqCst),
-            0,
-            "only indexes read"
-        );
-        let preloaded = slice_reads(&watched);
-        let slices = root
-            .layers
-            .iter()
-            .map(|layer| layer.slices.len())
-            .sum::<usize>();
-        assert_eq!(preloaded, slices, "one index read per slice");
-        let runs = index
-            .runs_many(fid("body"), &[terms[0].as_str()])
-            .await
-            .expect("lookup");
-        assert_eq!(found(&runs), expected);
-        assert_eq!(
-            watched.reads_past_head.load(Ordering::SeqCst),
-            WARM_RANGED_READS * root.layers.len(),
-            "each slice's block and runs"
-        );
-        assert_eq!(
-            slice_reads(&watched) - preloaded,
-            WARM_RANGED_READS * root.layers.len(),
-            "no index read by the lookup"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_preloaded_index_is_not_a_reuse_until_a_lookup_uses_it() {
-        // Indexes sharing one tier chunk cache, promoting reused slices: block
-        // indexes read ahead, then a term looked up twice.
-        //  - the first lookup promotes nothing: the index was read ahead, not
-        //    asked for;
-        //  - the second promotes each slice it read, a reuse;
-        //  - both answer the same.
-        // This test pins promotion counting lookups, not what an open read.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let cache = new_tier_chunk_cache();
-        let index = || {
-            ranged_index(&root, Arc::clone(&local))
-                .with_promote(Promote::Resident)
-                .with_tier_chunk_cache(Arc::clone(&cache))
-        };
-        index().preload_block_indexes().await;
-        let lookup = || async {
-            found(
-                &index()
-                    .runs_many(fid("body"), &[terms[0].as_str()])
-                    .await
-                    .expect("lookup"),
-            )
-        };
-        let first = lookup().await;
-        promotions_settle(&cache).await;
-        assert_eq!(kept(&cache).await.0, 0, "the first lookup promotes nothing");
-        assert_eq!(lookup().await, first);
-        promotions_settle(&cache).await;
-        assert_eq!(
-            kept(&cache).await.0,
-            root.layers.len(),
-            "the second promotes each slice it read"
-        );
-    }
-
-    #[tokio::test]
-    async fn lookups_in_flight_together_through_a_preloaded_index_are_first_reads() {
-        // Block indexes read ahead, then two lookups of a term run together over
-        // slowed storage, promoting reused slices, then a third.
-        //  - the two together promote nothing: neither came back to a slice a
-        //    finished lookup had used;
-        //  - the third promotes each slice it read.
-        // This test pins that the read-ahead mark lasts until a lookup through
-        // it has finished, not until one has started.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let cache = new_tier_chunk_cache();
-        ranged_index(&root, Arc::clone(&local))
-            .with_tier_chunk_cache(Arc::clone(&cache))
-            .preload_block_indexes()
-            .await;
-        let slow = SlowStorage::wrap(Arc::clone(&local), SLOW_GET_DELAY);
-        let lookup = || {
-            let index = ranged_index(&root, Arc::clone(&slow) as Arc<dyn StorageProvider>)
-                .with_promote(Promote::Resident)
-                .with_tier_chunk_cache(Arc::clone(&cache));
-            let term = terms[0].clone();
-            async move {
-                found(
-                    &index
-                        .runs_many(fid("body"), &[term.as_str()])
-                        .await
-                        .expect("lookup"),
-                )
-            }
-        };
-        let (first, second) = join!(lookup(), lookup());
-        assert_eq!(first, second);
-        promotions_settle(&cache).await;
-        assert_eq!(kept(&cache).await.0, 0, "two first lookups promote nothing");
-        assert_eq!(lookup().await, first);
-        promotions_settle(&cache).await;
-        assert_eq!(
-            kept(&cache).await.0,
-            root.layers.len(),
-            "a lookup after a finished one promotes each slice it read"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_span_of_runs_over_the_limit_is_read_after_its_block() {
-        // The resident-index lookup of the run-span test, with the span limit
-        // under any block's runs.
-        //  - each slice's block is read, and then its run: never two reads of
-        //    one slice at once;
-        //  - it answers as the lookup reading the span does.
-        // This test pins the fallback for a block holding a long run.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let cache = new_tier_chunk_cache();
-        let expected = found(
-            &ranged_index(&root, Arc::clone(&local))
-                .with_tier_chunk_cache(Arc::clone(&cache))
-                .runs_many(fid("body"), &[terms[0].as_str()])
-                .await
-                .expect("lookup reading the span"),
-        );
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let runs = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>)
-            .with_tier_chunk_cache(cache)
-            .with_block_runs_max_bytes(0)
-            .runs_many(fid("body"), &[terms[0].as_str()])
-            .await
-            .expect("lookup");
-        assert_eq!(found(&runs), expected);
-        assert_eq!(slice_reads(&watched), WARM_RANGED_READS * root.layers.len());
-        assert_eq!(
-            watched.most_requests.load(Ordering::SeqCst),
-            root.layers.len(),
-            "one read per slice at a time"
-        );
-    }
-
-    #[tokio::test]
-    async fn block_indexes_over_the_preload_limit_are_left_to_the_lookups() {
-        // The same index with its preload limit one byte under its block indexes.
-        //  - the preload reads nothing;
-        //  - a lookup then reads each slice's index, block and runs, and answers.
-        // This test pins that a table too large to read ahead costs no more than before.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let indexes: u64 = root
-            .layers
-            .iter()
-            .flat_map(|layer| &layer.slices)
-            .map(|slice| slice.index_end)
-            .sum();
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>)
-            .with_preload_max_bytes(indexes - 1);
-        index.preload_block_indexes().await;
-        assert_eq!(slice_reads(&watched), 0, "nothing read ahead");
-        let runs = index
-            .runs_many(fid("body"), &[terms[0].as_str()])
-            .await
-            .expect("lookup");
-        assert!(!found(&runs).concat().is_empty());
-        assert_eq!(slice_reads(&watched), COLD_RANGED_READS * root.layers.len());
-    }
-
-    #[tokio::test]
-    async fn locating_terms_in_no_file_reads_nothing() {
-        // A term the index holds, located in no file: a statement whose files were all ruled
-        // out.
-        //  - it locates nothing;
-        //  - and reads no slice.
-        // This test pins that ruling every file out spares the term index lookup.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
-        let located = index
-            .locations(fid("body"), &[terms[0].as_str()], &[])
-            .await
-            .expect("locations");
-        assert!(located.is_empty());
-        assert_eq!(slice_reads(&watched), 0, "no slice read");
-    }
-
-    #[tokio::test]
-    async fn block_indexes_of_more_slices_than_the_preload_limit_are_left_to_the_lookups() {
-        // The same index with its preload limit one slice under its slices, its bytes well in.
-        //  - the preload reads nothing;
-        //  - a lookup then reads each slice's index, block and runs, and answers.
-        // This test pins that an open reads at most one round of block indexes, however many
-        // slices a table has.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let slices = root
-            .layers
-            .iter()
-            .map(|layer| layer.slices.len())
-            .sum::<usize>();
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>)
-            .with_preload_max_slices(slices - 1);
-        index.preload_block_indexes().await;
-        assert_eq!(slice_reads(&watched), 0, "nothing read ahead");
-        let runs = index
-            .runs_many(fid("body"), &[terms[0].as_str()])
-            .await
-            .expect("lookup");
-        assert!(!found(&runs).concat().is_empty());
-        assert_eq!(slice_reads(&watched), COLD_RANGED_READS * root.layers.len());
-
-        // At the limit, every slice's index is read ahead.
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>)
-            .with_preload_max_slices(slices);
-        index.preload_block_indexes().await;
-        assert_eq!(slice_reads(&watched), slices, "one read per slice");
-    }
-
-    #[tokio::test]
-    async fn a_lookup_reads_a_terms_block_and_runs_together() {
-        // Two indexes over one root sharing one tier chunk cache. The first
-        // looks a term up in both layers, leaving the block indexes resident;
-        // the second looks it up again, its reads watched.
-        //  - the second has every slice's block and runs in flight at once;
-        //  - both answer the same.
-        // This test pins a lookup of a resident index as one wave of reads per
-        // slice, not a block read and then a run read.
-        let (local, root, terms, _store) = two_layer_checked_index().await;
-        let cache = new_tier_chunk_cache();
-        let lookup = |storage: Arc<dyn StorageProvider>| {
-            let index = ranged_index(&root, storage).with_tier_chunk_cache(Arc::clone(&cache));
-            let term = terms[0].clone();
-            async move {
-                index
-                    .runs_many(fid("body"), &[term.as_str()])
-                    .await
-                    .expect("lookup")
-            }
-        };
-        let cold = found(&lookup(Arc::clone(&local)).await);
-        let watched = WatchedReads::wrap(Arc::clone(&local), false);
-        let warm = found(&lookup(Arc::clone(&watched) as Arc<dyn StorageProvider>).await);
-        assert_eq!(warm, cold);
-        assert_eq!(root.layers.len(), 2);
-        assert_eq!(
-            watched.most_requests.load(Ordering::SeqCst),
-            WARM_RANGED_READS * root.layers.len(),
-            "each slice's block and runs in flight together"
-        );
-    }
-
     #[tokio::test]
     async fn a_slice_failing_its_checks_is_read_whole_from_then_on() {
         // Three indexes sharing one tier chunk cache look up a term in both
         // layers. The first reads sound storage; for the other two every ranged
         // slice read comes back spoiled, and the resident slices are dropped
         // before the third.
-        //  - the second, its block indexes resident, gets one spoiled wave of
-        //    reads per slice (its block and the runs read beside it), then
-        //    reads each slice whole;
+        //  - the second, its block indexes resident, gets one spoiled block
+        //    read per slice, then reads each slice whole;
         //  - the third, with nothing resident, tries no ranged read;
         //  - all three answer the same.
         // This test pins one failed attempt per bad slice, not one per lookup.
@@ -11788,8 +10255,8 @@ mod tests {
         let attempts = corrupt.spoiled.load(Ordering::SeqCst);
         assert_eq!(
             attempts,
-            WARM_RANGED_READS * root.layers.len(),
-            "one spoiled wave of reads per slice"
+            root.layers.len(),
+            "one spoiled block read per slice"
         );
         cache.lock().expect("tier chunk cache lock").slices =
             Resident::new(RESIDENT_SLICE_BUDGET_BYTES, ResidentSlice::weight);
@@ -15661,33 +14128,32 @@ mod tests {
     }
 
     /// A root GET that fails for now fails the read as retryable I/O and is
-    /// not remembered: the next read loads the root. The open reads the root
-    /// first, and its failure fails neither the open nor the reads after it.
+    /// not remembered: the next read loads the root.
     #[test]
     fn a_transient_root_failure_fails_the_read_and_the_next_one_loads_it() {
         let (_dir, faults, storage, st) = optimized_fault_table();
         drop(st);
-        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, 2);
         let st = Supertable::open(fresh_options(&storage)).expect("open");
-        assert_eq!(faults.fired(), 1, "the open read the root");
         let reader = st.reader().expect("reader");
+        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, 1);
         let e = InfinoError::from(
             reader
                 .count("title", "alpha", BoolMode::Or)
                 .expect_err("the read fails"),
         );
         assert!(matches!(e, InfinoError::Io(_)), "{e}");
-        assert_eq!(faults.fired(), 2, "the failure is the injected one");
+        assert_eq!(faults.fired(), 1, "the failure is the injected one");
         assert!(reader.count("title", "alpha", BoolMode::Or).expect("count") > 0);
     }
 
     /// A root that can never load is fetched once per handle, not once per
-    /// query: by the open, which reads the root, and by no query after it.
+    /// query.
     #[test]
     fn a_root_that_never_loads_is_fetched_once() {
         let (_dir, faults, storage, st) = optimized_fault_table();
         plant_root_at_version(&st, &storage, OLD_ROOT_VERSION);
         drop(st);
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
         let gets = Arc::new(AtomicUsize::new(0));
         for _ in 0..ROOT_GET_PROBES {
             let gets = Arc::clone(&gets);
@@ -15695,12 +14161,11 @@ mod tests {
                 gets.fetch_add(1, Ordering::SeqCst);
             });
         }
-        let st = Supertable::open(fresh_options(&storage)).expect("open");
         let reader = st.reader().expect("reader");
         for _ in 0..ROOT_GET_PROBES {
             assert!(reader.count("title", "alpha", BoolMode::Or).is_err());
         }
-        assert_eq!(gets.load(Ordering::SeqCst), 1, "one GET for the handle");
+        assert_eq!(gets.load(Ordering::SeqCst), 1, "one GET for every query");
     }
 
     /// A root that fails to load for now fails the optimize and writes no
