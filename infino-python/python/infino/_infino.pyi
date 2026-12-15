@@ -1,16 +1,10 @@
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, TypeAlias, TypedDict
+from typing import Any, Literal, TypeAlias
 
 from pyarrow import RecordBatch, Schema, Table as ArrowTable
 
 Metric: TypeAlias = Literal["cosine", "l2sq", "l2", "negdot", "dot"]
 BoolMode: TypeAlias = Literal["or", "and"]
-
-class FieldClause(TypedDict):
-    query: str
-    fields: Sequence[str]
-
-FieldClauseSpec: TypeAlias = FieldClause | tuple[str, Sequence[str]]
 # How much a reindex repairs: "auto" gives each superfile the cheapest repair
 # that makes it current; "rewrite" brings layouts current and leaves superfiles
 # whose terms are stale (reported); "reanalyze" re-tokenizes every stale
@@ -28,8 +22,6 @@ ColdFetchMode: TypeAlias = Literal[
 # type information. For a statically-typed path, convert with
 # `pyarrow.Table.from_pandas(df)`.
 RowData: TypeAlias = RecordBatch | ArrowTable | Sequence[Mapping[str, Any]]
-# A `str` key, or a `(scope, seq)` tuple for the `seq`th commit of writer `scope`.
-IdempotencyToken: TypeAlias = str | tuple[str, int]
 
 def connect(
     uri: str,
@@ -41,8 +33,6 @@ def connect(
     cold_fetch_mode: ColdFetchMode | None = ...,
     validate: bool | None = ...,
     api_key: str | None = ...,
-    request_timeout: float | None = ...,
-    allow_http: bool | None = ...,
 ) -> Connection: ...
 
 def bench_serve_tcp(
@@ -87,13 +77,6 @@ class ConflictError(InfinoError):
     retries were exhausted. Recoverable: nothing partial is visible, so catch it,
     back off, and reissue the append / update / delete."""
 
-class UnavailableError(InfinoError):
-    """Raised when the hosted service could not be reached or did not answer in
-    time: a connection that failed or broke, a request past its
-    ``request_timeout``, or a 502, 503 or 504. Recoverable: the same request may
-    succeed later. A write that timed out may still have been committed, so
-    check before reissuing it."""
-
 class SchemaError(ValueError):
     """Raised when the schema refuses a write: a batch whose types disagree with
     the table, a row document the mapper cannot map, or a schema change the table
@@ -120,6 +103,8 @@ class Connection:
     # field cap; `schema_id`). With `patch`, a dict in the same shape, merge it
     # into the schema — creating the table when there is none — and return
     # the document afterwards; `expected_schema_id` is a compare-and-set.
+    # Not yet available on a hosted (https://) connection; it raises an error
+    # there.
     def schema(
         self,
         name: str,
@@ -129,108 +114,6 @@ class Connection:
     def drop_table(self, name: str, purge: bool = True) -> None: ...
     def list_tables(self) -> list[str]: ...
     def query_sql(self, sql: str) -> ArrowTable: ...
-    # --- Preview operations of Infino Cloud ---
-    # Experimental: the signatures may change. Each is available on an Infino
-    # Cloud connection only and raises `NotImplementedError` on a local one.
-    #
-    # Each returns the parsed JSON body of the service's answer for that
-    # route, unchanged: a field the service left out is absent (not None),
-    # and since the routes are in preview an answer may carry fields that
-    # are not described here. The fields known today are those of the
-    # matching response type in the Rust crate's `infino::hosted` module.
-    #
-    # The agent operations (`find` to `graph_facts`) need the agent APIs
-    # enabled on the account; until then the service answers 403, raised as
-    # `RuntimeError` with `server returned 403` in the message.
-    #
-    # The lines of a full-text-indexed column that hold `literal`. `rerank`
-    # is `{"question": ..., "k": ...}`.
-    def find(
-        self,
-        table: str,
-        field: str,
-        literal: str,
-        *,
-        projection: list[str] | None = None,
-        group_by: str | None = None,
-        line_base: str | None = None,
-        ignore_case: bool | None = None,
-        limit: int | None = None,
-        rerank: dict[str, Any] | None = None,
-    ) -> dict[str, Any]: ...
-    # Whether `rows`, which `statement` returned, answer `question`.
-    def validate(
-        self,
-        table: str,
-        field: str,
-        statement: str,
-        rows: list[dict[str, Any]],
-        question: str | None = None,
-    ) -> dict[str, Any]: ...
-    # Every join among two to eight tables, each as a predicate for `ON`.
-    def join_keys(self, tables: list[str]) -> dict[str, Any]: ...
-    # One table's card: schema with index roles, statistics, sample rows.
-    # A table with no card yet raises `KeyError`.
-    def table_card(
-        self,
-        table: str,
-        *,
-        tier: str | None = None,
-        question: str | None = None,
-        whole: int | None = None,
-        families: int | None = None,
-        pattern: str | None = None,
-        limit: int | None = None,
-    ) -> dict[str, Any]: ...
-    # Several tables' cards rendered as one text for a prompt.
-    def prompt_cards(
-        self,
-        tables: list[str],
-        *,
-        tier: str | None = None,
-        question: str | None = None,
-        overview: bool | None = None,
-    ) -> dict[str, Any]: ...
-    # The service's retrieval sub-agent: the facts that answer `question`.
-    # Each call runs a model loop billed to the account.
-    def sub_agent(
-        self,
-        question: str,
-        *,
-        table: str | None = None,
-        tables: list[str] | None = None,
-        projection: list[str] | None = None,
-        k: int | None = None,
-        answer: bool | None = None,
-        context: str | None = None,
-        facts: list[dict[str, Any]] | None = None,
-        include_transcript: bool | None = None,
-        max_turns: int | None = None,
-        max_wall_secs: int | None = None,
-        playbook: str | None = None,
-    ) -> dict[str, Any]: ...
-    # The rows of other tables that `rows` of `table` point at. Returns
-    # results only where the service has a graph for the database.
-    def graph_expand(
-        self,
-        table: str,
-        rows: list[dict[str, Any]],
-        query: str | None = None,
-        statement: str | None = None,
-    ) -> dict[str, Any]: ...
-    # One SQL statement over `facts`. Returns rows only where the service
-    # has a graph for the database.
-    def graph_facts(self, sql: str) -> dict[str, Any]: ...
-    # Start a load of the files at `request["source"]` into a table.
-    # `request` is in the service's shape; only `source` is required.
-    def load(self, request: dict[str, Any]) -> dict[str, Any]: ...
-    def load_status(self, table: str) -> dict[str, Any]: ...
-    def load_plan_status(self, plan: str) -> dict[str, Any]: ...
-    # Cancels a running load (returns the service's answer) or clears one
-    # that ended (the service answers with no body: None).
-    def cancel_load(self, table: str) -> dict[str, Any] | None: ...
-    # Run a sync pass now on a table loaded with `sync`.
-    def sync(self, table: str, dry_run: bool = False) -> dict[str, Any]: ...
 
 class IndexSpec:
     def __init__(self) -> None: ...
@@ -248,18 +131,9 @@ class IndexSpec:
     # text is never kept, so it cannot be selected, projected, or filtered on.
     # `k1` / `b` are the column's BM25 similarity parameters (defaults 1.2 and
     # 0.75); pass both or neither. The stored score bounds are built with them.
-    # `analyzer` names the base tokenizer: `"standard"` (the default) splits
-    # the text into lowercased words; `"keyword"` keeps each value as one
-    # whole term, case and all; `"pattern"` splits at every run of
-    # characters outside [A-Za-z0-9_] and lowercases, as Lucene's pattern
-    # tokenizer with its default `\W+` does, so `www.Example.com` is `www`,
-    # `example`, `com`; `"split_by_non_alpha"`, for log text, splits at every
-    # ASCII character outside [A-Za-z0-9], underscore included, and
-    # lowercases ASCII letters, as ClickHouse's `splitByNonAlpha` does, so
-    # `send_email` holds `email`. `keyword`, `pattern` and
-    # `split_by_non_alpha` take no stopwords or stemmer.
-    # The three analysis options are keyword-only and come after `b`, so
-    # existing positional calls keep their meaning.
+    # `analyzer` names the base tokenizer; `"standard"`, the default, is the
+    # only one. The three analysis options are keyword-only and come after
+    # `b`, so existing positional calls keep their meaning.
     def fts(
         self,
         column: str,
@@ -276,29 +150,13 @@ class IndexSpec:
     def vector(self, column: str, dim: int, metric: Metric) -> IndexSpec: ...
 
 class Table:
-    # With `idempotency_token`, an append the table already holds returns
-    # without appending again.
-    def append(
-        self, data: RowData, *, idempotency_token: IdempotencyToken | None = None
-    ) -> None: ...
+    def append(self, data: RowData) -> None: ...
     # `append`, naming the source the rows came from; the name becomes part of
     # the superfile's object key. Not available on a hosted table.
-    def append_named(
-        self,
-        data: RowData,
-        source_name: str,
-        *,
-        idempotency_token: IdempotencyToken | None = None,
-    ) -> None: ...
-    # `{"status": "committed", "manifest_id", "committed_ms", "seq"}`,
-    # `{"status": "absent"}`, or `{"status": "expired"}`.
-    def idempotency_token_status(
-        self, token: IdempotencyToken, since_ms: int
-    ) -> dict[str, Any]: ...
+    def append_named(self, data: RowData, source_name: str) -> None: ...
     # `k1` / `b` override the columns' declared parameters for this search
     # only; pass both or neither. Results stay exact — only pruning power is
-    # traded — and nothing is rebuilt. Not yet applied over a hosted
-    # (https://) connection, which scores with the column's declared values.
+    # traded — and nothing is rebuilt.
     def bm25_search(
         self,
         column: str,
@@ -309,20 +167,6 @@ class Table:
         *,
         k1: float | None = ...,
         b: float | None = ...,
-    ) -> ArrowTable: ...
-    # BM25 over several FTS columns, scored best fields: each clause scores a
-    # row by its best column (largest weight * BM25 among its fields), and the
-    # row's score is the sum over the clauses it matches. `clauses` holds
-    # {"query": str, "fields": [str]} dicts or (query, fields) pairs; `mode`
-    # decides whether a row must match any clause ("or") or every clause
-    # ("and"); `weights` multiplies each named column's scores.
-    def bm25_search_fields(
-        self,
-        clauses: Sequence[FieldClauseSpec],
-        k: int,
-        mode: BoolMode | None = ...,
-        weights: Mapping[str, float] | None = ...,
-        projection: Sequence[str] | None = ...,
     ) -> ArrowTable: ...
     def vector_search(
         self,
@@ -428,7 +272,6 @@ class OptimizeOptions:
         target_superfile_size_mb: int | None = ...,
         stale_seal_timeout_ms: int | None = ...,
         recalibrate: Literal["auto", "force", "skip"] | None = ...,
-        # Deprecated: old name of `max_merge_input_mb`; honoured when that is absent.
         max_memory_mb: int | None = ...,
     ) -> None: ...
 

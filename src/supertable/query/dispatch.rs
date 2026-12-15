@@ -20,8 +20,8 @@
 //!     superfile reader and runs the kernel, so superfile opens and cold
 //!     object-store range GETs across hundreds of superfiles are all in
 //!     flight at once on the shared multi-thread query runtime. The one
-//!     ceiling is `SupertableOptions::superfiles_in_flight` (sized from
-//!     the host's memory, at most 1024), so a table of thousands of superfiles does not start
+//!     ceiling is `SupertableOptions::superfiles_in_flight` (256 by
+//!     default), so a table of thousands of superfiles does not start
 //!     thousands of opens together. Never cap the fan-out's task count at
 //!     the reader pool's width — `tokio::spawn` dispatches a task, not an
 //!     OS thread, and object-store GETs are latency-bound, so narrowing
@@ -767,10 +767,9 @@ where
 }
 
 /// [`fanout_with`] for units the caller has ordered by how much they can
-/// still contribute: at most `window(answered)` units are in flight once
-/// `answered` of them have answered, units start in the given order, and
-/// `skip_before_open` is asked about each unit just before its superfile
-/// would be opened — so a unit that can no longer
+/// still contribute: at most `window` units are in flight, units start in
+/// the given order, and `skip_before_open` is asked about each unit just
+/// before its superfile would be opened — so a unit that can no longer
 /// change the outcome (its score ceiling is below the running k-th score)
 /// is never opened at all. Results come back in completion order, which
 /// the callers here merge order-independently.
@@ -826,15 +825,11 @@ pub(crate) type ReplanFuture<'a, P, R> =
 /// the units are issued in the order given, `window` at a time, and when
 /// `replan` resolves the units not yet issued are handed to it and replaced
 /// by what it returns. A plan still unresolved when the last open finishes
-/// is dropped unawaited. With `floor_first`, at most [`FLOOR_WINDOW`] units
-/// are in flight until that many have answered, so a running floor forms
-/// before the window opens wide; a caller whose window is already the one it
-/// wants from the start passes `false`.
-pub(crate) async fn fanout_with_ordered<'a, P, R, B, Fut, S, W>(
+/// is dropped unawaited.
+pub(crate) async fn fanout_with_ordered<'a, P, R, B, Fut, S>(
     reader: &SupertableReader,
     units: Vec<(Arc<SuperfileEntry>, P)>,
-    window: W,
-    floor_first: bool,
+    window: usize,
     skip_before_open: S,
     body: B,
     mut on_result: impl FnMut(&R),
@@ -844,14 +839,12 @@ where
     P: Send + 'static,
     R: Send + 'static,
     S: Fn(&P) -> bool,
-    W: Fn(usize) -> usize,
     B: Fn(Arc<SuperfileReader>, Arc<SuperfileEntry>, Option<Arc<SidecarCache>>, Instant, P) -> Fut
         + Clone
         + Send
         + 'static,
     Fut: Future<Output = Result<R, QueryError>> + Send + 'static,
 {
-    let window = |answered: usize| window(answered).max(1);
     let tiers = OpenTierCounts::for_current_span();
     // Nothing to open — the index answered for every superfile, or the
     // floor ruled them all out — is still an outcome the phase reports.
@@ -863,8 +856,7 @@ where
     }
     trace!(
         units = units.len(),
-        window = window(0),
-        "fanning query out across superfiles in ceiling order"
+        window, "fanning query out across superfiles in ceiling order"
     );
     let ctx = FanoutContext::new(reader, &units, true, reader.open_intent(), tiers.clone()).await;
     let started = Instant::now();
@@ -890,12 +882,12 @@ where
     let mut opened = 0u64;
     let mut pending: VecDeque<(Arc<SuperfileEntry>, P)> = units.into();
     let mut replan = replan;
-    let cap_ahead_of_plan = pending.len() > PENDING_PLAN_MIN_WINDOWS * window(0);
+    let window = window.max(1);
+    let cap_ahead_of_plan = pending.len() > PENDING_PLAN_MIN_WINDOWS * window;
     loop {
-        let window = window(out.len());
         let issue = match (
             replan.is_some() && cap_ahead_of_plan,
-            floor_first && out.len() < FLOOR_WINDOW,
+            out.len() < FLOOR_WINDOW,
         ) {
             (true, _) => PENDING_PLAN_WINDOW
                 .saturating_sub(opened as usize)
@@ -1006,8 +998,7 @@ where
     fanout_with_ordered(
         reader,
         units,
-        |_| window,
-        true,
+        window,
         skip_before_open,
         local_hits_body(kernel),
         on_result,
@@ -1018,7 +1009,7 @@ where
 
 /// The per-unit body of the local-hits fan-outs: run the kernel, tag its
 /// hits with the superfile, and drop the tombstoned ones.
-pub(crate) fn local_hits_body<P, K, Fut>(
+fn local_hits_body<P, K, Fut>(
     kernel: K,
 ) -> impl Fn(
     Arc<SuperfileReader>,
@@ -1124,7 +1115,7 @@ mod fanout_tier_tests {
     use tempfile::TempDir;
     use tokio::{
         sync::Semaphore,
-        time::{Instant, sleep, timeout},
+        time::{Instant, sleep},
     };
 
     use super::*;
@@ -1169,9 +1160,8 @@ mod fanout_tier_tests {
         //  - the writer leaves what it commits in the in-memory reader
         //    cache, so the table that wrote them opens all three from memory.
         //  - a table reopened on the same storage has nothing cached and no
-        //    disk cache, so its first fan-out opens all three against
-        //    storage, by range: the source tier. It keeps the readers it
-        //    opened, so its next fan-out reuses them: the lazy tier.
+        //    disk cache, so all three are opened from storage by range: the
+        //    lazy tier.
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
@@ -1185,7 +1175,6 @@ mod fanout_tier_tests {
         assert_eq!(fanout_tiers(&table).await, [COMMITS, 0, 0, 0, 0, 0]);
 
         let reopened = Supertable::open(options()).expect("reopen");
-        assert_eq!(fanout_tiers(&reopened).await, [0, 0, 0, COMMITS, 0, 0]);
         assert_eq!(fanout_tiers(&reopened).await, [0, 0, COMMITS, 0, 0, 0]);
     }
 
@@ -1227,100 +1216,29 @@ mod fanout_tier_tests {
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let body = {
+            let running = Arc::clone(&running);
             let peak = Arc::clone(&peak);
-            move |_, _, _, _, ()| hold_until_peak(Arc::clone(&running), Arc::clone(&peak), expected)
+            move |_, _, _, _, ()| {
+                let running = Arc::clone(&running);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    sleep(UNIT_TIME).await;
+                    let deadline = Instant::now() + OVERLAP_WAIT;
+                    while peak.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+                        sleep(OVERLAP_POLL).await;
+                    }
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<(), QueryError>(())
+                }
+            }
         };
         let out = fanout_with(&reader, units, false, ReadIntent::Warm, body)
             .await
             .expect("fan-out");
         assert_eq!(out.len(), CAPPED_COMMITS, "every unit ran");
         peak.load(Ordering::SeqCst)
-    }
-
-    /// One unit of a peak fixture: counts itself into `running` and `peak`,
-    /// then holds its slot until `expected` units have run at once.
-    async fn hold_until_peak(
-        running: Arc<AtomicUsize>,
-        peak: Arc<AtomicUsize>,
-        expected: usize,
-    ) -> Result<(), QueryError> {
-        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-        peak.fetch_max(now, Ordering::SeqCst);
-        sleep(UNIT_TIME).await;
-        let deadline = Instant::now() + OVERLAP_WAIT;
-        while peak.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
-            sleep(OVERLAP_POLL).await;
-        }
-        running.fetch_sub(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    /// Superfiles past [`FLOOR_WINDOW`] in the startup fixture, so a fan-out
-    /// held to the floor window starts fewer units than the fixture holds.
-    const PAST_FLOOR: usize = 8;
-    /// Superfiles in the startup fixture, one unit each.
-    const STARTUP_COMMITS: usize = FLOOR_WINDOW + PAST_FLOOR;
-
-    /// The most units of an ordered fan-out over every superfile of `table`
-    /// running at once, its window as wide as the table, with or without
-    /// `floor_first`. Each unit holds its slot until `expected` run at once.
-    async fn ordered_peak(table: &Supertable, floor_first: bool, expected: usize) -> usize {
-        let reader = table.reader().expect("reader");
-        let units: Vec<(Arc<SuperfileEntry>, ())> = reader
-            .manifest()
-            .get_all_superfiles()
-            .iter()
-            .map(|entry| (Arc::clone(entry), ()))
-            .collect();
-        let running = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let body = {
-            let peak = Arc::clone(&peak);
-            move |_, _, _, _, ()| hold_until_peak(Arc::clone(&running), Arc::clone(&peak), expected)
-        };
-        let out = fanout_with_ordered(
-            &reader,
-            units,
-            |_| STARTUP_COMMITS,
-            floor_first,
-            |_: &()| false,
-            body,
-            |_: &()| {},
-            None::<ReplanFuture<'_, (), ()>>,
-        )
-        .await
-        .expect("fan-out");
-        assert_eq!(out.len(), STARTUP_COMMITS, "every unit ran");
-        peak.load(Ordering::SeqCst)
-    }
-
-    /// An ordered fan-out holds its first opens to [`FLOOR_WINDOW`] only when
-    /// asked to: without `floor_first` a window wider than it is open from
-    /// the start.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_ordered_fanout_holds_its_start_to_the_floor_window_only_when_asked() {
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let table =
-            Supertable::create(default_supertable_options().with_storage(storage)).expect("create");
-        for i in 0..STARTUP_COMMITS {
-            let mut writer = table.writer().expect("writer");
-            writer
-                .append(&build_title_batch(&[&format!("title {i}")]))
-                .expect("append");
-            writer.commit().expect("commit");
-        }
-        assert_eq!(
-            ordered_peak(&table, false, STARTUP_COMMITS).await,
-            STARTUP_COMMITS,
-            "without the floor window every unit starts at once"
-        );
-        assert_eq!(
-            ordered_peak(&table, true, FLOOR_WINDOW).await,
-            FLOOR_WINDOW,
-            "with it, no more than the floor window start before they answer"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1350,26 +1268,21 @@ mod fanout_tier_tests {
         );
     }
 
-    /// Superfiles in the plan fixture: one window more than the fan-out needs
-    /// for the cap ahead of a plan to apply.
-    const PLANNED_COMMITS: usize = (PENDING_PLAN_MIN_WINDOWS + 1) * WIDE_WINDOW;
-    /// How long the fixture's plan waits, once the window's opens have all
-    /// started, before it arrives: time for an open the window should have
-    /// held back to start too.
+    /// Superfiles in the plan fixture: more than four windows of them, so the
+    /// cap ahead of a plan applies, and more than the cap lets through.
+    const PLANNED_COMMITS: usize = 40;
+    /// How long the fixture's plan takes to arrive: long after the opens
+    /// issued ahead of it, which do nothing, have finished.
     const PLAN_DELAY: Duration = Duration::from_millis(100);
-    /// How long the fixture's plan waits for the window's opens to start: far
-    /// past what a loaded machine takes, and bounded so that a fan-out that
-    /// starts fewer fails the assertion rather than hanging the test.
-    const WINDOW_START_WAIT: Duration = Duration::from_secs(30);
-    /// Twice the cap, so the cap and not the window is what holds the opens
-    /// ahead of the plan: without it as many as this would start.
-    const WIDE_WINDOW: usize = 2 * PENDING_PLAN_WINDOW;
+    /// A window the fixture exceeds four times over, no narrower than the
+    /// cap, so the cap is what holds.
+    const WIDE_WINDOW: usize = PENDING_PLAN_WINDOW;
 
     /// While a plan is still to come only a few opens run ahead of it, and
     /// the fan-out waits for the plan rather than ending when those finish:
     /// every unit the plan keeps is answered. The opens hold until the plan
     /// is in, as a cold open outlasts the plan's round trip, so what ran
-    /// ahead of the plan is exactly what the cap let through.
+    /// ahead of the plan is exactly what the window let through.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pending_plan_holds_the_fanout_to_a_few_opens_until_it_arrives() {
         let dir = TempDir::new().expect("tempdir");
@@ -1397,18 +1310,12 @@ mod fanout_tier_tests {
         // Opens wait on this until the plan is in; the plan then lets every
         // unit through.
         let gate = Arc::new(Semaphore::new(0));
-        // A permit per open started, so the plan waits for the window's opens
-        // rather than for a time that a loaded machine can outrun.
-        let started = Arc::new(Semaphore::new(0));
         let plan: ReplanFuture<'_, (), ()> = {
             let opened = Arc::clone(&opened);
             let opened_before_plan = Arc::clone(&opened_before_plan);
             let gate = Arc::clone(&gate);
-            let started = Arc::clone(&started);
             Box::pin(async move {
-                let window_started = started.acquire_many(PENDING_PLAN_WINDOW as u32);
-                let _ = timeout(WINDOW_START_WAIT, window_started).await;
-                sleep(PLAN_DELAY).await;
+                tokio::time::sleep(PLAN_DELAY).await;
                 opened_before_plan.store(opened.load(Ordering::Acquire), Ordering::Release);
                 gate.add_permits(PLANNED_COMMITS);
                 let keep_all: Replan<'_, (), ()> = Box::new(|units| (units, Vec::new()));
@@ -1418,10 +1325,8 @@ mod fanout_tier_tests {
         let body = {
             let opened = Arc::clone(&opened);
             let gate = Arc::clone(&gate);
-            let started = Arc::clone(&started);
             move |_, _, _, _, ()| {
                 opened.fetch_add(1, Ordering::AcqRel);
-                started.add_permits(1);
                 let gate = Arc::clone(&gate);
                 async move {
                     gate.acquire().await.expect("gate open").forget();
@@ -1432,8 +1337,7 @@ mod fanout_tier_tests {
         let out = fanout_with_ordered(
             &reader,
             units,
-            |_| WIDE_WINDOW,
-            true,
+            WIDE_WINDOW,
             |_: &()| false,
             body,
             |_: &()| {},

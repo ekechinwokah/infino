@@ -467,8 +467,7 @@ async fn append_replacement_rows(
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> Result<(SuperfileUri, Bytes), AppendPhaseError> {
     let base = inner.manifest.load_full();
-    let built_under = base.table_schema();
-    let built_against = built_under.schema_id();
+    let built_against = base.table_schema().schema_id();
     let id_column = inner.options.id_column.as_str();
     let schema_error = |e: SchemaError| AppendPhaseError::SuperfileBuild {
         message: e.to_string(),
@@ -566,7 +565,7 @@ async fn append_replacement_rows(
         )
         .await
         .map_err(|e| AppendPhaseError::SuperfileBuild {
-            message: e.to_string(),
+            message: format!("packed build: {e}"),
         })?
         .map_err(|e| AppendPhaseError::SuperfileBuild {
             message: format!("packed build: {e}"),
@@ -666,7 +665,6 @@ async fn append_replacement_rows(
         CommitListMetadata {
             schema: schema_change,
             expected_schema_id: Some(built_against),
-            built_schema: Some(built_under),
             ..CommitListMetadata::empty()
         },
         term_contribution.into_iter().collect(),

@@ -28,11 +28,9 @@ use std::{
     time::Instant,
 };
 
-use arrow::compute::{
-    concat_batches, filter_record_batch, interleave, interleave_record_batch, take,
-};
+use arrow::compute::{concat_batches, filter_record_batch, interleave_record_batch, take};
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, RecordBatch, RecordBatchOptions,
+    ArrayRef, BooleanArray, Decimal128Array, Float32Array, RecordBatch, RecordBatchOptions,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -59,16 +57,14 @@ use parquet::{
     arrow::{
         ProjectionMask,
         arrow_reader::{
-            ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
-            RowSelectionPolicy, statistics::StatisticsConverter,
+            ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
         },
         async_reader::{AsyncFileReader, ParquetObjectReader, ParquetRecordBatchStreamBuilder},
     },
     errors::{ParquetError, Result as ParquetResult},
     file::{
-        metadata::{ParquetMetaData, RowGroupMetaData},
+        metadata::ParquetMetaData,
         reader::{ChunkReader, Length},
-        statistics::Statistics as ParquetStatistics,
     },
 };
 use rayon::{ThreadPool, prelude::*};
@@ -77,14 +73,13 @@ use tokio::sync::Semaphore;
 use tracing::{Instrument, Span, warn};
 
 use crate::{
-    error::{capped_column_list, closest_name},
     memory::{
         ConnectionMemoryBudget, over_process_limit, process_limit, process_limit_exceeded,
         process_over_limit,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
-        op_stats::{OpStatsCollector, attached_to_future, timed_section},
+        op_stats::{OpStatsCollector, timed_section},
         rss::total_memory_bytes,
     },
     superfile::{
@@ -104,14 +99,10 @@ use crate::{
             candidate::{CandidatePlan, CandidateScope},
             df_object_store::{EXACT_MERGE_GAP_BYTES, merged_within},
             dispatch::{ReplanFuture, fanout_with_ordered, tombstone_deny_set},
-            exec::{
-                fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
-                match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
-            },
+            exec::metered_exec::MeteredExec,
             read_ahead::BUDGET_SHARE_PERCENT,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
-            widening::{OVER_FETCH_GROWTH_NONE_PASSED, next_want},
         },
         schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, PhysicalSchema, map::FileSchemaMap},
         tombstones::SidecarCache,
@@ -129,8 +120,9 @@ where
     traced_tvf_rows(span, search, RecordBatch::num_rows)
 }
 
-/// [`traced_tvf`] for a search that reports its row count through `rows`,
-/// such as a streamed match that returns the rows it sent.
+/// [`traced_tvf`] for a search whose output counts its rows through `rows`:
+/// one that comes out as several batches, one per superfile, records their
+/// sum.
 pub(crate) fn traced_tvf_rows<T, F>(
     span: Span,
     search: F,
@@ -161,6 +153,12 @@ const CALL_SCOPE_SCHEMA: &str = "search_tvf_call";
 /// name no other call shares (see [`scope_to_call`]).
 static SEARCH_CALL_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Multiply a search's `k` by this each time the exact predicate leaves
+/// fewer than `k` rows standing (see [`fill_top_k`]). Doubling bounds the
+/// total work at about twice the final round's, whatever the predicate's
+/// selectivity turns out to be.
+const OVER_FETCH_GROWTH: usize = 2;
+
 /// How many times `k` a fill may grow to before it gives up and returns
 /// what it has (see [`over_fetch_ceiling`]). Without a ceiling the growth
 /// runs to the table's row count, so a predicate the index cannot bound
@@ -185,7 +183,7 @@ const OVER_FETCH_MAX_HITS: usize = 100_000;
 /// `EXACT_SCOPE_TAKE_ROWS` × [`WHOLE_COLUMN_TAKE_DIVISOR`] rows a chunk this
 /// size is a sparse take, which decodes only the pages its rows land on, so
 /// the predicate's columns over a large superfile never sit in memory whole.
-pub(crate) const EXACT_SCOPE_TAKE_ROWS: usize = 1 << 20;
+const EXACT_SCOPE_TAKE_ROWS: usize = 1 << 20;
 
 /// Rows of the first chunk [`exact_scope`] reads of a variable-width column,
 /// before it knows how many bytes a row decodes to.
@@ -287,23 +285,6 @@ pub(crate) fn scope_to_call(
     }))
 }
 
-/// The table a search table function's scan reads, when `provider` is one
-/// of the search functions' providers (the scan [`scope_to_call`] plans).
-pub(crate) fn searched_reader(provider: &dyn TableProvider) -> Option<&SupertableReader> {
-    let reader = if let Some(table) = provider.downcast_ref::<Bm25Table>() {
-        &table.reader
-    } else if let Some(table) = provider.downcast_ref::<MatchTable>() {
-        &table.reader
-    } else if let Some(table) = provider.downcast_ref::<Bm25FieldsTable>() {
-        &table.reader
-    } else if let Some(table) = provider.downcast_ref::<VectorSearchTable>() {
-        &table.reader
-    } else {
-        &provider.downcast_ref::<HybridSearchTable>()?.reader
-    };
-    Some(reader)
-}
-
 /// One search table-function call with a scan of its own; built by
 /// [`scope_to_call`]. Everything but the logical plan is the wrapped
 /// call's, so a planner that scans this provider directly instead of
@@ -361,8 +342,9 @@ impl TableProvider for CallScopedTable {
 /// through here; error mapping stays with the caller, whose surface it
 /// belongs to.
 ///
-/// The process memory limit is watched around the whole statement (see
-/// [`run_within_process_limit`]).
+/// When the process has a memory limit (see `memory::resident`), the collect
+/// races it, and a process past the limit ends the statement with a
+/// `ResourcesExhausted` refusal.
 pub(crate) async fn collect_plan_metered(
     plan: &Arc<dyn ExecutionPlan>,
     task_ctx: Arc<TaskContext>,
@@ -370,44 +352,42 @@ pub(crate) async fn collect_plan_metered(
 ) -> DfResult<Vec<RecordBatch>> {
     let metered: Arc<dyn ExecutionPlan> =
         Arc::new(MeteredExec::new(Arc::clone(plan), op_stats.clone()));
-    let batches = collect(metered, task_ctx).await?;
+    let collected = collect(metered, task_ctx);
+    let batches = match process_limit() {
+        None => collected.await?,
+        // With a process limit, run the collect as its own task and race it
+        // against the sampler. The streamed batches are never reserved, so
+        // this is the only bound on them.
+        //  - over the limit before we start: refuse without spawning anything.
+        //  - own task, because a plan over cached data can finish all its work
+        //    in one poll, so a check in the same task would only run once the
+        //    result is ready.
+        //  - limit wins: dropping the task stops DataFusion's partition tasks
+        //    and the search functions' fan-out. A batch already being
+        //    processed still finishes first.
+        //  - `biased` checks the limit first, so a reading over it wins even if
+        //    the result lands in the same wakeup.
+        Some(limit) => {
+            if let Some(anon) = process_over_limit(limit) {
+                return Err(over_process_limit(anon, limit));
+            }
+            let collecting = SpawnedTask::spawn(collected);
+            tokio::select! {
+                biased;
+                anon = process_limit_exceeded(limit) => {
+                    return Err(over_process_limit(anon, limit));
+                }
+                joined = collecting => {
+                    joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))??
+                }
+            }
+        }
+    };
     // Harvesting the unwrapped plan and the wrapped one reach the same
     // leaves — the walk dedupes by node identity and sums childless nodes
     // only, and the meter delegates `execute` to this same tree.
     harvest_datafusion_metrics(plan, op_stats);
     Ok(batches)
-}
-
-/// Run one SQL statement, planning through its last batch, raced against the process memory limit
-/// (see `memory::resident`). Planning holds the metadata of every file a scan keeps, which on a
-/// table of tens of thousands of files passes the limit before execution starts; execution streams
-/// batches the connection budget never sees. A refusal is `ResourcesExhausted`, a panic comes back
-/// as `ExecutionJoin`.
-///  - no limit: `statement` runs right here, nothing raced.
-///  - over the limit before it starts: refused, `statement` never runs.
-///  - otherwise it runs on a task of its own, as work over cached data can finish in one poll and a
-///    check in the same task would only run after it. The task keeps this call's span and
-///    `collector`.
-///  - limit wins: the task is dropped, which aborts it (file opens while planning, DataFusion's
-///    partition tasks and the search fan-out while executing). Work already inside a poll finishes
-///    that poll first.
-///  - `biased`: a reading over the limit wins even if the result lands in the same wakeup.
-pub(crate) async fn run_within_process_limit<T: Send + 'static>(
-    collector: Option<Arc<OpStatsCollector>>,
-    statement: impl Future<Output = T> + Send + 'static,
-) -> DfResult<T> {
-    let Some(limit) = process_limit() else {
-        return Ok(statement.await);
-    };
-    if let Some(anon) = process_over_limit(limit) {
-        return Err(over_process_limit(anon, limit));
-    }
-    let running = SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
-    tokio::select! {
-        biased;
-        anon = process_limit_exceeded(limit) => Err(over_process_limit(anon, limit)),
-        joined = running => joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join))),
-    }
 }
 
 /// Fold DataFusion's row instrumentation into the per-query stats after a
@@ -526,9 +506,8 @@ pub(crate) fn validate_projection(
 
 /// Message for a projection naming a column the search output does not
 /// carry. Lists the selectable columns (`_id`, the visible scalar columns,
-/// and the trailing `score`) so the caller can correct the request, after the
-/// closest one when it is close enough to suggest (see [`closest_name`]). The
-/// list is bounded to the names closest to `name` (see [`capped_column_list`]):
+/// and the trailing `score`) so the caller can correct the request. The list
+/// is bounded to a representative sample (see [`crate::error::capped_column_list`]):
 /// a wide table carries thousands of columns, and the whole list in every
 /// rejected projection would run to hundreds of kilobytes in logs and responses.
 fn unknown_column_message(name: &str, output_schema: &SchemaRef) -> String {
@@ -537,11 +516,8 @@ fn unknown_column_message(name: &str, output_schema: &SchemaRef) -> String {
         .iter()
         .map(|f| f.name().as_str())
         .collect();
-    let available = capped_column_list(&names, name);
-    let suggestion = closest_name(name, &names)
-        .map(|closest| format!("did you mean {closest:?}? "))
-        .unwrap_or_default();
-    format!("unknown column {name:?} in projection; {suggestion}valid columns: {available}")
+    let available = crate::error::capped_column_list(&names);
+    format!("unknown column {name:?} in projection; valid columns: {available}")
 }
 
 impl SupertableReader {
@@ -582,13 +558,9 @@ pub(crate) fn candidate_plan_for_filters(
         .map(|c| c.column.as_str())
         .collect();
     let range_cols = manifest.table_schema().range_column_types();
-    CandidatePlan::from_filters(
-        filters,
-        &fts_cols,
-        &range_cols,
-        &|col| manifest.try_fts_tokenizer_for(col),
-        &|col| manifest.field_id(col),
-    )
+    CandidatePlan::from_filters(filters, &fts_cols, &range_cols, &|col| {
+        manifest.try_fts_tokenizer_for(col)
+    })
 }
 
 /// The exact `WHERE` a search table function was handed, ready to run
@@ -648,7 +620,6 @@ impl PushedPredicate {
 }
 
 /// A [`PushedPredicate`] bound to the schema of the batches it checks.
-#[derive(Clone)]
 pub(crate) struct BoundPredicate(Arc<dyn PhysicalExpr>);
 
 impl BoundPredicate {
@@ -692,10 +663,9 @@ pub(crate) fn unqualified(expr: Expr) -> DfResult<Expr> {
 /// whatever the index could bound. Without a predicate that is the whole
 /// job: search `k`, resolve, done. With one, the resolved rows are
 /// checked against the exact predicate; when fewer than `k` survive and
-/// the kernel had more to give, the search is rerun for enough hits to find
-/// `k` at the pass rate seen so far, twice over and at least
-/// [`OVER_FETCH_GROWTH`] times as many ([`next_want`]), until `k` survive,
-/// the kernel runs dry, or the fill hits its ceiling. The survivors, in
+/// the kernel had more to give, the search is rerun for
+/// [`OVER_FETCH_GROWTH`] times as many hits, until `k` survive, the
+/// kernel runs dry, or the fill hits its ceiling. The survivors, in
 /// kernel rank order and cut to `k`, are the result — the `FilterExec`
 /// above re-checks them and drops nothing. Cost scales with the
 /// predicate's selectivity: an exact pushdown pays one round, a bare
@@ -728,8 +698,6 @@ pub(crate) fn unqualified(expr: Expr) -> DfResult<Expr> {
 ///
 /// The predicate's columns are decoded alongside the requested ones for
 /// the check and projected away before the batch is returned.
-///
-/// [`OVER_FETCH_GROWTH`]: crate::supertable::query::widening::OVER_FETCH_GROWTH
 pub(crate) async fn fill_top_k<F, Fut>(
     reader: &SupertableReader,
     k: usize,
@@ -751,7 +719,6 @@ where
         output_schema,
         projection,
         fill_ceiling(reader, k),
-        false,
         search,
     )
     .await
@@ -763,10 +730,6 @@ where
 /// many survive — what a caller wants when it has a better move than
 /// widening, or when its scope already admits only rows the predicate keeps
 /// (see [`exact_scope`]).
-///
-/// With `checked_when_short` the caller checks the predicate exactly when
-/// the fill comes back short, so a fill stops once a round in which no row
-/// passed says the rest of its rounds, up to the ceiling, would find none.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fill_top_k_within<F, Fut>(
     reader: &SupertableReader,
@@ -776,7 +739,6 @@ pub(crate) async fn fill_top_k_within<F, Fut>(
     output_schema: &SchemaRef,
     projection: Option<&[usize]>,
     ceiling: usize,
-    checked_when_short: bool,
     search: F,
 ) -> DfResult<RecordBatch>
 where
@@ -822,17 +784,14 @@ where
         // round that returned no more than the last one is evidence, and
         // treating either as exhaustion under-returns.
         let exhausted = want >= ceiling;
-        let hopeless = checked_when_short
-            && kept.num_rows() == 0
-            && want.saturating_mul(OVER_FETCH_GROWTH_NONE_PASSED) > ceiling;
-        if kept.num_rows() >= k || exhausted || hopeless {
+        if kept.num_rows() >= k || exhausted {
             let rows = kept.num_rows().min(k);
             return kept
                 .slice(0, rows)
                 .project(&requested_positions)
                 .map_err(|e| QueryError::internal(e).into());
         }
-        want = next_want(k, want, kept.num_rows(), ceiling);
+        want = want.saturating_mul(OVER_FETCH_GROWTH).min(ceiling);
     }
 }
 
@@ -874,18 +833,33 @@ pub(crate) async fn exact_scope(
     predicate: &PushedPredicate,
     output_schema: &SchemaRef,
 ) -> DfResult<Option<CandidateScope>> {
-    let Some(check) = RowCheck::new(reader, predicate, output_schema)? else {
+    let manifest = Arc::clone(reader.manifest());
+    let stored = manifest.stored_schema();
+    let id_column = reader.options().id_column.as_str();
+    let mut names = Vec::with_capacity(predicate.columns().len());
+    for &index in predicate.columns() {
+        let name = output_schema.field(index).name();
+        if name == SCORE_COLUMN || name == id_column || stored.field_with_name(name).is_err() {
+            return Ok(None);
+        }
+        names.push(name.clone());
+    }
+    if names.is_empty() {
         return Ok(None);
-    };
-    let check = Arc::new(check);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let out_schema = hit_output_schema(&stored, &refs)?;
+    let fixed_width = out_schema
+        .fields()
+        .iter()
+        .all(|field| field.data_type().primitive_width().is_some());
+    let bound = Arc::new(predicate.bind(&out_schema)?);
+    let names = Arc::new(names);
+    let op_stats = reader.op_stats.clone();
+    let budget = Arc::clone(&manifest.options.connection_memory_budget);
     // Superfiles are checked this many at a time, each holding one chunk:
     // the most the pass holds at once, whatever the table's size.
-    let window = reader
-        .manifest()
-        .options
-        .reader_pool
-        .current_num_threads()
-        .max(1);
+    let window = manifest.options.reader_pool.current_num_threads().max(1);
     // A bounded scope hands each superfile its set, tombstones already
     // subtracted; an unbounded one hands `None`, read as all of its rows.
     let units: Vec<(Arc<SuperfileEntry>, Option<Arc<RoaringBitmap>>)> = scope
@@ -903,7 +877,12 @@ pub(crate) async fn exact_scope(
                      cache: Option<Arc<SidecarCache>>,
                      now: Instant,
                      rows: Option<Arc<RoaringBitmap>>| {
-        let check = Arc::clone(&check);
+        let manifest = Arc::clone(&manifest);
+        let names = Arc::clone(&names);
+        let out_schema = Arc::clone(&out_schema);
+        let bound = Arc::clone(&bound);
+        let op_stats = op_stats.clone();
+        let budget = Arc::clone(&budget);
         async move {
             let candidates = match rows {
                 Some(rows) => rows,
@@ -919,15 +898,82 @@ pub(crate) async fn exact_scope(
                     Arc::new(all)
                 }
             };
-            let kept = check.keep(&r, &candidates).await?;
+            // Fixed-width columns over a superfile a chunk could cover are
+            // read in one take, which reads each column once; past that, in
+            // chunks small enough to stay sparse takes. Variable-width
+            // columns are read in chunks sized by their decoded bytes.
+            let n_docs = usize::try_from(r.n_docs()).map_err(QueryError::internal)?;
+            let whole_file_rows =
+                EXACT_SCOPE_TAKE_ROWS.saturating_mul(WHOLE_COLUMN_TAKE_DIVISOR as usize);
+            let mut take_rows = match (fixed_width, n_docs <= whole_file_rows) {
+                (true, true) => n_docs.max(1),
+                (true, false) => EXACT_SCOPE_TAKE_ROWS,
+                (false, _) => EXACT_SCOPE_FIRST_TAKE_ROWS,
+            };
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut kept = RoaringBitmap::new();
+            let mut remaining = candidates.iter();
+            loop {
+                let chunk: Vec<u32> = remaining.by_ref().take(take_rows).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(stats) = &op_stats {
+                    stats.add_rows_materialized(chunk.len() as u64);
+                }
+                let batch =
+                    take_file_columns(&manifest, &r, chunk.clone(), &refs, &out_schema, &op_stats)
+                        .await
+                        .map_err(QueryError::DataFusion)?;
+                // The chunk's columns count against the connection's budget
+                // while they are checked; a budget they don't fit refuses
+                // the query, as a SQL operator that can't spill is refused.
+                let bytes = batch.get_array_memory_size();
+                let _held = budget.try_reserve(bytes).map_err(|over| {
+                    QueryError::OverBudget(format!("during a WHERE's exact pass, {over}"))
+                })?;
+                if !fixed_width {
+                    let per_row = (bytes / chunk.len()).max(1);
+                    take_rows = (EXACT_SCOPE_TAKE_BYTES / per_row)
+                        .clamp(EXACT_SCOPE_FIRST_TAKE_ROWS, EXACT_SCOPE_TAKE_ROWS);
+                }
+                let bound = Arc::clone(&bound);
+                // The predicate runs over up to a chunk of rows: compute, so
+                // the reader pool takes it rather than the tokio worker. It
+                // hands back the positions it holds at; the chunk maps them
+                // to rows here.
+                let (held, ns) = run_on_pool(
+                    Some(&manifest.options.reader_pool),
+                    "exact scope check: reader pool dropped result",
+                    move || {
+                        timed_section(|| {
+                            bound.mask(&batch).map(|mask| {
+                                mask.iter()
+                                    .enumerate()
+                                    .filter_map(|(at, holds)| (holds == Some(true)).then_some(at))
+                                    .collect::<Vec<usize>>()
+                            })
+                        })
+                    },
+                )
+                .await
+                .map_err(QueryError::internal)?;
+                if let Some(stats) = &op_stats {
+                    stats.add_kernel_cpu_ns(ns);
+                }
+                kept.extend(
+                    held.map_err(QueryError::DataFusion)?
+                        .into_iter()
+                        .map(|at| chunk[at]),
+                );
+            }
             Ok((entry.uri, kept))
         }
     };
     let kept = fanout_with_ordered(
         reader,
         units,
-        |_| window,
-        true,
+        window,
         |_| false,
         body,
         |_| {},
@@ -943,155 +989,6 @@ pub(crate) async fn exact_scope(
         superfiles: scope.superfiles.clone(),
         allow: Some(allow),
     }))
-}
-
-/// A pushed-down predicate bound to the stored columns it reads, checked
-/// over a superfile's rows by decoding those columns for just those rows.
-///
-/// What it holds at once is bounded, whatever the superfile's size:
-/// fixed-width columns over a superfile small enough that its rows are a
-/// dense take ([`WHOLE_COLUMN_TAKE_DIVISOR`]) are read in one take, a
-/// larger one in sparse chunks of [`EXACT_SCOPE_TAKE_ROWS`]; variable-width
-/// columns in chunks of about [`EXACT_SCOPE_TAKE_BYTES`] decoded; and each
-/// chunk is reserved against the connection's memory budget while it is
-/// checked, a budget it doesn't fit refusing the query.
-pub(crate) struct RowCheck {
-    manifest: Arc<ManifestSnapshot>,
-    names: Vec<String>,
-    out_schema: SchemaRef,
-    bound: Arc<BoundPredicate>,
-    fixed_width: bool,
-    op_stats: Option<Arc<OpStatsCollector>>,
-    budget: Arc<ConnectionMemoryBudget>,
-}
-
-impl RowCheck {
-    /// `predicate` bound to the stored columns it reads. `None` when it reads
-    /// no column or one no superfile stores — the score, the id column, an
-    /// index-only text column — so it cannot be evaluated from stored
-    /// columns.
-    pub(crate) fn new(
-        reader: &SupertableReader,
-        predicate: &PushedPredicate,
-        output_schema: &SchemaRef,
-    ) -> DfResult<Option<Self>> {
-        let manifest = Arc::clone(reader.manifest());
-        let stored = manifest.stored_schema();
-        let id_column = reader.options().id_column.as_str();
-        let mut names = Vec::with_capacity(predicate.columns().len());
-        for &index in predicate.columns() {
-            let name = output_schema.field(index).name();
-            if name == SCORE_COLUMN || name == id_column || stored.field_with_name(name).is_err() {
-                return Ok(None);
-            }
-            names.push(name.clone());
-        }
-        if names.is_empty() {
-            return Ok(None);
-        }
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let out_schema = hit_output_schema(&stored, &refs)?;
-        let fixed_width = out_schema
-            .fields()
-            .iter()
-            .all(|field| field.data_type().primitive_width().is_some());
-        let bound = Arc::new(predicate.bind(&out_schema)?);
-        let budget = Arc::clone(&manifest.options.connection_memory_budget);
-        Ok(Some(Self {
-            manifest,
-            names,
-            out_schema,
-            bound,
-            fixed_width,
-            op_stats: reader.op_stats.clone(),
-            budget,
-        }))
-    }
-
-    /// Of `candidates`, rows of the superfile `r` reads, those the
-    /// predicate holds at.
-    pub(crate) async fn keep(
-        &self,
-        r: &Arc<SuperfileReader>,
-        candidates: &RoaringBitmap,
-    ) -> Result<RoaringBitmap, QueryError> {
-        // Fixed-width columns over a superfile a chunk could cover are
-        // read in one take, which reads each column once; past that, in
-        // chunks small enough to stay sparse takes. Variable-width
-        // columns are read in chunks sized by their decoded bytes.
-        let n_docs = usize::try_from(r.n_docs()).map_err(QueryError::internal)?;
-        let whole_file_rows =
-            EXACT_SCOPE_TAKE_ROWS.saturating_mul(WHOLE_COLUMN_TAKE_DIVISOR as usize);
-        let mut take_rows = match (self.fixed_width, n_docs <= whole_file_rows) {
-            (true, true) => n_docs.max(1),
-            (true, false) => EXACT_SCOPE_TAKE_ROWS,
-            (false, _) => EXACT_SCOPE_FIRST_TAKE_ROWS,
-        };
-        let refs: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        let mut kept = RoaringBitmap::new();
-        let mut remaining = candidates.iter();
-        loop {
-            let chunk: Vec<u32> = remaining.by_ref().take(take_rows).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            if let Some(stats) = &self.op_stats {
-                stats.add_rows_materialized(chunk.len() as u64);
-            }
-            let batch = take_file_columns(
-                &self.manifest,
-                r,
-                chunk.clone(),
-                &refs,
-                &self.out_schema,
-                &self.op_stats,
-            )
-            .await
-            .map_err(QueryError::DataFusion)?;
-            // The chunk's columns count against the connection's budget
-            // while they are checked; a budget they don't fit refuses
-            // the query, as a SQL operator that can't spill is refused.
-            let bytes = batch.get_array_memory_size();
-            let _held = self.budget.try_reserve(bytes).map_err(|over| {
-                QueryError::OverBudget(format!("during a WHERE's exact pass, {over}"))
-            })?;
-            if !self.fixed_width {
-                let per_row = (bytes / chunk.len()).max(1);
-                take_rows = (EXACT_SCOPE_TAKE_BYTES / per_row)
-                    .clamp(EXACT_SCOPE_FIRST_TAKE_ROWS, EXACT_SCOPE_TAKE_ROWS);
-            }
-            let bound = Arc::clone(&self.bound);
-            // The predicate runs over up to a chunk of rows: compute, so
-            // the reader pool takes it rather than the tokio worker. It
-            // hands back the positions it holds at; the chunk maps them
-            // to rows here.
-            let (held, ns) = run_on_pool(
-                Some(&self.manifest.options.reader_pool),
-                "exact scope check",
-                move || {
-                    timed_section(|| {
-                        bound.mask(&batch).map(|mask| {
-                            mask.iter()
-                                .enumerate()
-                                .filter_map(|(at, holds)| (holds == Some(true)).then_some(at))
-                                .collect::<Vec<usize>>()
-                        })
-                    })
-                },
-            )
-            .await
-            .map_err(QueryError::internal)?;
-            if let Some(stats) = &self.op_stats {
-                stats.add_kernel_cpu_ns(ns);
-            }
-            kept.extend(
-                held.map_err(QueryError::DataFusion)?
-                    .into_iter()
-                    .map(|at| chunk[at]),
-            );
-        }
-        Ok(kept)
-    }
 }
 
 /// Output column carrying the per-hit score (vector distance or BM25
@@ -1594,7 +1491,7 @@ async fn resolve_columns(
         let out_schema = Arc::clone(&out_schema);
         let decoded: Vec<((usize, RecordBatch), u64)> = run_on_pool(
             Some(&manifest.options.reader_pool),
-            "resolve decode",
+            "resolve decode: reader pool dropped result",
             move || {
                 let name_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
                 resident
@@ -1732,7 +1629,7 @@ pub(crate) async fn take_file_columns(
     let rd = Arc::clone(rd);
     let (batch, ns) = run_on_pool(
         Some(&manifest.options.reader_pool),
-        "file columns decode",
+        "file columns decode: reader pool dropped result",
         move || {
             let name_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
             timed_section(|| take_resident_file(&rd, &locals, &name_refs, &adapter, &out_schema))
@@ -1788,7 +1685,7 @@ pub(crate) async fn read_file_row_group(
         let rd = Arc::clone(rd);
         let (read, ns) = run_on_pool(
             Some(&manifest.options.reader_pool),
-            "row group decode",
+            "row group decode: reader pool dropped result",
             move || {
                 let refs: Vec<&str> = physical.iter().map(String::as_str).collect();
                 let views: Vec<&str> = views.iter().map(String::as_str).collect();
@@ -1950,24 +1847,11 @@ fn take_prefetch_budget() -> &'static Semaphore {
     })
 }
 
-/// The process's [`TAKE_PREFETCH_READS_IN_FLIGHT`] permits. A take holds one
-/// for each read it can have in flight, while it fetches.
+/// The process's [`TAKE_PREFETCH_READS_IN_FLIGHT`] permits; each prefetch read
+/// holds one while it runs.
 fn take_prefetch_reads() -> &'static Semaphore {
     static READS: OnceLock<Semaphore> = OnceLock::new();
     READS.get_or_init(|| Semaphore::new(TAKE_PREFETCH_READS_IN_FLIGHT))
-}
-
-/// What a take fetches ahead, and what its decode needs from the same walk.
-#[derive(Clone)]
-struct TakePrefetch {
-    /// The bytes to fetch, merged.
-    spans: Vec<Range<u64>>,
-    /// The row groups with a hit, in file order.
-    row_groups: Vec<usize>,
-    /// The take's rows numbered as if only `row_groups` were in the file.
-    rows: Vec<u32>,
-    /// Whether `spans` hold every page of every row group in `row_groups`.
-    whole: bool,
 }
 
 /// The column chunks of the `roots` columns (top-level, as the Arrow
@@ -1983,7 +1867,7 @@ fn take_prefetch_spans(
     roots: &[usize],
     max_bytes: u64,
     gap: u64,
-) -> Option<TakePrefetch> {
+) -> Option<Vec<Range<u64>>> {
     let descr = metadata.file_metadata().schema_descr();
     if roots
         .iter()
@@ -1997,21 +1881,16 @@ fn take_prefetch_spans(
         .filter(|&leaf| roots.contains(&descr.get_column_root_idx(leaf)))
         .collect();
     let mut spans: Vec<Range<u64>> = Vec::new();
-    let mut row_groups = Vec::new();
-    let mut rows = Vec::with_capacity(sorted.len());
-    let mut whole = true;
-    let (mut first_row, mut kept_rows, mut next) = (0u64, 0u64, 0usize);
+    let (mut first_row, mut next) = (0u64, 0usize);
     for (index, rg) in metadata.row_groups().iter().enumerate() {
         let end_row = first_row + rg.num_rows() as u64;
         let before = next;
         while next < sorted.len() && u64::from(sorted[next]) < end_row {
-            // At most the row's own number, so it fits in a u32.
-            rows.push((kept_rows + u64::from(sorted[next]) - first_row) as u32);
             next += 1;
         }
         if next > before {
             for &c in &columns {
-                whole &= hit_pages(
+                hit_pages(
                     metadata,
                     index,
                     c,
@@ -2021,26 +1900,18 @@ fn take_prefetch_spans(
                     &mut spans,
                 );
             }
-            row_groups.push(index);
-            kept_rows += end_row - first_row;
         }
         first_row = end_row;
     }
     let merged = merged_within(&spans, gap);
     let bytes: u64 = merged.iter().map(|r| r.end - r.start).sum();
-    (bytes <= max_bytes).then_some(TakePrefetch {
-        spans: merged,
-        row_groups,
-        rows,
-        whole,
-    })
+    (bytes <= max_bytes).then_some(merged)
 }
 
 /// The bytes of leaf column `c` in row group `index` (rows `first_row` to
 /// `end_row`) that a decode of rows `hits` reads, pushed onto `spans`. With
 /// the page index loaded the decode skips pages without a hit, so that is
 /// each page holding one, plus the dictionary page; without it, the chunk.
-/// Whether that is every page of the chunk.
 fn hit_pages(
     metadata: &ParquetMetaData,
     index: usize,
@@ -2049,7 +1920,7 @@ fn hit_pages(
     end_row: u64,
     hits: &[u32],
     spans: &mut Vec<Range<u64>>,
-) -> bool {
+) {
     let (offset, len) = metadata.row_group(index).column(c).byte_range();
     let pages = metadata
         .offset_index()
@@ -2059,13 +1930,13 @@ fn hit_pages(
         .filter(|pages| !pages.is_empty());
     let Some(pages) = pages else {
         spans.push(offset..offset + len);
-        return true;
+        return;
     };
     let first_page = pages[0].offset as u64;
     if first_page > offset {
         spans.push(offset..first_page);
     }
-    let (mut hit, mut every) = (0, true);
+    let mut hit = 0;
     for (i, page) in pages.iter().enumerate() {
         let start_row = first_row + page.first_row_index as u64;
         let page_end_row = pages
@@ -2077,11 +1948,8 @@ fn hit_pages(
         if hit < hits.len() && u64::from(hits[hit]) < page_end_row {
             let start = page.offset as u64;
             spans.push(start..start + page.compressed_page_size as u64);
-        } else {
-            every = false;
         }
     }
-    every
 }
 
 impl AsyncFileReader for ByteSourceAsyncReader {
@@ -2090,10 +1958,9 @@ impl AsyncFileReader for ByteSourceAsyncReader {
             return async move { Ok(bytes) }.boxed();
         }
         // `range_async` resolves mmap/block-resident ranges synchronously
-        // via `try_get_range_sync` (a slice of a mapping, or a small block
-        // file range read with one `pread` on this thread), and only
-        // `await`s a real fetch on a cold miss — the same fast path the FTS
-        // reader's posting fetches ride.
+        // (zero-copy, no I/O) via `try_get_range_sync`, and only `await`s a
+        // real fetch on a cold miss — the same fast path the FTS reader's
+        // posting fetches ride.
         let source = self.source.clone();
         let range = range.start as usize..range.end as usize;
         async move {
@@ -2145,6 +2012,35 @@ impl AsyncFileReader for ByteSourceAsyncReader {
     }
 }
 
+/// The `names` columns at `local_doc_ids` of one superfile, in that order:
+/// decoded on `pool` when its Parquet bytes are resident, streamed through
+/// its byte source otherwise. The split [`resolve_hits`] makes across many
+/// superfiles at once, for a caller holding one.
+pub(crate) async fn take_rows(
+    reader: &Arc<SuperfileReader>,
+    local_doc_ids: &[u32],
+    names: &[&str],
+    pool: &ThreadPool,
+) -> DfResult<RecordBatch> {
+    if !reader.can_take_by_local_doc_ids() {
+        return take_rows_byte_source(reader, local_doc_ids, names, Some(pool), None).await;
+    }
+    let owned_reader = Arc::clone(reader);
+    let ids = local_doc_ids.to_vec();
+    let owned_names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+    run_on_pool(
+        Some(pool),
+        "take rows: reader pool dropped result",
+        move || {
+            let name_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+            owned_reader.take_by_local_doc_ids(&ids, &name_refs)
+        },
+    )
+    .await
+    .map_err(QueryError::internal)?
+    .map_err(|e| DataFusionError::from(QueryError::from(e)))
+}
+
 /// Stream projected rows through a reader's cache-aware byte source.
 ///
 /// Deliberately reports NO planned ranges: whether a take streams page
@@ -2192,11 +2088,6 @@ pub(crate) async fn take_rows_byte_source(
         .await
         .map_err(QueryError::from)?;
     let source = Source::Lazy(reader.byte_source());
-    if let Some(batch) =
-        take_with_constant_chunks(reader, &metadata, local_doc_ids, names, pool, budget).await?
-    {
-        return Ok(batch);
-    }
     // Fetch the take's column chunks at once rather than letting the decode
     // fetch them a row group at a time: a hit set spread over hundreds of
     // row groups otherwise costs that many round trips one after another.
@@ -2207,7 +2098,7 @@ pub(crate) async fn take_rows_byte_source(
         .iter()
         .filter_map(|name| reader.schema().index_of(name).ok())
         .collect();
-    let prefetch = take_prefetch_spans(
+    let spans = take_prefetch_spans(
         &metadata,
         &sorted,
         &roots,
@@ -2218,260 +2109,13 @@ pub(crate) async fn take_rows_byte_source(
         reader,
         source,
         metadata,
-        prefetch,
+        spans,
         local_doc_ids,
         names,
         pool,
         budget,
     )
     .await
-}
-
-/// Per row group, whether every row of `name` holds one value the footer
-/// records exactly (min == max, both exact, no nulls), with the row groups'
-/// minimums. `None` for a float, nested or dictionary column or unreadable
-/// statistics: Parquet's converter reads a dictionary's statistics as its
-/// values' without the checks [`decimal_statistics_fit`] makes, and their
-/// minimums would not have the column's type anyway.
-fn constant_row_groups(
-    metadata: &ParquetMetaData,
-    schema: &Schema,
-    name: &str,
-) -> Option<(ArrayRef, Vec<bool>)> {
-    let field = schema.field_with_name(name).ok()?;
-    if field.data_type().is_floating()
-        || field.data_type().is_nested()
-        || matches!(field.data_type(), DataType::Dictionary(..))
-    {
-        return None;
-    }
-    let converter =
-        StatisticsConverter::try_new(name, schema, metadata.file_metadata().schema_descr()).ok()?;
-    let column = converter.parquet_column_index()?;
-    let row_groups = metadata.row_groups();
-    if !decimal_statistics_fit(field.data_type(), row_groups, column) {
-        return None;
-    }
-    let mins = converter.row_group_mins(row_groups.iter()).ok()?;
-    let maxes = converter.row_group_maxes(row_groups.iter()).ok()?;
-    if mins.data_type() != field.data_type() {
-        return None;
-    }
-    let constant = row_groups
-        .iter()
-        .enumerate()
-        .map(|(i, rg)| {
-            rg.column(column).statistics().is_some_and(|s| {
-                s.null_count_opt() == Some(0) && s.min_is_exact() && s.max_is_exact()
-            }) && mins.is_valid(i)
-                && maxes.is_valid(i)
-                && matches!(
-                    (ScalarValue::try_from_array(&mins, i), ScalarValue::try_from_array(&maxes, i)),
-                    (Ok(min), Ok(max)) if min == max
-                )
-        })
-        .collect();
-    Some((mins, constant))
-}
-
-/// Whether every byte-array minimum and maximum of decimal `column` is
-/// 1 to the decimal's width in bytes long. Parquet's statistics converter
-/// panics on any other length (it indexes the first byte and asserts the
-/// width), and a footer that holds one still parses and decodes. `true` for
-/// a column that is not a decimal.
-fn decimal_statistics_fit(
-    data_type: &DataType,
-    row_groups: &[RowGroupMetaData],
-    column: usize,
-) -> bool {
-    let width = match data_type {
-        DataType::Decimal32(..)
-        | DataType::Decimal64(..)
-        | DataType::Decimal128(..)
-        | DataType::Decimal256(..) => data_type.primitive_width().unwrap_or(0),
-        _ => return true,
-    };
-    row_groups
-        .iter()
-        .all(|rg| match rg.column(column).statistics() {
-            Some(
-                s @ (ParquetStatistics::ByteArray(_) | ParquetStatistics::FixedLenByteArray(_)),
-            ) => [s.min_bytes_opt(), s.max_bytes_opt()]
-                .into_iter()
-                .flatten()
-                .all(|b| (1..=width).contains(&b.len())),
-            _ => true,
-        })
-}
-
-/// Whether `rg` is a row group the column of `constant` holds one value in.
-fn constant_in(constant: &Option<(ArrayRef, Vec<bool>)>, rg: usize) -> bool {
-    constant
-        .as_ref()
-        .is_some_and(|(_, flags)| flags.get(rg).copied().unwrap_or(false))
-}
-
-/// A take where some projected column is constant in some of the hit row
-/// groups: those rows come from the footer, and each column reads only its
-/// other rows. A filtered take over hour-long superfiles otherwise spends
-/// one small GET per row group on a column (such as `time`) whose value the
-/// footer already holds. Columns reading the same rows read them in one
-/// take, so their ranges coalesce as in a take without constants. `None`
-/// when no column has such a row group.
-async fn take_with_constant_chunks(
-    reader: &SuperfileReader,
-    metadata: &Arc<ParquetMetaData>,
-    local_doc_ids: &[u32],
-    names: &[&str],
-    pool: Option<&ThreadPool>,
-    budget: Option<&Arc<ConnectionMemoryBudget>>,
-) -> DfResult<Option<RecordBatch>> {
-    let schema = reader.schema();
-    let starts: Vec<u64> = metadata
-        .row_groups()
-        .iter()
-        .scan(0u64, |next, rg| {
-            let start = *next;
-            *next += rg.num_rows() as u64;
-            Some(start)
-        })
-        .collect();
-    let n_rows = metadata.file_metadata().num_rows().max(0) as u64;
-    if starts.is_empty() || local_doc_ids.iter().any(|&d| u64::from(d) >= n_rows) {
-        return Ok(None);
-    }
-    let doc_rgs: Vec<usize> = local_doc_ids
-        .iter()
-        .map(|&d| {
-            starts
-                .partition_point(|&s| s <= u64::from(d))
-                .saturating_sub(1)
-        })
-        .collect();
-    let constants: Vec<Option<(ArrayRef, Vec<bool>)>> = names
-        .iter()
-        .map(|name| constant_row_groups(metadata, schema, name))
-        .collect();
-    if !constants
-        .iter()
-        .any(|c| doc_rgs.iter().any(|&rg| constant_in(c, rg)))
-    {
-        return Ok(None);
-    }
-    // Columns grouped by the hit rows they read, in first-seen order, with
-    // each column's group.
-    let mut groups: Vec<(Vec<u32>, Vec<&str>)> = Vec::new();
-    let mut slots: Vec<Option<usize>> = Vec::with_capacity(names.len());
-    for (name, c) in names.iter().zip(&constants) {
-        let read_ids: Vec<u32> = local_doc_ids
-            .iter()
-            .zip(&doc_rgs)
-            .filter(|(_, rg)| !constant_in(c, **rg))
-            .map(|(d, _)| *d)
-            .collect();
-        if read_ids.is_empty() {
-            slots.push(None);
-            continue;
-        }
-        let group = match groups.iter().position(|(ids, _)| *ids == read_ids) {
-            Some(group) => group,
-            None => {
-                groups.push((read_ids, Vec::new()));
-                groups.len() - 1
-            }
-        };
-        slots.push(Some(group));
-        groups[group].1.push(name);
-    }
-    let reads = groups.iter().map(|(read_ids, group_names)| async move {
-        let mut sorted = read_ids.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let roots: Vec<usize> = group_names
-            .iter()
-            .filter_map(|name| schema.index_of(name).ok())
-            .collect();
-        let spans = take_prefetch_spans(
-            metadata,
-            &sorted,
-            &roots,
-            TAKE_PREFETCH_MAX_BYTES,
-            EXACT_MERGE_GAP_BYTES,
-        );
-        take_prefetched(
-            reader,
-            Source::Lazy(reader.byte_source()),
-            Arc::clone(metadata),
-            spans,
-            read_ids,
-            group_names,
-            pool,
-            budget,
-        )
-        .await
-    });
-    let read = futures::future::try_join_all(reads).await?;
-    let mut fields = Vec::with_capacity(names.len());
-    let mut columns = Vec::with_capacity(names.len());
-    for ((name, c), slot) in names.iter().zip(constants).zip(slots) {
-        // A column constant in none of the hit row groups is its read as is.
-        let c = match doc_rgs.iter().any(|&rg| constant_in(&c, rg)) {
-            true => c,
-            false => None,
-        };
-        fields.push(
-            schema
-                .field_with_name(name)
-                .map_err(QueryError::internal)?
-                .clone(),
-        );
-        let read = match slot {
-            Some(group) => Some(Arc::clone(read[group].column_by_name(name).ok_or_else(
-                || QueryError::Internal(format!("take read no column {name}")),
-            )?)),
-            None => None,
-        };
-        columns.push((c, read));
-    }
-    let n_hits = local_doc_ids.len();
-    // Assembling the rows is CPU over every hit, so it runs on the reader
-    // pool as the column decodes do.
-    let assembled = run_on_pool_unless_blocking(pool, "take assembly", move || {
-        let mut assembled = Vec::with_capacity(columns.len());
-        for (constant, read) in columns {
-            assembled.push(match (constant, read) {
-                (None, Some(read)) => read,
-                (Some((mins, flags)), read) => {
-                    let mut k = 0;
-                    let picks: Vec<(usize, usize)> = doc_rgs
-                        .iter()
-                        .map(|&rg| match flags.get(rg).copied().unwrap_or(false) {
-                            true => (0, rg),
-                            false => {
-                                k += 1;
-                                (1, k - 1)
-                            }
-                        })
-                        .collect();
-                    let mut sources: Vec<&dyn Array> = vec![mins.as_ref()];
-                    if let Some(read) = &read {
-                        sources.push(read.as_ref());
-                    }
-                    interleave(&sources, &picks)?
-                }
-                (None, None) => return Ok(None),
-            });
-        }
-        RecordBatch::try_new_with_options(
-            Arc::new(Schema::new(fields)),
-            assembled,
-            &RecordBatchOptions::new().with_row_count(Some(n_hits)),
-        )
-        .map(Some)
-    })
-    .await
-    .map_err(QueryError::internal)?;
-    assembled.map_err(|e| QueryError::internal(e).into())
 }
 
 /// Takes whose decode read outside their prefetch and decoded again through
@@ -2485,17 +2129,17 @@ fn take_prefetch_fallbacks() -> u64 {
     TAKE_PREFETCH_FALLBACKS.load(Ordering::Relaxed)
 }
 
-/// Fetch the spans of `prefetch` at once and decode from them on the reader
-/// pool, or with no prefetch stream through `source`, as does a decode that
-/// reads outside it. The prefetch is reserved from `budget` (at most
+/// Fetch `spans` of the take at once and decode from them on the reader
+/// pool, or with no spans stream through `source`, as does a decode that
+/// reads outside them. The prefetch is reserved from `budget` (at most
 /// [`BUDGET_SHARE_PERCENT`] of it, as the scan's read-ahead), and streams
-/// without room there; without room under the cache's write-behind cap it is
-/// fetched but not cached.
+/// without room there; without room in the cache's write queue it is fetched
+/// but not cached.
 async fn take_prefetched(
     reader: &SuperfileReader,
     source: Source,
     metadata: Arc<ParquetMetaData>,
-    prefetch: Option<TakePrefetch>,
+    spans: Option<Vec<Range<u64>>>,
     local_doc_ids: &[u32],
     names: &[&str],
     pool: Option<&ThreadPool>,
@@ -2504,30 +2148,20 @@ async fn take_prefetched(
     let mut prefetched = Vec::new();
     // Held until the decode is done: the prefetched bytes live that long.
     let (mut _reserved, mut _room) = (None, None);
-    let prefetch = prefetch.filter(|p| !p.spans.is_empty());
-    let bytes: u64 = prefetch
-        .iter()
-        .flat_map(|p| &p.spans)
-        .map(|r| r.end - r.start)
-        .sum();
+    let spans = spans.filter(|s| !s.is_empty());
+    let bytes: u64 = spans.iter().flatten().map(|r| r.end - r.start).sum();
     // Bytes the connection's budget has no room for are streamed instead, as
     // the scan's read-ahead leaves them to the scan. Bytes the cache's write
     // queue has no room for are still fetched at once, but not cached: a
     // full queue would drop them anyway, and streaming them reads several
     // times the bytes.
     let reserved = match budget {
-        Some(budget) if prefetch.is_some() => budget
+        Some(budget) if spans.is_some() => budget
             .try_reserve_within_share(bytes as usize, BUDGET_SHARE_PERCENT)
             .map(Some),
         _ => Some(None),
     };
-    if let (Some(prefetch), Some(reserved)) = (prefetch, reserved) {
-        let TakePrefetch {
-            spans,
-            row_groups,
-            rows,
-            whole,
-        } = prefetch;
+    if let (Some(spans), Some(reserved)) = (spans, reserved) {
         _reserved = reserved;
         _room = Some(
             take_prefetch_budget()
@@ -2537,15 +2171,13 @@ async fn take_prefetched(
         );
         let cache_room = reader.byte_source().cache_room_ahead(bytes);
         let cached = cache_room.is_some();
-        // Once per take, not once per read: a take has hundreds of reads, and
-        // a per-read acquire made this shared semaphore's lock a hot spot.
-        let reads = take_prefetch_reads()
-            .acquire_many(spans.len().min(TAKE_PREFETCH_CONCURRENCY) as u32)
-            .await
-            .map_err(QueryError::internal)?;
         let fetched: Vec<Bytes> = stream::iter(spans.iter().cloned().map(|span| {
             let source = source.clone();
             async move {
+                let _read = take_prefetch_reads()
+                    .acquire()
+                    .await
+                    .map_err(QueryError::internal)?;
                 let span = span.start as usize..span.end as usize;
                 match cached {
                     true => source.range_exact_async(span).await,
@@ -2557,10 +2189,8 @@ async fn take_prefetched(
         .buffered(TAKE_PREFETCH_CONCURRENCY)
         .try_collect()
         .await?;
-        // The cache holds room only until the download ends, and the read
-        // permits are not needed for the decode.
+        // The cache holds room only until the download ends.
         drop(cache_room);
-        drop(reads);
         prefetched = spans.into_iter().zip(fetched).collect();
         // The fetch was the I/O; the decode is CPU, and goes to the reader
         // pool, reading only the prefetched bytes.
@@ -2575,15 +2205,14 @@ async fn take_prefetched(
         );
         let ids = local_doc_ids.to_vec();
         let owned: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
-        let decoded = run_on_pool_unless_blocking(pool, "take decode", move || {
-            let names: Vec<&str> = owned.iter().map(String::as_str).collect();
-            let hits = HitRowGroups {
-                row_groups,
-                rows,
-                whole,
-            };
-            take_rows_prefetched(chunks, metadata, &schema, n_docs, hits, &ids, &names)
-        })
+        let decoded = run_on_pool_unless_blocking(
+            pool,
+            "take decode: reader pool dropped result",
+            move || {
+                let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+                take_rows_prefetched(chunks, metadata, &schema, n_docs, &ids, &names)
+            },
+        )
         .await
         .map_err(QueryError::internal)?;
         match decoded {
@@ -2651,21 +2280,13 @@ where
         .await
         .map_err(QueryError::store)?;
     let mask = ProjectionMask::roots(builder.parquet_schema(), plan.col_indices.iter().copied());
-    let (_, selection) = row_selection_for_ids(&plan.sorted);
     let stream = builder
         .with_projection(mask)
-        .with_row_selection(selection)
+        .with_row_selection(plan.selection.clone())
         .build()
         .map_err(QueryError::store)?;
     let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(QueryError::store)?;
     finish_take(&plan, batches, local_doc_ids, names)
-}
-
-/// The row groups a prefetched take decodes, from [`TakePrefetch`].
-struct HitRowGroups {
-    row_groups: Vec<usize>,
-    rows: Vec<u32>,
-    whole: bool,
 }
 
 /// [`take_rows_async`] decoding from `chunks`, synchronously: the reader-pool
@@ -2675,7 +2296,6 @@ fn take_rows_prefetched(
     metadata: Arc<ParquetMetaData>,
     file_schema: &SchemaRef,
     n_docs: u64,
-    hits: HitRowGroups,
     local_doc_ids: &[u32],
     names: &[&str],
 ) -> DfResult<RecordBatch> {
@@ -2683,19 +2303,13 @@ fn take_rows_prefetched(
         Ok(plan) => plan,
         Err(done) => return Ok(done),
     };
-    // Only the row groups with a hit: a row group with none would still read
-    // its dictionary page, which the prefetch leaves out.
-    let (_, selection) = row_selection_for_ids(&hits.rows);
-    let policy = take_selection_policy(hits.whole, file_schema, &plan.col_indices);
     let metadata = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())
         .map_err(QueryError::store)?;
     let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(chunks, metadata);
     let mask = ProjectionMask::roots(builder.parquet_schema(), plan.col_indices.iter().copied());
     let batches: Vec<RecordBatch> = builder
         .with_projection(mask)
-        .with_row_groups(hits.row_groups)
-        .with_row_selection(selection)
-        .with_row_selection_policy(policy)
+        .with_row_selection(plan.selection.clone())
         .build()
         .map_err(QueryError::store)?
         .collect::<Result<_, _>>()
@@ -2703,32 +2317,13 @@ fn take_rows_prefetched(
     finish_take(&plan, batches, local_doc_ids, names)
 }
 
-/// How a prefetched take of the `col_indices` columns of `file_schema`
-/// applies its row selection. A mask reads every page of a row group, also
-/// pages the prefetch skipped, so only a prefetch of `whole` row groups may
-/// choose one; and only for fixed-width columns, where it decodes a dense
-/// take faster. Over strings, selectors decoded faster at every density
-/// measured.
-fn take_selection_policy(
-    whole: bool,
-    file_schema: &SchemaRef,
-    col_indices: &[usize],
-) -> RowSelectionPolicy {
-    let fixed_width = col_indices
-        .iter()
-        .all(|&i| file_schema.field(i).data_type().is_primitive());
-    match whole && fixed_width {
-        true => RowSelectionPolicy::default(),
-        false => RowSelectionPolicy::Selectors,
-    }
-}
-
 /// What a take of `local_doc_ids` decodes: the projected columns, the output
-/// schema, and the rows sorted and distinct.
+/// schema, and the rows as a sorted selection.
 struct TakePlan {
     col_indices: Vec<usize>,
     out_schema: SchemaRef,
     sorted: Vec<u32>,
+    selection: RowSelection,
 }
 
 /// The [`TakePlan`] of a take, or the batch itself when there is nothing to
@@ -2776,15 +2371,16 @@ fn take_plan(
         .map_err(|e| QueryError::internal(e).into());
     }
 
-    // Distinct, sorted ids. Each path builds its own selection from them:
-    // the prefetched one over only the row groups with a hit.
-    let mut sorted = local_doc_ids.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
+    // Distinct, sorted ids → monotonic skip/select runs (decode only the
+    // rows the hits land on, not the whole column). Same selection
+    // contract as `take_by_local_doc_ids` — shared helpers, different
+    // I/O model (async range GETs here vs resident-bytes decode there).
+    let (sorted, selection) = row_selection_for_ids(local_doc_ids);
     Ok(Ok(TakePlan {
         col_indices,
         out_schema,
         sorted,
+        selection,
     }))
 }
 
@@ -2816,63 +2412,6 @@ fn finish_take(
         columns.push(take(selected.column(idx), &indices, None).map_err(QueryError::internal)?);
     }
     RecordBatch::try_new(out_schema, columns).map_err(|e| QueryError::internal(e).into())
-}
-
-/// The arguments a search function takes in its column-first form: how
-/// many, and how an error names them. The single-table function checks a
-/// call against it, and the catalog's table-first form checks against the
-/// same with the table in front, so the two never disagree about a count.
-/// The graph walks, which take the table first only, check against one too.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Arity {
-    /// Fewest arguments.
-    pub(crate) min: usize,
-    /// Most arguments; `min` when none is optional.
-    pub(crate) max: usize,
-    /// The arguments as an error names them, e.g. `"column, query, k[, mode]"`.
-    pub(crate) arguments: &'static str,
-}
-
-impl Arity {
-    /// Whether a column-first call with `got` arguments has the right count.
-    pub(crate) fn takes(&self, got: usize) -> bool {
-        (self.min..=self.max).contains(&got)
-    }
-
-    /// The count an error states with `leading` more arguments in front:
-    /// `3`, `3 or 4` when the last is optional, `3 to 5` when more are.
-    pub(crate) fn count(&self, leading: usize) -> String {
-        let (min, max) = (self.min + leading, self.max + leading);
-        match max - min {
-            0 => min.to_string(),
-            1 => format!("{min} or {max}"),
-            _ => format!("{min} to {max}"),
-        }
-    }
-
-    /// The refusal for a call of `name` that passed `got` arguments after
-    /// the `leading` ones, stated in the form the caller wrote: the leading
-    /// arguments named and counted. `leading` is empty for a column-first
-    /// call and `["table"]` for a table-first one.
-    pub(crate) fn expects(&self, name: &str, got: usize, leading: &[&str]) -> String {
-        let mut named = leading.to_vec();
-        named.push(self.arguments);
-        format!(
-            "{name} expects {} arguments ({}), got {}",
-            self.count(leading.len()),
-            named.join(", "),
-            got + leading.len()
-        )
-    }
-
-    /// Refuses a column-first call of `name` with `got` arguments when that
-    /// is the wrong count.
-    pub(crate) fn check(&self, name: &str, got: usize) -> DfResult<()> {
-        if self.takes(got) {
-            return Ok(());
-        }
-        Err(DataFusionError::Plan(self.expects(name, got, &[])))
-    }
 }
 
 /// Extract a string literal argument (a column name, query text, ...).
@@ -2964,10 +2503,9 @@ mod tests {
     use datafusion::prelude::{col, lit};
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
-        arrow::{ArrowSchemaConverter, ArrowWriter},
-        data_type::FixedLenByteArray,
+        arrow::ArrowWriter,
         file::{
-            metadata::{ColumnChunkMetaData, FileMetaData, PageIndexPolicy, ParquetMetaDataReader},
+            metadata::{FileMetaData, PageIndexPolicy, ParquetMetaDataReader},
             properties::WriterProperties,
         },
         schema::types::{SchemaDescriptor, Type},
@@ -2977,7 +2515,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        runtime_bridge::shared_io_runtime,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder, VectorConfig},
@@ -2987,7 +2524,6 @@ mod tests {
         },
         supertable::{
             Supertable, SupertableOptions,
-            manifest::term_index::{STORAGE_PREFIX, slice_uri},
             query::{fts::TIE_NARROW_BATCH, read_ahead::fixture::Superfile},
             reader_cache::{
                 ColdFetchMode, DiskCacheConfig, DiskCacheStore,
@@ -3161,8 +2697,7 @@ mod tests {
 
         let rows = [5u32, 150, 151, 950];
         let spans = take_prefetch_spans(&metadata, &rows, &[0, 2], TAKE_PREFETCH_MAX_BYTES, 0)
-            .expect("spans")
-            .spans;
+            .expect("spans");
         let covered = |(offset, len): (u64, u64)| {
             spans
                 .iter()
@@ -3200,8 +2735,7 @@ mod tests {
             TAKE_PREFETCH_MAX_BYTES,
             u64::MAX / 2,
         )
-        .expect("spans")
-        .spans;
+        .expect("spans");
         assert_eq!(one, vec![spans[0].start..spans[spans.len() - 1].end]);
     }
 
@@ -3230,9 +2764,8 @@ mod tests {
         assert_eq!(pages(0).len(), 10, "ten pages a row group");
 
         let rows = [5u32, 37, 150];
-        let spans = take_prefetch_spans(&metadata, &rows, &[0], TAKE_PREFETCH_MAX_BYTES, 0)
-            .expect("spans")
-            .spans;
+        let spans =
+            take_prefetch_spans(&metadata, &rows, &[0], TAKE_PREFETCH_MAX_BYTES, 0).expect("spans");
         let covered = |offset: u64, len: u64| {
             spans
                 .iter()
@@ -3257,235 +2790,6 @@ mod tests {
             covered(chunk_start, first_page - chunk_start),
             "the dictionary page"
         );
-    }
-
-    /// `bytes` held only at `prefetch`'s spans, as a prefetched decode reads
-    /// them.
-    fn chunks_of(bytes: &Bytes, prefetch: &TakePrefetch) -> PrefetchedChunks {
-        PrefetchedChunks {
-            len: bytes.len() as u64,
-            spans: prefetch
-                .spans
-                .iter()
-                .map(|s| (s.clone(), bytes.slice(s.start as usize..s.end as usize)))
-                .collect(),
-        }
-    }
-
-    /// The row groups `prefetch` decodes.
-    fn hits_of(prefetch: &TakePrefetch) -> HitRowGroups {
-        HitRowGroups {
-            row_groups: prefetch.row_groups.clone(),
-            rows: prefetch.rows.clone(),
-            whole: prefetch.whole,
-        }
-    }
-
-    /// A prefetched take may use a mask only over whole row groups of
-    /// fixed-width columns.
-    #[test]
-    fn a_mask_needs_whole_row_groups_of_fixed_width_columns() {
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("hits", DataType::Int64, false),
-            Field::new("lang", DataType::LargeUtf8, false),
-        ]));
-        let auto = RowSelectionPolicy::default();
-        assert_eq!(take_selection_policy(true, &schema, &[0]), auto);
-        assert_eq!(
-            take_selection_policy(false, &schema, &[0]),
-            RowSelectionPolicy::Selectors,
-            "pages the prefetch skipped"
-        );
-        assert_eq!(
-            take_selection_policy(true, &schema, &[1]),
-            RowSelectionPolicy::Selectors,
-            "a string column"
-        );
-        assert_eq!(
-            take_selection_policy(true, &schema, &[0, 1]),
-            RowSelectionPolicy::Selectors,
-            "a string among the columns"
-        );
-    }
-
-    /// A dense take with a hit in every page of the row groups it reads
-    /// fetches those row groups whole, so its decode may use a mask, and
-    /// still decodes from its prefetch alone. A row group with no hit stays
-    /// out.
-    #[test]
-    fn dense_take_of_whole_row_groups_decodes_from_its_prefetch_alone() {
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
-        let values = Arc::new(Int64Array::from_iter_values(0..300)) as ArrayRef;
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).expect("batch");
-        let mut bytes = Vec::new();
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(100))
-            .set_data_page_row_count_limit(10)
-            .set_write_batch_size(10)
-            .build();
-        let mut writer =
-            ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(props)).expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-        let bytes = Bytes::from(bytes);
-        let metadata = Arc::new(
-            ParquetMetaDataReader::new()
-                .with_page_index_policy(PageIndexPolicy::Required)
-                .parse_and_finish(&bytes)
-                .expect("metadata"),
-        );
-        // Every other row of row groups 0 and 2: short runs, a hit in every
-        // page of both, none in row group 1.
-        let rows: Vec<u32> = (0..100).chain(200..300).step_by(2).collect();
-        let prefetch =
-            take_prefetch_spans(&metadata, &rows, &[0], TAKE_PREFETCH_MAX_BYTES, 0).expect("spans");
-        assert!(
-            prefetch.whole,
-            "every page of row groups 0 and 2 is fetched"
-        );
-        assert_eq!(prefetch.row_groups, vec![0, 2]);
-        let got = take_rows_prefetched(
-            chunks_of(&bytes, &prefetch),
-            metadata,
-            &schema,
-            300,
-            hits_of(&prefetch),
-            &rows,
-            &["a"],
-        )
-        .expect("decodes from the prefetch alone");
-        let want: Vec<i64> = rows.iter().map(|&r| i64::from(r)).collect();
-        assert_eq!(
-            got.column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("int64")
-                .values(),
-            want.as_slice()
-        );
-    }
-
-    /// A dense take that skips a page between two hit pages decodes from its
-    /// prefetch alone: the decode must not read the skipped page.
-    #[test]
-    fn dense_take_decodes_from_its_prefetch_alone() {
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
-        let values = Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef;
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).expect("batch");
-        let mut bytes = Vec::new();
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(100))
-            .set_data_page_row_count_limit(10)
-            .set_write_batch_size(10)
-            .build();
-        let mut writer =
-            ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(props)).expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-        let bytes = Bytes::from(bytes);
-        let metadata = Arc::new(
-            ParquetMetaDataReader::new()
-                .with_page_index_policy(PageIndexPolicy::Required)
-                .parse_and_finish(&bytes)
-                .expect("metadata"),
-        );
-        // Every other row of pages 0 and 2: short runs, page 1 has no hit.
-        let rows: Vec<u32> = (0..10).chain(20..30).step_by(2).collect();
-        let prefetch =
-            take_prefetch_spans(&metadata, &rows, &[0], TAKE_PREFETCH_MAX_BYTES, 0).expect("spans");
-        assert!(!prefetch.whole, "page 1 is not fetched");
-        let chunks = chunks_of(&bytes, &prefetch);
-        let got = take_rows_prefetched(
-            chunks,
-            metadata,
-            &schema,
-            1000,
-            hits_of(&prefetch),
-            &rows,
-            &["a"],
-        )
-        .expect("decodes from the prefetch alone");
-        let want: Vec<i64> = rows.iter().map(|&r| i64::from(r)).collect();
-        assert_eq!(
-            got.column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("int64")
-                .values(),
-            want.as_slice()
-        );
-    }
-
-    /// A take whose rows skip a whole row group decodes from its prefetch
-    /// alone: the row group with no hit must not read its dictionary page,
-    /// which the prefetch leaves out.
-    #[test]
-    fn take_skipping_a_row_group_decodes_from_its_prefetch_alone() {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "lang",
-            DataType::LargeUtf8,
-            false,
-        )]));
-        const LANGS: [&str; 3] = ["en", "fr", "de"];
-        let values = LargeStringArray::from_iter_values((0..300).map(|i| LANGS[i % 3]));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values) as ArrayRef])
-            .expect("batch");
-        let mut bytes = Vec::new();
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(100))
-            .set_data_page_row_count_limit(10)
-            .set_write_batch_size(10)
-            .build();
-        let mut writer =
-            ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(props)).expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-        let bytes = Bytes::from(bytes);
-        let metadata = Arc::new(
-            ParquetMetaDataReader::new()
-                .with_page_index_policy(PageIndexPolicy::Required)
-                .parse_and_finish(&bytes)
-                .expect("metadata"),
-        );
-        assert!(
-            metadata
-                .row_group(1)
-                .column(0)
-                .dictionary_page_offset()
-                .is_some(),
-            "the column is dictionary encoded"
-        );
-        // Hits in row groups 0 and 2; row group 1 has none.
-        let rows: Vec<u32> = vec![3, 41, 205, 299];
-        let prefetch =
-            take_prefetch_spans(&metadata, &rows, &[0], TAKE_PREFETCH_MAX_BYTES, 0).expect("spans");
-        assert_eq!(prefetch.row_groups, vec![0, 2]);
-        assert_eq!(
-            prefetch.rows,
-            vec![3, 41, 105, 199],
-            "rows of 0 and 2 laid end to end"
-        );
-        let chunks = chunks_of(&bytes, &prefetch);
-        let got = take_rows_prefetched(
-            chunks,
-            metadata,
-            &schema,
-            300,
-            hits_of(&prefetch),
-            &rows,
-            &["lang"],
-        )
-        .expect("decodes from the prefetch alone");
-        let got: Vec<&str> = got
-            .column(0)
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .expect("large utf8")
-            .iter()
-            .map(|v| v.expect("not null"))
-            .collect();
-        let want: Vec<&str> = rows.iter().map(|&r| LANGS[r as usize % 3]).collect();
-        assert_eq!(got, want);
     }
 
     /// A batch of ranges the prefetch holds only some of fetches just the
@@ -3566,14 +2870,12 @@ mod tests {
                 .any(|s| s.start <= offset && offset + len <= s.end)
         };
 
-        let b = take_prefetch_spans(&metadata, &[3], &[1], TAKE_PREFETCH_MAX_BYTES, 0)
-            .expect("spans")
-            .spans;
+        let b =
+            take_prefetch_spans(&metadata, &[3], &[1], TAKE_PREFETCH_MAX_BYTES, 0).expect("spans");
         assert!(covered(&b, 2), "b is leaf 2");
         assert!(!covered(&b, 1), "s.y is not projected");
-        let s = take_prefetch_spans(&metadata, &[3], &[0], TAKE_PREFETCH_MAX_BYTES, 0)
-            .expect("spans")
-            .spans;
+        let s =
+            take_prefetch_spans(&metadata, &[3], &[0], TAKE_PREFETCH_MAX_BYTES, 0).expect("spans");
         assert!(covered(&s, 0) && covered(&s, 1), "both leaves of s");
         assert!(!covered(&s, 2), "b is not projected");
         assert!(take_prefetch_spans(&metadata, &[3], &[2], TAKE_PREFETCH_MAX_BYTES, 0).is_none());
@@ -3595,21 +2897,6 @@ mod tests {
 
     /// A `k` below every cap.
     const SMALL_K: usize = 10;
-
-    /// A round sized from its pass rate asks for enough hits to find `k`
-    /// twice over, never less than double the last and never past the
-    /// ceiling; a round where nothing passed grows sixteenfold.
-    #[test]
-    fn the_next_round_is_sized_from_the_pass_rate() {
-        // 2 of 160 passed: 10 need 800 at that rate, 1,600 twice over.
-        assert_eq!(next_want(10, 160, 2, 10_000), 1_600);
-        // 9 of 10 passed: 12 at that rate, 24 twice over.
-        assert_eq!(next_want(10, 10, 9, 10_000), 24);
-        // All passed but fewer than k came back: doubling is the least.
-        assert_eq!(next_want(10, 100, 100, 10_000), 200);
-        assert_eq!(next_want(10, 160, 0, 10_000), 2_560);
-        assert_eq!(next_want(10, 1_000, 1, 10_000), 10_000);
-    }
 
     /// The over-fetch ceiling is bounded from above in every direction a
     /// caller can push it, and never below the `k` that was asked for.
@@ -4261,14 +3548,14 @@ mod tests {
             .await
             .expect("metadata");
         let root = reader.schema().index_of("title").expect("title");
-        let mut prefetch =
+        let mut spans =
             take_prefetch_spans(&metadata, &[0, 3], &[root], u64::MAX, 0).expect("spans");
-        let take = |prefetch| {
+        let take = |spans| {
             take_prefetched(
                 &reader,
                 Source::Lazy(reader.byte_source()),
                 Arc::clone(&metadata),
-                prefetch,
+                spans,
                 &[3, 0],
                 &["title"],
                 None,
@@ -4276,7 +3563,7 @@ mod tests {
             )
         };
         let before = take_prefetch_fallbacks();
-        let whole = take(Some(prefetch.clone())).await.expect("take");
+        let whole = take(Some(spans.clone())).await.expect("take");
         assert_eq!(titles_of(&whole), vec!["delta", "alpha"]);
         assert_eq!(
             take_prefetch_fallbacks(),
@@ -4285,9 +3572,9 @@ mod tests {
         );
 
         // A prefetch missing its last span cannot decode on its own.
-        let last = prefetch.spans.pop().expect("a span");
-        prefetch.spans.push(last.start..last.end - 1);
-        let partial = take(Some(prefetch)).await.expect("take");
+        let last = spans.pop().expect("a span");
+        spans.push(last.start..last.end - 1);
+        let partial = take(Some(spans)).await.expect("take");
         assert_eq!(partial, whole);
         assert!(
             take_prefetch_fallbacks() > before,
@@ -4295,236 +3582,10 @@ mod tests {
         );
     }
 
-    /// The row of `rating` that holds its only null.
-    const RATING_NULL_ROW: i64 = 1;
-
-    /// A take reads a column only in the row groups where it varies: in the
-    /// others the footer's exact min == max is every row's value. The rows,
-    /// in request order and with repeats, match the column's own.
-    #[tokio::test]
-    async fn a_take_serves_constant_row_groups_from_statistics() {
-        let schema: Arc<Schema> = Arc::new(Schema::new(vec![
-            decimal128_id_field("doc_id"),
-            Field::new("day", DataType::Int64, false),
-            Field::new("views", DataType::Int64, false),
-            Field::new("rating", DataType::Int64, true),
-        ]));
-        let mut opts = BuilderOptions::new(schema.clone(), "doc_id", vec![], vec![]);
-        opts.row_group_size = 1000;
-        let mut b = SuperfileBuilder::new(opts).expect("builder");
-        // `day` is constant in the first and last row groups only.
-        let day = |i: i64| match i {
-            0..1000 => 7,
-            1000..2000 => i % 3,
-            _ => 9,
-        };
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(decimal128_ids(0..3000)),
-                Arc::new(Int64Array::from_iter_values((0..3000).map(day))),
-                Arc::new(Int64Array::from_iter_values((0..3000).map(|i| i * 10))),
-                // Equal minimum and maximum everywhere, with a null in the
-                // first row group.
-                Arc::new(Int64Array::from_iter(
-                    (0..3000).map(|i| (i != RATING_NULL_ROW).then_some(7)),
-                )),
-            ],
-        )
-        .expect("build batch");
-        b.add_batch(&batch, &[]).expect("add_batch");
-        let bytes = Bytes::from(b.finish().expect("finish"));
-        // A reader over its own recording source, with its footer and page
-        // index loaded, and the ranges it has read so far.
-        let open = || async {
-            let source = Arc::new(RecordingSource::new(bytes.clone()));
-            let reader = SuperfileReader::open_lazy(Arc::clone(&source) as Arc<dyn LazyByteSource>)
-                .await
-                .expect("open lazy");
-            let metadata = reader
-                .parquet_metadata_with_page_index()
-                .await
-                .expect("metadata");
-            let read = source.ranges().len();
-            (source, reader, metadata, read)
-        };
-        let (source, reader, metadata, _) = open().await;
-        let (_, constant) =
-            constant_row_groups(&metadata, reader.schema(), "day").expect("statistics");
-        assert_eq!(constant, vec![true, false, true]);
-        assert!(
-            constant_row_groups(&metadata, reader.schema(), "views")
-                .expect("statistics")
-                .1
-                .iter()
-                .all(|c| !c)
-        );
-
-        let ids = [2500u32, 10, 1500, 10, 1001];
-        let batch = take_rows_byte_source(&reader, &ids, &["day", "views"], None, None)
-            .await
-            .expect("take");
-        let column = |name: &str| -> Vec<i64> {
-            batch
-                .column_by_name(name)
-                .expect("column")
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("int64")
-                .values()
-                .to_vec()
-        };
-        let want_day: Vec<i64> = ids.iter().map(|&i| day(i64::from(i))).collect();
-        let want_views: Vec<i64> = ids.iter().map(|&i| i64::from(i) * 10).collect();
-        assert_eq!(column("day"), want_day);
-        assert_eq!(column("views"), want_views);
-        assert_eq!(
-            batch
-                .schema()
-                .field_with_name("day")
-                .expect("day")
-                .data_type(),
-            &DataType::Int64
-        );
-
-        // `day` alone in its constant row groups reads nothing past the
-        // footer and page index.
-        let read = source.ranges().len();
-        let constant_ids = [2500u32, 10, 999];
-        let days = take_rows_byte_source(&reader, &constant_ids, &["day"], None, None)
-            .await
-            .expect("take");
-        assert_eq!(
-            days.column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("int64")
-                .values()
-                .to_vec(),
-            vec![9, 7, 7]
-        );
-        assert_eq!(
-            source.ranges().len(),
-            read,
-            "a constant take reads no column"
-        );
-
-        // Columns reading the same rows read them together: with `day`
-        // served from the footer, `views` and `doc_id` read the same ranges
-        // as a take of those two alone.
-        let ranges_of = |names: &'static [&'static str]| {
-            let open = &open;
-            async move {
-                let (source, reader, _, read) = open().await;
-                take_rows_byte_source(&reader, &constant_ids, names, None, None)
-                    .await
-                    .expect("take");
-                source.ranges().split_off(read)
-            }
-        };
-        let together = ranges_of(&["views", "doc_id"]).await;
-        assert!(!together.is_empty());
-        assert_eq!(ranges_of(&["day", "views", "doc_id"]).await, together);
-
-        // A row group holding a null is not constant though its minimum
-        // and maximum agree: its null row stays null, read from the column.
-        let rating = |ids: &[u32]| {
-            let open = &open;
-            let ids = ids.to_vec();
-            async move {
-                let (source, reader, _, read) = open().await;
-                let batch = take_rows_byte_source(&reader, &ids, &["rating"], None, None)
-                    .await
-                    .expect("take");
-                let column = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("int64")
-                    .iter()
-                    .collect::<Vec<_>>();
-                (column, source.ranges().len() - read)
-            }
-        };
-        let (null_row, reads) = rating(&[RATING_NULL_ROW as u32]).await;
-        assert_eq!(null_row, vec![None]);
-        assert!(reads > 0, "the null row's row group is read");
-        let (constant_row, reads) = rating(&[1500]).await;
-        assert_eq!(constant_row, vec![Some(7)]);
-        assert_eq!(
-            reads, 0,
-            "a row group without nulls is served from statistics"
-        );
-    }
-
-    /// The bytes of a `Decimal128` value.
-    const DECIMAL128_BYTES: usize = 16;
-
-    /// A footer whose decimal minimum or maximum is empty, or wider than the
-    /// decimal, leaves the column without constant row groups rather than
-    /// panicking in Parquet's statistics converter, as a column that reads
-    /// it as a dictionary of decimals does; one of the decimal's width still
-    /// reads.
-    #[test]
-    fn malformed_decimal_statistics_are_not_constant() {
-        let schema = Schema::new(vec![decimal128_id_field("doc_id")]);
-        let dictionary = Schema::new(vec![Field::new(
-            "doc_id",
-            DataType::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(DataType::Decimal128(38, 0)),
-            ),
-            false,
-        )]);
-        let descr = Arc::new(
-            ArrowSchemaConverter::new()
-                .convert(&schema)
-                .expect("parquet schema"),
-        );
-        let metadata = |min: Vec<u8>| {
-            let stats = ParquetStatistics::fixed_len_byte_array(
-                Some(FixedLenByteArray::from(min)),
-                Some(FixedLenByteArray::from(vec![0u8; DECIMAL128_BYTES])),
-                None,
-                Some(0),
-                false,
-            );
-            let column = ColumnChunkMetaData::builder(descr.column(0))
-                .set_statistics(stats)
-                .build()
-                .expect("column");
-            let row_group = RowGroupMetaData::builder(Arc::clone(&descr))
-                .set_num_rows(1)
-                .set_column_metadata(vec![column])
-                .build()
-                .expect("row group");
-            ParquetMetaData::new(
-                FileMetaData::new(0, 1, None, None, Arc::clone(&descr), None),
-                vec![row_group],
-            )
-        };
-        for min in [Vec::new(), vec![0u8; DECIMAL128_BYTES + 1]] {
-            let len = min.len();
-            let metadata = metadata(min);
-            assert!(
-                constant_row_groups(&metadata, &schema, "doc_id").is_none(),
-                "a {len}-byte minimum"
-            );
-            assert!(
-                constant_row_groups(&metadata, &dictionary, "doc_id").is_none(),
-                "a {len}-byte minimum of a dictionary"
-            );
-        }
-        let (_, constant) =
-            constant_row_groups(&metadata(vec![0u8; DECIMAL128_BYTES]), &schema, "doc_id")
-                .expect("statistics");
-        assert_eq!(constant, vec![true]);
-    }
-
     /// A take reserves its prefetch from the connection's budget and gives it
     /// back when done; with no room there it streams instead. With no room
-    /// under the cache's write-behind cap it still prefetches. The same rows
-    /// either way.
+    /// in the cache's write queue it still prefetches. The same rows either
+    /// way.
     #[tokio::test]
     async fn a_take_without_room_streams_the_same_rows() {
         let source = Superfile::new(titled_superfile_bytes(), false);
@@ -4565,7 +3626,7 @@ mod tests {
         assert_eq!(take(Arc::clone(&full)).await, batch);
         assert_eq!(full.peak(), 0, "no room in the budget: nothing reserved");
 
-        source.has_room.store(false, Ordering::Relaxed);
+        source.keeps.store(false, Ordering::Relaxed);
         let roomy = ConnectionMemoryBudget::measured();
         assert_eq!(take(Arc::clone(&roomy)).await, batch);
         assert!(roomy.peak() > 0, "no room in the cache: still prefetched");
@@ -5011,8 +4072,7 @@ mod tests {
         assert!(after_first > 0, "the first take reads storage");
         assert_eq!(take(), first);
         // The FTS subsection is read through, never kept, by design; what the
-        // take read is kept. Only superfile reads are counted: with no metadata
-        // disk cache, a fresh handle reads the term index from storage again.
+        // take read is kept.
         let reader = open().reader().expect("reader");
         let entry = &reader.manifest().superfiles[0];
         let (fts_at, fts_len) = entry
@@ -5020,13 +4080,8 @@ mod tests {
             .as_ref()
             .and_then(|o| o.fts)
             .expect("an FTS subsection");
-        let superfile = entry.storage_path();
-        assert!(
-            !recording.ranges_of_since(&superfile, 0).is_empty(),
-            "the first take reads the superfile by range"
-        );
         let outside: Vec<Range<u64>> = recording
-            .ranges_of_since(&superfile, after_first)
+            .ranges_since(after_first)
             .into_iter()
             .filter(|r| r.start < fts_at || r.end > fts_at + fts_len)
             .collect();
@@ -5035,120 +4090,6 @@ mod tests {
             Vec::<Range<u64>>::new(),
             "the second take reads nothing again"
         );
-    }
-
-    /// Rows of the table whose term index slice is over the small-slice size.
-    const LARGE_SLICE_ROWS: usize = 30_000;
-    /// The size up to which a checked term index slice is read whole.
-    const SMALL_SLICE_BYTES_PINNED: u64 = 256 * 1024;
-    /// Spreads each row's own word over many values, so no two rows share it.
-    const WORD_SPREAD: usize = 7919;
-    /// Rows that also hold [`RARE_WORD`].
-    const RARE_ROWS: [usize; 2] = [7, 20_000];
-    /// A word only [`RARE_ROWS`] hold.
-    const RARE_WORD: &str = "needle";
-
-    /// A search on a table whose term index slice is over the small-slice size
-    /// reads it by range, and answers right.
-    #[test]
-    fn a_search_reads_a_large_term_index_slice_by_range() {
-        // One commit of rows that each hold two words no other row holds, so
-        // its term index slice is far over the small-slice size; two rows also
-        // hold a rare word. No disk cache, the default.
-        //  - a search for the rare word, and one for a row's own word, return
-        //    exactly the rows that hold it;
-        //  - no read of a slice over the small-slice size covers all of it, and
-        //    the first search makes no whole GET of one (the second reuses the
-        //    slice, which reads it whole in the background).
-        // This test pins the ranged slice read under a real search, where the
-        // index's runs and level heads choose the superfiles it reads.
-        let storage_dir = TempDir::new().expect("storage tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        let titles: Vec<String> = (0..LARGE_SLICE_ROWS)
-            .map(|i| match RARE_ROWS.contains(&i) {
-                true => format!("row{i} word{} {RARE_WORD}", i * WORD_SPREAD),
-                false => format!("row{i} word{}", i * WORD_SPREAD),
-            })
-            .collect();
-        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
-        let producer =
-            Supertable::create(default_supertable_options().with_storage(Arc::clone(&local)))
-                .expect("create producer");
-        let mut w = producer.writer().expect("writer");
-        w.append(&build_title_batch(&refs)).expect("append");
-        w.commit().expect("commit");
-        drop(producer);
-
-        let recording = RecordingStorage::over(local);
-        let table = Supertable::open(
-            default_supertable_options()
-                .with_storage(Arc::clone(&recording) as Arc<dyn StorageProvider>),
-        )
-        .expect("open");
-        let search = |word: &str| -> Vec<String> {
-            let batches = table
-                .reader()
-                .expect("reader")
-                .bm25_search(
-                    "title",
-                    word,
-                    10,
-                    Bm25SearchOptions::new(),
-                    Some(&["title"]),
-                )
-                .expect("bm25");
-            let mut found: Vec<String> = batches
-                .iter()
-                .flat_map(|b| {
-                    let column = b.column_by_name("title").expect("title");
-                    let titles = column
-                        .as_any()
-                        .downcast_ref::<LargeStringArray>()
-                        .expect("large string titles");
-                    (0..titles.len()).map(|i| titles.value(i).to_string())
-                })
-                .collect();
-            found.sort();
-            found
-        };
-        let mut rare: Vec<String> = RARE_ROWS.iter().map(|&i| titles[i].clone()).collect();
-        rare.sort();
-        assert_eq!(search(RARE_WORD), rare);
-        // Taken before the second search, whose reuse of the slice reads it
-        // whole in the background.
-        let whole_reads = recording.gets();
-        assert_eq!(search("row123"), vec![titles[123].clone()]);
-
-        let reader = table.reader().expect("reader");
-        let index = shared_io_runtime()
-            .block_on(reader.manifest().term_index())
-            .expect("term index")
-            .expect("a term index");
-        let large: HashMap<String, u64> = index
-            .root()
-            .layers
-            .iter()
-            .flat_map(|layer| &layer.slices)
-            .filter(|slice| slice.len > SMALL_SLICE_BYTES_PINNED)
-            .map(|slice| (slice_uri(&slice.content_hash), slice.len))
-            .collect();
-        assert!(!large.is_empty(), "a slice over the small-slice size");
-        let reads = recording.ranges_containing(&format!("{STORAGE_PREFIX}slice-"));
-        assert!(
-            reads.iter().any(|(uri, _)| large.contains_key(uri)),
-            "a large slice read by range"
-        );
-        for (uri, range) in &reads {
-            if let Some(&len) = large.get(uri) {
-                assert!(range.end - range.start < len, "{uri} read whole: {range:?}");
-            }
-        }
-        let whole: Vec<&String> = whole_reads
-            .iter()
-            .filter(|uri| large.contains_key(*uri))
-            .collect();
-        assert!(whole.is_empty(), "large slices read whole: {whole:?}");
     }
 
     #[test]

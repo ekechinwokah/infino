@@ -4,7 +4,7 @@
 //! Catalog-level search table-valued functions.
 //!
 //! The single-table search TVFs (`bm25_search` / `bm25_search_prefix` /
-//! `bm25_search_fields` / `vector_search` / `hybrid_search` / `token_match` / `exact_match`)
+//! `vector_search` / `hybrid_search` / `token_match` / `exact_match`)
 //! capture one supertable reader and take column-first arguments — they
 //! bind to the lone `FROM supertable` provider. Under the catalog,
 //! several tables share one session, so the TVF can't know which table
@@ -19,9 +19,9 @@
 //! compose on its output.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 use arrow_schema::SchemaRef;
@@ -37,27 +37,16 @@ use super::Connection;
 use crate::supertable::query::exec::graph_exec::{GraphFunc, Traversal};
 use crate::{
     InfinoError,
-    error::capped_column_list,
     runtime_metrics::op_stats::{self, OpStatsCollector},
     supertable::{
         error::QueryError,
         handle::SupertableReader,
-        query::{
-            exec::{
-                common::{Arity, arg_to_string},
-                fields_exec::{BM25_FIELDS_ARITY, BM25_FIELDS_UDTF, Bm25FieldsFunc},
-                fts_exec::{
-                    BM25_PREFIX_SEARCH_ARITY, BM25_PREFIX_UDTF, BM25_SEARCH_ARITY,
-                    BM25_SEARCH_UDTF, Bm25PrefixFunc, Bm25SearchFunc,
-                },
-                hybrid_exec::{HYBRID_SEARCH_ARITY, HYBRID_SEARCH_UDTF, HybridSearchFunc},
-                match_exec::{
-                    EXACT_MATCH_ARITY, EXACT_MATCH_UDTF, ExactMatchFunc, TOKEN_MATCH_ARITY,
-                    TOKEN_MATCH_UDTF, TokenMatchFunc,
-                },
-                vector_exec::{VECTOR_SEARCH_ARITY, VECTOR_SEARCH_UDTF, VectorSearchFunc},
-            },
-            text_match::register_text_match,
+        query::exec::{
+            common::arg_to_string,
+            fts_exec::{BM25_PREFIX_UDTF, BM25_SEARCH_UDTF, Bm25PrefixFunc, Bm25SearchFunc},
+            hybrid_exec::{HYBRID_SEARCH_UDTF, HybridSearchFunc},
+            match_exec::{EXACT_MATCH_UDTF, ExactMatchFunc, TOKEN_MATCH_UDTF, TokenMatchFunc},
+            vector_exec::{VECTOR_SEARCH_UDTF, VectorSearchFunc},
         },
         schema::sql_schema,
     },
@@ -89,41 +78,6 @@ struct ResolvedTable {
     scalar_schema: SchemaRef,
 }
 
-/// The catalog tables one SQL statement reads, each counted once into its
-/// op's `tables_read`. One set serves the statement's relations and every
-/// search and graph function in it, so a table named in both places counts
-/// once. A table is keyed by its connection as well as its name, because an
-/// attached graph's edge table lives in another catalog and may share a name
-/// with a table of this one.
-pub(crate) struct TableReads {
-    stats: Arc<OpStatsCollector>,
-    seen: Mutex<HashSet<(usize, String)>>,
-}
-
-impl TableReads {
-    pub(crate) fn new(stats: Arc<OpStatsCollector>) -> Self {
-        Self {
-            stats,
-            seen: Mutex::new(HashSet::new()),
-        }
-    }
-
-    /// Record that the statement read `name` of `conn`.
-    pub(crate) fn record(&self, conn: &Connection, name: &str) {
-        // The connection's shared state identifies its catalog: clones of
-        // one connection share it, and it outlives the statement.
-        let key = (Arc::as_ptr(&conn.inner) as usize, name.to_string());
-        let first = self
-            .seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key);
-        if first {
-            self.stats.add_table_read();
-        }
-    }
-}
-
 /// Opens catalog tables by name (once per query) for the search TVFs.
 /// Shared across the four TVF adapters registered for one query.
 struct TableResolver {
@@ -134,9 +88,6 @@ struct TableResolver {
     /// `query_sql`, while resolution runs later on runtime threads where
     /// the scope's thread-local is invisible.
     op_stats: Option<Arc<OpStatsCollector>>,
-    /// Where the statement counts the tables it reads; `None` when it
-    /// counts none (no scope, or a statement that only describes tables).
-    reads: Option<Arc<TableReads>>,
 }
 
 impl fmt::Debug for TableResolver {
@@ -146,12 +97,11 @@ impl fmt::Debug for TableResolver {
 }
 
 impl TableResolver {
-    fn new(conn: Connection, reads: Option<Arc<TableReads>>) -> Self {
+    fn new(conn: Connection) -> Self {
         Self {
             conn,
             cache: Mutex::new(HashMap::new()),
             op_stats: op_stats::current(),
-            reads,
         }
     }
 
@@ -194,21 +144,16 @@ impl TableResolver {
             .lock()
             .expect("resolver cache poisoned")
             .insert(name.to_string(), resolved.clone());
-        // Count each table once per query.
-        if let Some(reads) = &self.reads {
-            reads.record(&self.conn, name);
-        }
         Ok(resolved)
     }
 
     /// Pop the leading table-name argument and resolve it, returning the
-    /// snapshot, the name as written, and the remaining (column-first) args
-    /// for the inner TVF.
+    /// snapshot + the remaining (column-first) args for the inner TVF.
     fn split_leading<'a>(
         &self,
         args: &'a [Expr],
         fn_name: &str,
-    ) -> DfResult<(ResolvedTable, String, &'a [Expr])> {
+    ) -> DfResult<(ResolvedTable, &'a [Expr])> {
         let first = args.first().ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "{fn_name} expects a leading table-name argument: \
@@ -217,111 +162,17 @@ impl TableResolver {
         })?;
         let name = arg_to_string(first, &format!("{fn_name} table"))?;
         let resolved = self.resolve(&name)?;
-        Ok((resolved, name, &args[1..]))
+        Ok((resolved, &args[1..]))
     }
-
-    /// [`split_leading`](Self::split_leading), then the remaining arguments
-    /// checked against `arity` in the form the caller wrote: with the table
-    /// counted. Left to the single-table function, the count would leave the
-    /// table out ("expects 5 arguments (text_col, ...), got 4" for a call
-    /// that passed five), which reads as if the leading table were the
-    /// mistake. The refusal names the table's indexed columns of the kind
-    /// the function takes, the arguments a wrong count most often left out.
-    fn split_checked<'a>(
-        &self,
-        args: &'a [Expr],
-        fn_name: &str,
-        arity: Arity,
-        takes: IndexedColumns,
-    ) -> DfResult<(ResolvedTable, &'a [Expr])> {
-        let (table, table_name, rest) = self.split_leading(args, fn_name)?;
-        if arity.takes(rest.len()) {
-            return Ok((table, rest));
-        }
-        // The first column argument, when it reads as a name, ranks a list
-        // past the cap closest first.
-        let written = rest
-            .first()
-            .and_then(|e| arg_to_string(e, fn_name).ok())
-            .unwrap_or_default();
-        let listed = |kind: &str, columns: Vec<String>| {
-            let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let list = if names.is_empty() {
-                "none".to_string()
-            } else {
-                // A wide table's list would otherwise run past the cap on
-                // an error message and be cut mid-list.
-                capped_column_list(&names, &written)
-            };
-            format!("{kind} columns: {list}")
-        };
-        let manifest = table.reader.manifest();
-        let full_text = || {
-            listed(
-                "full-text",
-                manifest
-                    .fts_configs()
-                    .into_iter()
-                    .map(|c| c.column)
-                    .collect(),
-            )
-        };
-        let vector = || {
-            listed(
-                "vector",
-                manifest
-                    .vector_configs()
-                    .into_iter()
-                    .map(|c| c.column)
-                    .collect(),
-            )
-        };
-        let columns = match takes {
-            IndexedColumns::FullText => full_text(),
-            IndexedColumns::Vector => vector(),
-            IndexedColumns::Both => format!("{}; {}", full_text(), vector()),
-        };
-        Err(DataFusionError::Plan(format!(
-            "{}; table {table_name:?} has {columns}",
-            arity.expects(fn_name, rest.len(), &["table"]),
-        )))
-    }
-}
-
-/// The indexed columns a search function takes, so a refusal names only the
-/// columns the call could have meant: a `vector_search` has no use for the
-/// full-text ones.
-#[derive(Debug, Clone, Copy)]
-enum IndexedColumns {
-    /// `bm25_search`, `bm25_search_prefix`, `bm25_search_fields`,
-    /// `token_match`, `exact_match`.
-    FullText,
-    /// `vector_search`.
-    Vector,
-    /// `hybrid_search`.
-    Both,
 }
 
 /// Register the catalog search TVFs (table-name-first form) on `ctx`,
-/// resolving tables through `conn` and counting each into `reads`.
-pub(crate) fn register_search_tvfs(
-    ctx: &SessionContext,
-    conn: Connection,
-    reads: Option<Arc<TableReads>>,
-) {
-    // `text_match`, the token match as a WHERE predicate, beside the
-    // table functions it stands in for.
-    register_text_match(ctx);
-    let resolver = Arc::new(TableResolver::new(conn, reads));
+/// resolving tables through `conn`.
+pub(crate) fn register_search_tvfs(ctx: &SessionContext, conn: Connection) {
+    let resolver = Arc::new(TableResolver::new(conn));
     ctx.register_udtf(
         BM25_SEARCH_UDTF,
         Arc::new(Bm25SearchCatalogFunc {
-            resolver: Arc::clone(&resolver),
-        }),
-    );
-    ctx.register_udtf(
-        BM25_FIELDS_UDTF,
-        Arc::new(Bm25FieldsCatalogFunc {
             resolver: Arc::clone(&resolver),
         }),
     );
@@ -364,17 +215,16 @@ pub(crate) fn register_search_tvfs(
 /// form a graph attached from another catalog is served in
 /// (`Connection::attach_graph`), where the edge table is not one the
 /// statement could name. Under one catalog `graph` and `tables` are the
-/// same connection. Each table a walk opens is counted into `reads`.
+/// same connection.
 #[cfg(feature = "graph-index")]
 pub(crate) fn register_graph_tvfs(
     ctx: &SessionContext,
     graph: Connection,
     tables: Connection,
     edge_table: Option<String>,
-    reads: Option<Arc<TableReads>>,
 ) {
-    let graph = Arc::new(TableResolver::new(graph, reads.clone()));
-    let tables = Arc::new(TableResolver::new(tables, reads));
+    let graph = Arc::new(TableResolver::new(graph));
+    let tables = Arc::new(TableResolver::new(tables));
     for traversal in [Traversal::Walk, Traversal::Rank] {
         ctx.register_udtf(
             traversal.name(),
@@ -406,10 +256,7 @@ impl TableFunctionImpl for GraphCatalogFunc {
         let name = self.traversal.name();
         let (edges, rest) = match &self.edge_table {
             Some(edge_table) => (self.graph.resolve(edge_table)?, args.exprs()),
-            None => {
-                let (edges, _, rest) = self.graph.split_leading(args.exprs(), name)?;
-                (edges, rest)
-            }
+            None => self.graph.split_leading(args.exprs(), name)?,
         };
         let first = rest.first().ok_or_else(|| {
             DataFusionError::Plan(format!(
@@ -436,32 +283,9 @@ struct Bm25SearchCatalogFunc {
 }
 impl TableFunctionImpl for Bm25SearchCatalogFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
-        let (t, rest) = self.resolver.split_checked(
-            args.exprs(),
-            BM25_SEARCH_UDTF,
-            BM25_SEARCH_ARITY,
-            IndexedColumns::FullText,
-        )?;
+        let (t, rest) = self.resolver.split_leading(args.exprs(), "bm25_search")?;
 
         Bm25SearchFunc::new(t.reader, t.scalar_schema)
-            .call_with_args(TableFunctionArgs::new(rest, args.session()))
-    }
-}
-
-#[derive(Debug)]
-struct Bm25FieldsCatalogFunc {
-    resolver: Arc<TableResolver>,
-}
-impl TableFunctionImpl for Bm25FieldsCatalogFunc {
-    fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
-        let (t, rest) = self.resolver.split_checked(
-            args.exprs(),
-            BM25_FIELDS_UDTF,
-            BM25_FIELDS_ARITY,
-            IndexedColumns::FullText,
-        )?;
-
-        Bm25FieldsFunc::new(t.reader, t.scalar_schema)
             .call_with_args(TableFunctionArgs::new(rest, args.session()))
     }
 }
@@ -472,12 +296,9 @@ struct Bm25PrefixCatalogFunc {
 }
 impl TableFunctionImpl for Bm25PrefixCatalogFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
-        let (t, rest) = self.resolver.split_checked(
-            args.exprs(),
-            BM25_PREFIX_UDTF,
-            BM25_PREFIX_SEARCH_ARITY,
-            IndexedColumns::FullText,
-        )?;
+        let (t, rest) = self
+            .resolver
+            .split_leading(args.exprs(), "bm25_search_prefix")?;
 
         Bm25PrefixFunc::new(t.reader, t.scalar_schema)
             .call_with_args(TableFunctionArgs::new(rest, args.session()))
@@ -490,12 +311,7 @@ struct VectorSearchCatalogFunc {
 }
 impl TableFunctionImpl for VectorSearchCatalogFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
-        let (t, rest) = self.resolver.split_checked(
-            args.exprs(),
-            VECTOR_SEARCH_UDTF,
-            VECTOR_SEARCH_ARITY,
-            IndexedColumns::Vector,
-        )?;
+        let (t, rest) = self.resolver.split_leading(args.exprs(), "vector_search")?;
 
         VectorSearchFunc::new(t.reader, t.scalar_schema)
             .call_with_args(TableFunctionArgs::new(rest, args.session()))
@@ -508,12 +324,7 @@ struct HybridSearchCatalogFunc {
 }
 impl TableFunctionImpl for HybridSearchCatalogFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
-        let (t, rest) = self.resolver.split_checked(
-            args.exprs(),
-            HYBRID_SEARCH_UDTF,
-            HYBRID_SEARCH_ARITY,
-            IndexedColumns::Both,
-        )?;
+        let (t, rest) = self.resolver.split_leading(args.exprs(), "hybrid_search")?;
 
         HybridSearchFunc::new(t.reader, t.scalar_schema)
             .call_with_args(TableFunctionArgs::new(rest, args.session()))
@@ -526,12 +337,7 @@ struct TokenMatchCatalogFunc {
 }
 impl TableFunctionImpl for TokenMatchCatalogFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
-        let (t, rest) = self.resolver.split_checked(
-            args.exprs(),
-            TOKEN_MATCH_UDTF,
-            TOKEN_MATCH_ARITY,
-            IndexedColumns::FullText,
-        )?;
+        let (t, rest) = self.resolver.split_leading(args.exprs(), "token_match")?;
 
         TokenMatchFunc::new(t.reader, t.scalar_schema)
             .call_with_args(TableFunctionArgs::new(rest, args.session()))
@@ -544,12 +350,7 @@ struct ExactMatchCatalogFunc {
 }
 impl TableFunctionImpl for ExactMatchCatalogFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
-        let (t, rest) = self.resolver.split_checked(
-            args.exprs(),
-            EXACT_MATCH_UDTF,
-            EXACT_MATCH_ARITY,
-            IndexedColumns::FullText,
-        )?;
+        let (t, rest) = self.resolver.split_leading(args.exprs(), "exact_match")?;
 
         ExactMatchFunc::new(t.reader, t.scalar_schema)
             .call_with_args(TableFunctionArgs::new(rest, args.session()))

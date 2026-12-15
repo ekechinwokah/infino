@@ -74,50 +74,29 @@ use datafusion::{
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use tokio::sync::watch;
 
-use crate::supertable::query::exec::ordered_coalesce_exec::OrderedCoalesceExec;
-
 /// Gathers its input's partitions under a `LIMIT`, as `CoalescePartitionsExec`
 /// does, with a fresh [`ScanGate`] for the [`ScanGateExec`] below; see the
 /// module docs.
 #[derive(Debug)]
 pub(crate) struct StagedCoalesceExec {
-    /// The gather that runs under the gate: a plain `CoalescePartitionsExec`,
-    /// or an [`OrderedCoalesceExec`] that hands the partitions on one after
-    /// another.
-    gather: Arc<dyn ExecutionPlan>,
-    input: Arc<dyn ExecutionPlan>,
+    gather: CoalescePartitionsExec,
     /// The most rows to return: the `LIMIT` (with any `OFFSET`) above.
     fetch: usize,
-    /// Whether `gather` hands the partitions on in order.
-    ordered: bool,
 }
 
 impl StagedCoalesceExec {
-    /// Gathers `input`'s partitions, returning at most `fetch` rows; in
-    /// partition order when `ordered`.
-    pub(crate) fn new(input: Arc<dyn ExecutionPlan>, fetch: usize, ordered: bool) -> Self {
-        let gather: Arc<dyn ExecutionPlan> = match ordered {
-            true => Arc::new(OrderedCoalesceExec::new(Arc::clone(&input), Some(fetch))),
-            false => {
-                Arc::new(CoalescePartitionsExec::new(Arc::clone(&input)).with_fetch(Some(fetch)))
-            }
-        };
+    /// Gathers `input`'s partitions, returning at most `fetch` rows.
+    pub(crate) fn new(input: Arc<dyn ExecutionPlan>, fetch: usize) -> Self {
         Self {
-            gather,
-            input,
+            gather: CoalescePartitionsExec::new(input).with_fetch(Some(fetch)),
             fetch,
-            ordered,
         }
     }
 }
 
 impl DisplayAs for StagedCoalesceExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "StagedCoalesceExec: fetch={}", self.fetch)?;
-        if self.ordered {
-            write!(f, ", ordered")?;
-        }
-        Ok(())
+        write!(f, "StagedCoalesceExec: fetch={}", self.fetch)
     }
 }
 
@@ -131,7 +110,7 @@ impl ExecutionPlan for StagedCoalesceExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
+        vec![self.gather.input()]
     }
 
     fn with_new_children(
@@ -144,11 +123,7 @@ impl ExecutionPlan for StagedCoalesceExec {
                 children.len()
             )));
         }
-        Ok(Arc::new(Self::new(
-            children.swap_remove(0),
-            self.fetch,
-            self.ordered,
-        )))
+        Ok(Arc::new(Self::new(children.swap_remove(0), self.fetch)))
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -165,7 +140,7 @@ impl ExecutionPlan for StagedCoalesceExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        limit.map(|fetch| Arc::new(Self::new(Arc::clone(&self.input), fetch, self.ordered)) as _)
+        limit.map(|fetch| Arc::new(Self::new(Arc::clone(self.gather.input()), fetch)) as _)
     }
 
     fn execute(
@@ -632,10 +607,7 @@ mod tests {
             }
             Above::Limit => Arc::new(LocalLimitExec::new(gate, fetch)),
         };
-        (
-            Arc::new(StagedCoalesceExec::new(above, fetch, false)),
-            started,
-        )
+        (Arc::new(StagedCoalesceExec::new(above, fetch)), started)
     }
 
     /// The rows `plan` returns.

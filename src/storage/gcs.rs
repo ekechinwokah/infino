@@ -30,7 +30,7 @@ use super::{
     ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names, counting,
     hedged_multipart::HedgedUpload, io_counters, logical_list_key, options::apply, retry,
 };
-use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
+use crate::runtime_metrics::io::UsageMeter;
 
 /// Warm idle connections per host, so a wide range-GET fan-out reuses TLS
 /// sessions instead of re-handshaking on the cold tail.
@@ -284,15 +284,6 @@ fn translate(uri: &str, e: ObjError) -> StorageError {
     }
 }
 
-/// The provider's metadata for an object, from what the store answered.
-fn object_meta(meta: OsMeta) -> ObjectMeta {
-    ObjectMeta {
-        size: meta.size,
-        etag: version_token(&meta),
-        last_modified: meta.last_modified.into(),
-    }
-}
-
 #[async_trait]
 impl StorageProvider for GcsStorageProvider {
     async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
@@ -303,28 +294,29 @@ impl StorageProvider for GcsStorageProvider {
             .await
             .map_err(|e| translate(uri, e))?;
         self.meter.record_head();
-        Ok(object_meta(meta))
+        Ok(ObjectMeta {
+            size: meta.size,
+            etag: version_token(&meta),
+            last_modified: meta.last_modified.into(),
+        })
     }
 
-    #[cfg_attr(
-        feature = "detailed-tracing",
-        tracing::instrument(
-            skip_all,
-            fields(uri = uri, len = tracing::field::Empty, hedged = tracing::field::Empty)
-        )
-    )]
     async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
         let path = self.path(uri)?;
         let tl = io_counters::timeline_start();
-        let out = retry::read_body(uri, retry::Hedging::reads(&self.meter), || async {
+        let out = retry::with_reissue(|| async {
             let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            let meta = ObjectMeta {
+                size: result.meta.size,
+                etag: version_token(&result.meta),
+                last_modified: result.meta.last_modified.into(),
+            };
+            let bytes = result.bytes().await.map_err(|e| translate(uri, e))?;
+            Ok((bytes, meta))
         })
-        .await
-        .map(|(bytes, meta)| (bytes, object_meta(meta)));
+        .await;
         if let Ok((b, _)) = &out {
             self.meter.record_get(uri, None, b.len() as u64);
-            record("len", b.len() as u64);
             io_counters::timeline_record("get", uri, 0, b.len() as u64, tl);
         }
         out
@@ -332,23 +324,18 @@ impl StorageProvider for GcsStorageProvider {
 
     #[cfg_attr(
         feature = "detailed-tracing",
-        tracing::instrument(
-            skip_all,
-            fields(uri = uri, len = range.end - range.start, hedged = tracing::field::Empty)
-        )
+        tracing::instrument(skip_all, fields(uri = uri, len = range.end - range.start))
     )]
     async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
         let path = self.path(uri)?;
         let requested = (range.start, range.end);
         let off = range.start;
         let tl = io_counters::timeline_start();
-        let out = retry::read_range(uri, range, retry::Hedging::reads(&self.meter), |r| async {
-            let result = self
-                .store
-                .get_opts(&path, GetOptions::new().with_range(Some(r)))
+        let out = retry::complete_range(uri, range, |r| async {
+            self.store
+                .get_range(&path, r)
                 .await
-                .map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
+                .map_err(|e| translate(uri, e))
         })
         .await;
         if let Ok(b) = &out {
@@ -361,17 +348,13 @@ impl StorageProvider for GcsStorageProvider {
     /// Single-RTT tail via GCS's native `Range: bytes=-len` suffix form; the
     /// response's `GetResult::meta.size` discloses the object size, so cold
     /// opens skip a separate HEAD (same shape as the S3 provider).
-    #[cfg_attr(
-        feature = "detailed-tracing",
-        tracing::instrument(skip_all, fields(uri = uri, len = len, hedged = tracing::field::Empty))
-    )]
     async fn tail(&self, uri: &str, len: u64) -> Result<(Bytes, u64), StorageError> {
         if len == 0 {
             return Ok((Bytes::new(), self.head(uri).await?.size));
         }
         let path = self.path(uri)?;
         let tl = io_counters::timeline_start();
-        let out = retry::read_body(uri, retry::Hedging::reads(&self.meter), || async {
+        let out = retry::with_reissue(|| async {
             let opts = GetOptions {
                 range: Some(GetRange::Suffix(len)),
                 ..Default::default()
@@ -381,10 +364,11 @@ impl StorageProvider for GcsStorageProvider {
                 .get_opts(&path, opts)
                 .await
                 .map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            let size = result.meta.size;
+            let bytes = result.bytes().await.map_err(|e| translate(uri, e))?;
+            Ok((bytes, size))
         })
-        .await
-        .map(|(bytes, meta)| (bytes, meta.size));
+        .await;
         if let Ok((b, size)) = &out {
             let start = size.saturating_sub(b.len() as u64);
             self.meter
@@ -545,7 +529,14 @@ impl StorageProvider for GcsStorageProvider {
         let mut out = Vec::new();
         while let Some(meta) = stream.try_next().await.map_err(|e| translate(prefix, e))? {
             let location = meta.location.to_string();
-            out.push((logical_list_key(&self.prefix, &location), object_meta(meta)));
+            out.push((
+                logical_list_key(&self.prefix, &location),
+                ObjectMeta {
+                    size: meta.size,
+                    etag: version_token(&meta),
+                    last_modified: meta.last_modified.into(),
+                },
+            ));
         }
         Ok(out)
     }
@@ -583,12 +574,6 @@ mod tests {
     use chrono::DateTime;
 
     use super::*;
-    use crate::storage::stalling_endpoint::{
-        Endpoint, Read, Stall, assert_stalled_read_recovers, stalling_endpoint,
-    };
-
-    /// The bucket the stalled-read tests read from (the stalling endpoint serves any path).
-    const STALL_BUCKET: &str = "bucket";
 
     fn test_provider() -> GcsStorageProvider {
         // Hermetic construction, no I/O: build points at a dead port but never
@@ -917,78 +902,5 @@ mod tests {
             .object_store_handle("data/seg-1")
             .expect("handle for valid uri");
         assert_eq!(path.to_string(), "tbl/data/seg-1");
-    }
-
-    // ---- stalled reads, through the real client ---------------------------
-
-    /// A GCS provider whose store is `endpoint`, its usage counted on `meter`.
-    fn stalling_provider(endpoint: &Endpoint, meter: &Arc<UsageMeter>) -> GcsStorageProvider {
-        let store = GoogleCloudStorageBuilder::new()
-            .with_bucket_name(STALL_BUCKET)
-            .with_base_url(&endpoint.url)
-            .with_config(GoogleConfigKey::SkipSignature, "true")
-            .with_client_options(tuned_client_options().with_allow_http(true))
-            .with_retry(retry::config())
-            .build()
-            .expect("store");
-        GcsStorageProvider::from_object_store(STALL_BUCKET, store)
-            .with_usage_meter(Arc::clone(meter))
-    }
-
-    /// Through the real GCS client: a range GET whose headers never arrive gets a second request
-    /// after its delay, so the read returns in seconds instead of waiting out the 60 s request
-    /// timeout.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_range_get_with_stalled_headers_is_answered_by_its_hedge() {
-        let endpoint = stalling_endpoint(Stall::BeforeHeaders);
-        let meter = UsageMeter::new();
-        let provider = stalling_provider(&endpoint, &meter);
-        assert_stalled_read_recovers(
-            &provider,
-            &meter,
-            &endpoint,
-            Stall::BeforeHeaders,
-            Read::Range,
-        )
-        .await;
-    }
-
-    /// Through the real GCS client: a range GET whose body stops partway is dropped after its
-    /// idle timeout and only its missing bytes are asked for again.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_range_get_with_a_stalled_body_asks_again_for_its_missing_bytes() {
-        let endpoint = stalling_endpoint(Stall::MidBody);
-        let meter = UsageMeter::new();
-        let provider = stalling_provider(&endpoint, &meter);
-        assert_stalled_read_recovers(&provider, &meter, &endpoint, Stall::MidBody, Read::Range)
-            .await;
-    }
-
-    /// Through the real GCS client: a tail whose headers never arrive gets a second request after
-    /// its delay, as a range read does.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_tail_with_stalled_headers_is_answered_by_its_hedge() {
-        let endpoint = stalling_endpoint(Stall::BeforeHeaders);
-        let meter = UsageMeter::new();
-        let provider = stalling_provider(&endpoint, &meter);
-        assert_stalled_read_recovers(
-            &provider,
-            &meter,
-            &endpoint,
-            Stall::BeforeHeaders,
-            Read::Tail,
-        )
-        .await;
-    }
-
-    /// Through the real GCS client: a whole-object GET whose body stops partway is dropped after
-    /// its idle timeout and sent again whole.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_get_with_a_stalled_body_is_sent_again() {
-        let endpoint = stalling_endpoint(Stall::MidBody);
-        let meter = UsageMeter::new();
-        let provider = stalling_provider(&endpoint, &meter);
-        assert_stalled_read_recovers(&provider, &meter, &endpoint, Stall::MidBody, Read::Whole)
-            .await;
     }
 }

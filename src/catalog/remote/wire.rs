@@ -22,7 +22,7 @@ use arrow_schema::Schema;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
 
-use crate::{IndexSpec, InfinoError, Metric};
+use crate::{IndexSpec, InfinoError, Metric, superfile::fts::tokenize::STANDARD_TOKENIZER};
 
 /// Content type for an Arrow IPC streaming body — the encoding for `append`
 /// bodies and read responses.
@@ -67,9 +67,8 @@ fn param_as_f64(v: f32) -> f64 {
 /// the stored score bounds, and a server that filled in its own default
 /// would build bounds the client never asked for.
 ///
-/// Each entry names its `analyzer`. The client sends only `standard`
-/// until the service supports `keyword` (see `RemoteCatalog::create_table`).
-/// A stopword set and a stemmer ride as their own `stopwords` / `stemmer`
+/// Each entry names `analyzer: "standard"`, the only analyzer. A
+/// stopword set and a stemmer ride as their own `stopwords` / `stemmer`
 /// keys, each emitted only when set. A server that does not implement a named filter must reject the
 /// request rather than build a table analyzed differently than the
 /// client asked for — which is the request schema's job
@@ -86,12 +85,11 @@ pub(crate) fn index_spec_to_json(spec: &IndexSpec) -> Value {
             .zip(spec.fts_positions())
             .zip(spec.fts_stopwords())
             .zip(spec.fts_stemmers())
-            .zip(spec.fts_analyzers())
             .map(
-                |((((((column, stored), bm25), positions), stopwords), stemmer), analyzer)| {
+                |(((((column, stored), bm25), positions), stopwords), stemmer)| {
                     let mut entry = serde_json::Map::new();
                     entry.insert("column".to_string(), json!(column));
-                    entry.insert("analyzer".to_string(), json!(analyzer.as_str()));
+                    entry.insert("analyzer".to_string(), json!(STANDARD_TOKENIZER));
                     entry.insert("k1".to_string(), json!(param_as_f64(bm25.k1)));
                     entry.insert("b".to_string(), json!(param_as_f64(bm25.b)));
                     if !stored {
@@ -212,9 +210,6 @@ pub(crate) fn status_to_error(op: &str, code: u16, body: &str) -> InfinoError {
         401 | 403 => InfinoError::Backend(format!(
             "{op}: server returned {code}: the key was refused for this call: {body}"
         )),
-        // The service, or the gateway in front of it, could not serve the
-        // call now; a later try may pass.
-        502..=504 => InfinoError::Unavailable(format!("{op}: server returned {code}: {body}")),
         _ => InfinoError::Backend(format!("{op}: server returned {code}: {body}")),
     }
 }
@@ -403,14 +398,6 @@ mod tests {
             status_to_error("query_sql", 500, "boom"),
             InfinoError::Backend(_)
         ));
-        for code in [502, 503, 504] {
-            let e = status_to_error("append", code, "try later");
-            assert!(matches!(e, InfinoError::Unavailable(_)), "{e:?}");
-            assert!(
-                e.to_string().contains(&format!("server returned {code}")),
-                "{e}"
-            );
-        }
     }
 
     /// A refused key and a refused call differ only by status, and the

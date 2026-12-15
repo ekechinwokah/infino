@@ -26,14 +26,10 @@
 
 pub mod brute_force_bm25;
 pub mod cas_conformance;
-#[cfg(test)]
-pub(crate) mod child_process;
 pub mod fault_storage;
 #[cfg(unix)]
 pub mod links;
 pub mod slow_storage;
-#[cfg(test)]
-pub(crate) mod stall;
 
 /// Observability probe for the vector query path's EFFECTIVE served
 /// shortlist budget — the regression guard for the serve-the-law scope
@@ -92,67 +88,6 @@ pub mod served_shortlist_probe {
     /// remove this test's — assert with `contains`, not equality.
     pub fn drain() -> Vec<(usize, usize)> {
         std::mem::take(&mut *RECORDS.lock().expect("shortlist probe lock"))
-    }
-}
-
-/// Which way each filtered vector search served its drained rows, keyed by
-/// the rows its filter kept. Tests key their assertions by a kept count no
-/// other test uses; records are never removed, so parallel tests cannot
-/// take each other's.
-pub mod check_hits_probe {
-    use std::sync::Mutex;
-
-    /// How a filtered search on the vector index applied its filter.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Outcome {
-        /// The filter keeps too small a share; its rows were mapped.
-        Narrow,
-        /// Hits were checked against the filter.
-        Checked,
-        /// Checking gave up; the filter's rows were mapped.
-        GaveUp,
-    }
-
-    static RECORDS: Mutex<Vec<(u64, Outcome)>> = Mutex::new(Vec::new());
-    static LEFT_OUT: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
-
-    /// Called by the query path (test-helpers builds only).
-    pub fn record(kept: u64, outcome: Outcome) {
-        RECORDS
-            .lock()
-            .expect("check-hits probe lock")
-            .push((kept, outcome));
-    }
-
-    /// Called by the query path when a check round leaves out `cells` cells
-    /// holding no kept row (test-helpers builds only).
-    pub fn record_left_out(kept: u64, cells: usize) {
-        LEFT_OUT
-            .lock()
-            .expect("check-hits probe lock")
-            .push((kept, cells));
-    }
-
-    /// Cells left out, over every check, for a filter that kept `kept` rows.
-    pub fn left_out(kept: u64) -> usize {
-        LEFT_OUT
-            .lock()
-            .expect("check-hits probe lock")
-            .iter()
-            .filter(|(k, _)| *k == kept)
-            .map(|(_, cells)| cells)
-            .sum()
-    }
-
-    /// Every outcome recorded for a filter that kept `kept` rows.
-    pub fn outcomes(kept: u64) -> Vec<Outcome> {
-        RECORDS
-            .lock()
-            .expect("check-hits probe lock")
-            .iter()
-            .filter(|(k, _)| *k == kept)
-            .map(|(_, outcome)| *outcome)
-            .collect()
     }
 }
 
@@ -447,18 +382,13 @@ pub fn open_old_format_fts_fixture(
 }
 
 pub fn default_supertable_options() -> SupertableOptions {
-    title_supertable_options(FtsConfig::new("title"))
-}
-
-/// [`default_supertable_options`] with `title` indexed by `fts`.
-pub fn title_supertable_options(fts: FtsConfig) -> SupertableOptions {
     let pool = Arc::new(
         ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .expect("rayon ThreadPoolBuilder with num_threads(1) builds"),
     );
-    SupertableOptions::new(schema_id_title(), vec![fts], vec![])
+    SupertableOptions::new(schema_id_title(), vec![FtsConfig::new("title")], vec![])
         .expect("SupertableOptions::new with default test fixture args")
         .with_writer_pool(pool)
 }

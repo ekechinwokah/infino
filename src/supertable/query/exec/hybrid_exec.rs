@@ -97,14 +97,14 @@ use crate::{
         handle::{Supertable, SupertableReader, WeakReader},
         query::{
             SuperfileHit,
-            candidate::{CandidateScope, RankScope},
+            candidate::CandidateScope,
             dispatch::attach_stable_ids_to_hits,
             exec::{
                 common::{
-                    Arity, PushedPredicate, arg_to_string, arg_to_usize,
-                    candidate_plan_for_filters, exact_scope, fill_ceiling, fill_top_k_within,
-                    live_reader, output_schema_with_score, resolve_hits_named, scope_to_call,
-                    top_k_statistics, traced_tvf, widening_ended_short,
+                    PushedPredicate, arg_to_string, arg_to_usize, candidate_plan_for_filters,
+                    exact_scope, fill_ceiling, fill_top_k_within, live_reader,
+                    output_schema_with_score, resolve_hits_named, scope_to_call, top_k_statistics,
+                    traced_tvf, widening_ended_short,
                 },
                 vector_exec::arg_to_query_vector,
             },
@@ -121,12 +121,9 @@ use crate::{
 /// SQL name the TVF is registered under.
 pub(crate) const HYBRID_SEARCH_UDTF: &str = "hybrid_search";
 
-/// Arguments of `hybrid_search(text_col, q_text, vec_col, q_vec, k)`.
-pub(crate) const HYBRID_SEARCH_ARITY: Arity = Arity {
-    min: 5,
-    max: 5,
-    arguments: "text_col, q_text, vec_col, q_vec, k",
-};
+/// Argument count for
+/// `hybrid_search(text_col, q_text, vec_col, q_vec, k)`.
+const HYBRID_SEARCH_ARG_COUNT: usize = 5;
 
 /// RRF rank-bias constant. `60` is the value from the original
 /// Cormack et al. reciprocal-rank-fusion paper and the de-facto
@@ -262,7 +259,6 @@ impl SupertableReader {
                         k,
                         options,
                         scope.allow.clone(),
-                        None,
                     )
                     .await?
                 }
@@ -285,14 +281,13 @@ impl SupertableReader {
         // inherits its own manifest skip and returns hits best-first. Each
         // leg has its span, so a trace shows which one the query waited on.
         let phases = self.phase_spans();
-        let rank_scope = scope.candidates().cloned().map(RankScope::from);
         let bm25_leg = self
             .bm25_search_scoped_async(
                 text_col,
                 q_text,
                 k,
                 Bm25SearchOptions::new().with_mode(mode),
-                rank_scope.as_ref(),
+                scope.candidates(),
             )
             .instrument(trace::phase(phases, || detail_span!("hybrid.bm25")));
         let vector_leg =
@@ -447,7 +442,13 @@ impl HybridSearchFunc {
 impl TableFunctionImpl for HybridSearchFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
         let args = args.exprs();
-        HYBRID_SEARCH_ARITY.check(HYBRID_SEARCH_UDTF, args.len())?;
+        if args.len() != HYBRID_SEARCH_ARG_COUNT {
+            return Err(DataFusionError::Plan(format!(
+                "hybrid_search expects {HYBRID_SEARCH_ARG_COUNT} arguments \
+                 (text_col, q_text, vec_col, q_vec, k), got {}",
+                args.len()
+            )));
+        }
         let text_col = arg_to_string(&args[0], "hybrid_search text_col")?;
         let q_text = arg_to_string(&args[1], "hybrid_search q_text")?;
         let vec_col = arg_to_string(&args[2], "hybrid_search vec_col")?;
@@ -475,8 +476,8 @@ impl TableFunctionImpl for HybridSearchFunc {
 /// One parsed `hybrid_search(...)` invocation as a `TableProvider`.
 /// `scan` lowers to [`HybridSearchExec`]; the TVF's `k` is the top-k
 /// bound for *each* retriever and the final fused result.
-pub(super) struct HybridSearchTable {
-    pub(super) reader: Arc<SupertableReader>,
+struct HybridSearchTable {
+    reader: Arc<SupertableReader>,
     text_col: String,
     q_text: String,
     mode: BoolMode,
@@ -855,7 +856,6 @@ impl FusedCall<'_> {
             self.output_schema,
             self.projection,
             ceiling,
-            false,
             move |want| async move {
                 let fused = self.fused(want, scope).await?;
                 // Cell-packed user hits can be boundary stubs whose IVF

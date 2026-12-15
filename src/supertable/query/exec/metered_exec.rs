@@ -67,23 +67,12 @@ use datafusion::{
 use futures::Stream;
 
 use crate::{
-    runtime_metrics::op_stats::{OpStatsCollector, timed_poll},
-    supertable::query::{
-        provider::ScanFooters, read_ahead::ScanReadAhead, scan_order::can_read_in_file_order,
+    runtime_metrics::{
+        cpu,
+        op_stats::{OpStatsCollector, OuterBracketGuard, metering_active, outer_bracket_active},
     },
+    supertable::query::{provider::ScanFooters, read_ahead::ScanReadAhead},
 };
-
-/// What a meter does with a `LIMIT` fetch from above.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Limits {
-    /// Passes it on to the scan.
-    Pass,
-    /// Keeps it above; see [`MeteredExec::without_limit_pushdown`].
-    Refuse,
-    /// Passes it on to a scan that runs its whole `WHERE` as a row filter;
-    /// see [`MeteredExec::passing_limits`].
-    PassToRowFilter,
-}
 
 /// Wraps `input`, metering every partition's poll time into `op_stats`.
 #[derive(Debug)]
@@ -93,17 +82,14 @@ pub(crate) struct MeteredExec {
     /// Footers of the scan below, when it is a table scan. `RowFilterUnderTopK`
     /// reads column sizes from them.
     footers: Option<Arc<ScanFooters>>,
-    /// Read-ahead for the table scan below, if it is one. The meter hands it
-    /// the scan's filter when the scan runs, and `ReadAheadUnderLimit` holds
-    /// it to what the scan has read under a `LIMIT` or top-k.
+    /// Read-ahead for the table scan below, if it is one. `ReadAheadOff`
+    /// turns it off under a `LIMIT`.
     read_ahead: Option<Arc<ScanReadAhead>>,
     /// Whether the planner may carry a `LIMIT` fetch past this node into
-    /// the child. The provider's meter around a scan that carries filters
-    /// refuses it — see [`Self::without_limit_pushdown`].
-    limits: Limits,
-    /// What the wrapped scan stands for, shown after the node's name in
-    /// `EXPLAIN`.
-    note: Option<Arc<str>>,
+    /// the child. The one place this is `false` is the meter the table
+    /// provider wraps around a scan that carries filters — see
+    /// [`Self::without_limit_pushdown`].
+    limit_pushdown: bool,
 }
 
 impl MeteredExec {
@@ -120,8 +106,7 @@ impl MeteredExec {
             op_stats,
             footers: None,
             read_ahead: None,
-            limits: Limits::Pass,
-            note: None,
+            limit_pushdown: true,
         }
     }
 
@@ -135,8 +120,7 @@ impl MeteredExec {
     /// exact filter leaves no `FilterExec`, so this node refuses the fetch
     /// and the limit node above keeps it. The provider pushes its own
     /// scan-level limit only for filter-less scans, where no predicate can
-    /// mark a row group fully matching. `RowFilterUnderTopK` lifts the
-    /// refusal for a scan with no selections ([`Self::passing_limits`]).
+    /// mark a row group fully matching.
     pub(crate) fn without_limit_pushdown(
         input: Arc<dyn ExecutionPlan>,
         op_stats: Option<Arc<OpStatsCollector>>,
@@ -146,8 +130,7 @@ impl MeteredExec {
             op_stats,
             footers: None,
             read_ahead: None,
-            limits: Limits::Refuse,
-            note: None,
+            limit_pushdown: false,
         }
     }
 
@@ -160,12 +143,6 @@ impl MeteredExec {
     /// This meter, with read-ahead for the table scan it wraps.
     pub(crate) fn with_read_ahead(mut self, read_ahead: Arc<ScanReadAhead>) -> Self {
         self.read_ahead = Some(read_ahead);
-        self
-    }
-
-    /// This meter, showing `note` after its name in `EXPLAIN`.
-    pub(crate) fn with_note(mut self, note: Option<Arc<str>>) -> Self {
-        self.note = note;
         self
     }
 
@@ -184,69 +161,21 @@ impl MeteredExec {
         self.footers.as_deref()
     }
 
-    /// A meter over `input` with this node's collector, which lets a `LIMIT`
-    /// fetch through to it. For a filtered scan that runs its whole `WHERE`
-    /// as a row filter and reads every row of the row groups it reads, so the
-    /// fetch counts rows that pass and no selection can be lost. Each
-    /// partition of such a scan stops after the fetch, so it gains nothing
-    /// from more partitions, and an exchange below this node would keep the
-    /// fetch from reaching it.
-    ///
-    /// Given the limit, the Parquet reader reads only the row groups its
-    /// statistics prove match, skipping earlier ones, and which it skips
-    /// depends on the limit, so pages of one statement would skip or repeat
-    /// rows. `ScanOrderUnderLimit` reads such a scan in file order once the
-    /// limits are placed; a scan that can't read in file order is refused the
-    /// limit, which stays above this meter.
-    pub(crate) fn passing_limits(&self, input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-        Arc::new(MeteredExec {
-            limits: Limits::PassToRowFilter,
-            ..self.rewrapped(input)
-        })
-    }
-
-    /// Whether this meter passes a `LIMIT` to a scan that runs its whole
-    /// `WHERE` as a row filter ([`Self::passing_limits`]).
-    pub(crate) fn passes_limits_to_row_filter(&self) -> bool {
-        self.limits == Limits::PassToRowFilter
-    }
-
-    /// Whether a `LIMIT` fetch may pass this meter into its scan: not for a
-    /// scan with filters ([`Self::without_limit_pushdown`]), and for one that
-    /// runs its `WHERE` as a row filter only when it can read in file order
-    /// ([`Self::passing_limits`]).
-    fn passes_limits(&self) -> bool {
-        match self.limits {
-            Limits::Pass => true,
-            Limits::Refuse => false,
-            Limits::PassToRowFilter => can_read_in_file_order(&self.input),
-        }
-    }
-
     /// A meter over `input` with this node's collector and limit policy.
     fn rewrap(&self, input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-        Arc::new(self.rewrapped(input))
-    }
-
-    /// [`Self::rewrap`], unboxed.
-    fn rewrapped(&self, input: Arc<dyn ExecutionPlan>) -> MeteredExec {
-        MeteredExec {
+        Arc::new(MeteredExec {
             input,
             op_stats: self.op_stats.clone(),
             footers: self.footers.clone(),
             read_ahead: self.read_ahead.clone(),
-            limits: self.limits,
-            note: self.note.clone(),
-        }
+            limit_pushdown: self.limit_pushdown,
+        })
     }
 }
 
 impl DisplayAs for MeteredExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.note {
-            Some(note) => write!(f, "MeteredExec: {note}"),
-            None => write!(f, "MeteredExec"),
-        }
+        write!(f, "MeteredExec")
     }
 }
 
@@ -314,13 +243,8 @@ impl ExecutionPlan for MeteredExec {
     fn supports_limit_pushdown(&self) -> bool {
         // `false` makes `LimitPushdown` keep its limit node above this
         // meter instead of walking into the scan; see
-        // [`Self::passes_limits`].
-        self.passes_limits()
-    }
-
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        // See [`Self::passing_limits`].
-        vec![self.limits != Limits::PassToRowFilter]
+        // [`Self::without_limit_pushdown`].
+        self.limit_pushdown
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -392,8 +316,8 @@ impl ExecutionPlan for MeteredExec {
         // the walk may not pass, this is exactly the question that must
         // be refused: with no fetch-capable node here, `LimitPushdown`
         // keeps a limit node above the meter (see
-        // [`Self::passes_limits`]).
-        if !self.passes_limits() {
+        // [`Self::without_limit_pushdown`]).
+        if !self.limit_pushdown {
             return None;
         }
         self.input.with_fetch(limit).map(|input| self.rewrap(input))
@@ -458,10 +382,27 @@ impl Stream for MeteredStream {
     type Item = DfResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        timed_poll(this.op_stats.as_deref(), || {
-            Pin::new(&mut this.inner).poll_next(cx)
-        })
+        let Some(stats) = self.op_stats.clone() else {
+            return Pin::new(&mut self.inner).poll_next(cx);
+        };
+        if !metering_active() {
+            return Pin::new(&mut self.inner).poll_next(cx);
+        }
+        // Nested inside another bracket on this thread: that one is already
+        // measuring this poll, so counting here would double-charge it.
+        if outer_bracket_active() {
+            return Pin::new(&mut self.inner).poll_next(cx);
+        }
+        // Raised for the duration of the poll so the kernels this poll
+        // drives stand down; dropped before the fold below, which is this
+        // bracket's own and must not be gated by it.
+        let restore = OuterBracketGuard::enter();
+        let start = cpu::thread_cpu_ns();
+        let out = Pin::new(&mut self.inner).poll_next(cx);
+        let delta = cpu::thread_cpu_delta_ns(start);
+        drop(restore);
+        stats.add_kernel_cpu_ns(delta);
+        out
     }
 }
 

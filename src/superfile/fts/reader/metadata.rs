@@ -11,7 +11,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use bytes::Bytes;
 use serde::Deserialize;
 
 use crate::{
@@ -20,7 +19,7 @@ use crate::{
         error::FtsError,
         format::{CRC_BYTES, checksum::crc32c},
         fts::{
-            analysis::{Analyzer, Stemmer, Stopwords},
+            analysis::{Stemmer, Stopwords},
             bm25,
             reader::core::read_doc_length,
             tokenize::Tokenizer,
@@ -60,7 +59,7 @@ pub struct NormTable {
     /// keeps the shape the scorer is tuned for, and what the stored buckets
     /// are for survives the copy, since the expensive part of the load was
     /// the per-document pass that derived them, not the allocation.
-    bytes: Bytes,
+    bytes: Arc<[u8]>,
     /// Bucket → `k1·(1 - b + b·dequantize_len(bucket)/avgdl)`. A fixed
     /// 256-entry table, boxed so `ColumnMeta` stays pointer-sized (it is
     /// scanned by non-scoring paths — column lookup, listing) while the
@@ -79,31 +78,6 @@ pub struct NormTable {
     /// [`NormTable::bound_scale`] can tell "nothing changed" from "the
     /// average moved" without walking 256 buckets to find out.
     avgdl: f32,
-    /// Whether `bytes` holds `255 - bucket` and `lut` is indexed the same
-    /// way, so a zeroed array reads the longest length (see
-    /// [`NormTable::from_reversed`]). `occupied` is in that index too.
-    reversed: bool,
-}
-
-/// The length norms of a few documents of a column, read without its
-/// whole bucket array: what scoring a short posting list needs. Only
-/// those documents can be looked up.
-pub(crate) struct FewNorms {
-    lut: Arc<[f32; 256]>,
-    /// `(doc, bucket)`, sorted by doc.
-    docs: Vec<(u32, u8)>,
-}
-
-impl FewNorms {
-    /// `k1·(1 - b + b·len/avgdl)` of `doc`, which must be one this table
-    /// was read for.
-    pub(super) fn get(&self, doc: u32) -> f32 {
-        let at = self
-            .docs
-            .binary_search_by_key(&doc, |&(d, _)| d)
-            .expect("a document the few norms were read for");
-        self.lut[usize::from(self.docs[at].1)]
-    }
 }
 
 /// A column's document-length totals, summed over the stored
@@ -186,12 +160,6 @@ impl ColumnLengthStats {
 }
 
 impl NormTable {
-    /// Heap bytes the table holds: its per-doc length buckets and its decode
-    /// table.
-    pub(crate) fn held_bytes(&self) -> usize {
-        self.bytes.len() + size_of::<[f32; 256]>()
-    }
-
     /// Build from a column's per-doc lengths, returning the table
     /// alongside the totals the pass produced.
     ///
@@ -221,11 +189,10 @@ impl NormTable {
             return (Self::empty(), stats);
         }
         let table = Self {
-            bytes: Bytes::from(bytes),
+            bytes: Arc::from(bytes),
             lut: build_lut(avgdl, params),
             occupied: (lo, hi),
             avgdl,
-            reversed: false,
         };
         (table, stats)
     }
@@ -244,33 +211,10 @@ impl NormTable {
             return Self::empty();
         }
         Self {
-            bytes: Bytes::from_owner(bytes),
+            bytes,
             lut: build_lut(avgdl, params),
             occupied,
             avgdl,
-            reversed: false,
-        }
-    }
-
-    /// A table over `255 - bucket` per document, `occupied` as the writer
-    /// recorded it: a zeroed array of these reads the longest length
-    /// everywhere, so a table that knows only a few documents' buckets is
-    /// allocated without a fill.
-    pub(super) fn from_reversed(
-        bytes: Bytes,
-        occupied: (u8, u8),
-        avgdl: f32,
-        params: bm25::Bm25Params,
-    ) -> Self {
-        if bytes.is_empty() {
-            return Self::empty();
-        }
-        Self {
-            bytes,
-            lut: lut_for(avgdl, params, true),
-            occupied: (u8::MAX - occupied.1, u8::MAX - occupied.0),
-            avgdl,
-            reversed: true,
         }
     }
 
@@ -283,11 +227,10 @@ impl NormTable {
             return Self::empty();
         }
         Self {
-            bytes: self.bytes.clone(),
-            lut: lut_for(avgdl, params, self.reversed),
+            bytes: Arc::clone(&self.bytes),
+            lut: build_lut(avgdl, params),
             occupied: self.occupied,
             avgdl,
-            reversed: self.reversed,
         }
     }
 
@@ -355,7 +298,7 @@ impl NormTable {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub(super) fn parts(&self) -> (&[u8], &[f32; 256]) {
-        (self.bytes.as_ref(), &self.lut)
+        (&self.bytes, &self.lut)
     }
 
     /// [`Self::get`] for eight docs. A loop the compiler always inlines:
@@ -368,14 +311,6 @@ impl NormTable {
             *o = self.get(d);
         }
         out
-    }
-
-    /// The stored length bucket of `doc`; `None` past the table, which an
-    /// empty table (a column the directory says scores no document) is for
-    /// every document.
-    pub(super) fn bucket(&self, doc: u32) -> Option<u8> {
-        let byte = *self.bytes.get(doc as usize)?;
-        Some(if self.reversed { u8::MAX - byte } else { byte })
     }
 
     /// The buckets this table scores by.
@@ -397,24 +332,12 @@ impl NormTable {
     /// read.
     pub(super) fn empty() -> Self {
         Self {
-            bytes: Bytes::new(),
+            bytes: Arc::from(Vec::new()),
             lut: Arc::new([0.0; 256]),
             occupied: (0, 0),
             avgdl: 0.0,
-            reversed: false,
         }
     }
-}
-
-/// [`build_lut`], indexed by `255 - bucket` when `reversed`.
-fn lut_for(avgdl: f32, params: bm25::Bm25Params, reversed: bool) -> Arc<[f32; 256]> {
-    let lut = build_lut(avgdl, params);
-    if !reversed {
-        return lut;
-    }
-    let mut flipped = *lut;
-    flipped.reverse();
-    Arc::new(flipped)
 }
 
 /// Decode table for one parameter set: bucket → `dl_norm_k1`. Filled in
@@ -481,24 +404,6 @@ impl ColumnNorms {
         }
         Self {
             dl_norm_k1: NormTable::from_stored(buckets, stored.occupied, baked_avgdl, params),
-            length_stats: stored.stats,
-            bound_scale: 1.0,
-        }
-    }
-
-    /// [`Self::from_stored`] over a reversed bucket array (see
-    /// [`NormTable::from_reversed`]).
-    pub(super) fn from_reversed(
-        buckets: Bytes,
-        stored: &StoredNorms,
-        params: bm25::Bm25Params,
-        baked_avgdl: f32,
-    ) -> Self {
-        if stored.stats.n_scored_docs == 0 {
-            return Self::empty();
-        }
-        Self {
-            dl_norm_k1: NormTable::from_reversed(buckets, stored.occupied, baked_avgdl, params),
             length_stats: stored.stats,
             bound_scale: 1.0,
         }
@@ -571,7 +476,6 @@ pub struct ColumnMeta {
     pub params: bm25::Bm25Params,
     pub positions: bool,
     pub tokenizer: Arc<dyn Tokenizer>,
-    pub analyzer: Analyzer,
     pub stopwords: Stopwords,
     pub stemmer: Stemmer,
     pub stored: bool,
@@ -633,22 +537,6 @@ impl fmt::Debug for ColumnMeta {
 }
 
 impl ColumnMeta {
-    /// Heap bytes this column's norms hold once a read built them: the
-    /// declared-parameter norms, with their per-doc buckets, and a rescored
-    /// view's decode table, which shares those buckets.
-    pub(super) fn held_bytes(&self) -> usize {
-        self.base_norms
-            .get()
-            .map_or(0, |norms| norms.dl_norm_k1.held_bytes())
-            + self.view_held_bytes()
-    }
-
-    /// What a rescored view of this column holds beyond the norms it shares
-    /// with the column it was derived from: its own decode table.
-    pub(super) fn view_held_bytes(&self) -> usize {
-        self.view_norms.get().map_or(0, |_| size_of::<[f32; 256]>())
-    }
-
     /// The norms at the declared parameters, reading the length array now
     /// if no scoring entry point has done so yet. The entry points prewarm
     /// through `FtsReader::ensure_norms` on the async path, which fails the
@@ -835,25 +723,6 @@ impl ColumnMeta {
         self.params == self.declared_params && self.score_avgdl == self.baked_avgdl
     }
 
-    /// Where the stored bucket of each document sits, one byte per document,
-    /// when single buckets can be read: the blob stores them and no CRC
-    /// check needs the whole array.
-    pub(super) fn bucket_bytes(&self) -> Option<Range<usize>> {
-        match &self.stored_norms {
-            Some(stored) if !self.verify_crc => Some(stored.buckets.clone()),
-            _ => None,
-        }
-    }
-
-    /// Norms for `docs` (sorted `(doc, bucket)` pairs) at the parameters
-    /// and average this column scores at, as [`Self::norms`] decodes them.
-    pub(super) fn few_norms(&self, docs: Vec<(u32, u8)>) -> FewNorms {
-        FewNorms {
-            lut: build_lut(self.score_avgdl, self.params),
-            docs,
-        }
-    }
-
     /// Whether the declared-parameter norms have been built.
     pub(super) fn norms_loaded(&self) -> bool {
         self.base_norms.get().is_some()
@@ -929,9 +798,8 @@ pub struct FtsColumnConfig {
     /// The column's stable id, when the writer stamped one.
     #[serde(default)]
     pub field_id: Option<u32>,
-    /// Base tokenizer name. Absent means `"standard"`; `"standard"`,
-    /// `"keyword"`, `"pattern"` and `"split_by_non_alpha"` open; any other
-    /// name refuses the file (see `check_recorded_tokenizer`).
+    /// Base tokenizer name. Absent or `"standard"` opens; any other name
+    /// refuses the file (see `check_recorded_tokenizer`).
     #[serde(default)]
     pub tokenizer: Option<String>,
     /// Whether this column's index records token positions (phrase

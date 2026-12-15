@@ -56,11 +56,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     f32::consts::PI,
     fmt,
-    num::NonZeroUsize,
     ops::Deref,
     sync::{Arc, OnceLock},
-    thread::available_parallelism,
-    time::Duration,
 };
 
 use arrow::compute::kernels::aggregate as agg;
@@ -69,9 +66,7 @@ use arrow_schema::{DataType, TimeUnit};
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
 use futures::{
-    future,
-    future::join_all,
-    stream,
+    future, stream,
     stream::{StreamExt, TryStreamExt},
 };
 /// Re-export the per-column skip aggregates so callers can refer to them as
@@ -85,9 +80,8 @@ use rustc_hash::FxHashSet;
 pub use summaries::ColumnStats;
 use tokio::{
     join,
-    runtime::{Handle, RuntimeFlavor},
-    sync::{Mutex, OnceCell},
-    task::{JoinError, block_in_place, spawn, spawn_blocking},
+    sync::OnceCell,
+    task::{JoinError, spawn, spawn_blocking},
 };
 use tracing::{Instrument, warn};
 use uuid::Uuid;
@@ -101,9 +95,8 @@ use crate::{
         fts::reader::ColumnLengthStats,
         vector::{
             distance::{
-                CENTROID_ASSIGN_ROWS_PER_TASK, COSINE_DISTANCE_BASE, L2_CROSS_TERM_COEFF, Metric,
-                all_centroid_scores_transposed, distance, dot, insert_ranked,
-                nearest_k_centroids_transposed, nearest_k_centroids_transposed_rows,
+                COSINE_DISTANCE_BASE, L2_CROSS_TERM_COEFF, Metric, all_centroid_scores_transposed,
+                distance, dot, insert_ranked, nearest_k_centroids_transposed,
                 transpose_centroids_cluster_major,
             },
             layout::VectorLayout,
@@ -114,13 +107,12 @@ use crate::{
     supertable::{
         CommitError,
         error::ManifestError,
-        idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
         manifest::{
             commit::{
                 EncodedPart, PointerFile, frame_content_size, part_uri, read_pointer,
                 translate_contention, write_manifest, write_object_bytes, write_pointer,
             },
-            disk_cache::{KeptWhole, MetadataDiskCache},
+            disk_cache::MetadataDiskCache,
             encoding::SummaryWireMode,
             list::{
                 FORMAT_VERSION as LIST_FORMAT_VERSION, Manifest, ManifestPartEntry,
@@ -182,6 +174,10 @@ pub(crate) const DEFAULT_VECTOR_INDEX_PREFIX: &str = "_vector_index";
 /// attempt that wrote them, so what this bounds is how much stays alive
 /// between attempts. A part past it is rebuilt on each attempt, as before.
 const REBUILT_PARTS_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Headroom over a list's part bytes when sizing the manifest disk cache, in
+/// divisor form (`bytes + bytes / this`), for the term-index slices and
+/// routing siblings that share the cache.
+const MANIFEST_CACHE_HEADROOM_DIVISOR: u64 = 10;
 
 /// One immutable point-in-time view of the supertable.
 ///
@@ -646,14 +642,12 @@ impl ManifestSnapshot {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts,
             tombstone_seqs,
             superseded_cells,
             split_checks: BTreeMap::new(),
-            idempotency: Default::default(),
         }
     }
 
@@ -981,26 +975,6 @@ impl ManifestSnapshot {
         }
     }
 
-    /// Every superfile of the table from memory, with no I/O: the flat view
-    /// when it is complete, otherwise the list's parts in order when every
-    /// one of them is already loaded. `None` while any part is unloaded.
-    pub(crate) fn resident_superfiles(&self) -> Option<Cow<'_, [Arc<SuperfileEntry>]>> {
-        if let Some(all) = self.complete_flat_superfiles() {
-            return Some(Cow::Borrowed(all));
-        }
-        let list = self.list.as_ref()?;
-        let mut all = Vec::new();
-        for entry in &list.parts {
-            all.extend(
-                self.get_cached_part_by_id(&entry.part_id)?
-                    .superfiles
-                    .iter()
-                    .cloned(),
-            );
-        }
-        Some(Cow::Owned(all))
-    }
-
     pub(crate) fn vector_index_storage_prefix(&self) -> Option<&str> {
         if let Some(list) = self.list.as_ref()
             && let Some(prefix) = list.vector_index_storage_prefix.as_deref()
@@ -1184,37 +1158,24 @@ impl ManifestSnapshot {
         //    loads each part's routing sibling (counts + 1-bit slab, no
         //    fp32) when the list stamps one — the user table's centroid
         //    payload stays in storage, mirroring the slow-blob sibling.
-        let mut loader = ManifestPartLoader::new_with_legacy_names(
+        let loader = Arc::new(ManifestPartLoader::new_with_legacy_names(
             Arc::clone(&storage),
             &list,
             options.metadata_disk_cache.clone(),
             options.summary_centroids_from_superfiles,
             options.legacy_names(),
-        );
-        // A load keeps the snapshot it loads over as it is, with or without statistics (a statistics
-        // read swaps the handle's snapshot in place, `with_statistics`); a first load follows the
-        // open. Without them it reads no rollups and no summaries section.
-        let statistics = current_manifest
-            .as_ref()
-            .map_or(options.load_statistics, |current| {
-                current.statistics_loaded()
-            });
-        if statistics {
-            // The rollups the list names but does not carry, read before any
-            // reader or commit sees the entries.
-            fill_rollups(
-                &mut list,
-                current_manifest
-                    .as_ref()
-                    .and_then(|current| current.list.as_ref()),
-                &storage,
-                options.metadata_disk_cache.as_ref(),
-            )
-            .await?;
-        } else {
-            loader = loader.without_statistics();
-        }
-        let loader = Arc::new(loader);
+        ));
+        // The rollups the list names but does not carry, read before any
+        // reader or commit sees the entries.
+        fill_rollups(
+            &mut list,
+            current_manifest
+                .as_ref()
+                .and_then(|current| current.list.as_ref()),
+            &storage,
+            options.metadata_disk_cache.as_ref(),
+        )
+        .await?;
         let parts: DashMap<_, _> = DashMap::new();
         let mut all_superfiles: Vec<Arc<SuperfileEntry>> = Vec::new();
 
@@ -1472,85 +1433,6 @@ impl ManifestSnapshot {
         Ok(Arc::new(new_manifest))
     }
 
-    /// Whether this snapshot's superfiles carry their per-column statistics: `false` only for one
-    /// loaded without them (`SupertableOptions::load_statistics`).
-    pub(crate) fn statistics_loaded(&self) -> bool {
-        self.loader.as_ref().is_none_or(|loader| loader.statistics)
-    }
-
-    /// This snapshot with the statistics its load skipped: the rollups and each loaded part's
-    /// summaries section, and nothing else. Decoded parts are kept; a part not loaded yet loads
-    /// with its section. Itself when it has them.
-    pub(crate) async fn with_statistics(self: &Arc<Self>) -> Result<Arc<Self>, ManifestLoadError> {
-        let (Some(list), Some(loader)) = (&self.list, &self.loader) else {
-            return Ok(Arc::clone(self));
-        };
-        if loader.statistics {
-            return Ok(Arc::clone(self));
-        }
-        let options = &self.superfile_list.options;
-        let mut list = list.clone();
-        let loader = Arc::new(loader.reading_statistics());
-        let loaded: Vec<Arc<ManifestPart>> = self
-            .parts
-            .iter()
-            .filter_map(|cell| cell.value().get().cloned())
-            .collect();
-        let sections = load_parts_bounded(
-            loaded
-                .iter()
-                .map(|part| loader.with_section(part))
-                .collect(),
-        );
-        let rollups = fill_rollups(
-            &mut list,
-            None,
-            &loader.storage,
-            options.metadata_disk_cache.as_ref(),
-        );
-        let (rollups, sectioned) = join!(rollups, sections);
-        rollups?;
-        let parts: DashMap<_, _> = list
-            .parts
-            .iter()
-            .map(|entry| (entry.part_id, Arc::new(OnceCell::new())))
-            .collect();
-        let mut entries = HashMap::new();
-        for part in sectioned {
-            let part = part?;
-            for entry in &part.superfiles {
-                entries.insert(entry.superfile_id, Arc::clone(entry));
-            }
-            if let Some(cell) = parts.get(&part.part_id) {
-                cell.set(part).expect("fresh cell");
-            }
-        }
-        let superfile_list = SuperfileList {
-            superfiles: self
-                .superfile_list
-                .superfiles
-                .iter()
-                .map(|entry| Arc::clone(entries.get(&entry.superfile_id).unwrap_or(entry)))
-                .collect(),
-            options: Arc::clone(options),
-            manifest_id: self.superfile_list.manifest_id,
-            vector_index_storage_prefix: self.superfile_list.vector_index_storage_prefix.clone(),
-            next_manifest_id_floor: self.superfile_list.next_manifest_id_floor,
-        };
-        Ok(Arc::new(ManifestSnapshot {
-            superfile_list,
-            list: Some(list),
-            parts,
-            loader: Some(loader),
-            stamped_partition_strategy: self.stamped_partition_strategy.clone(),
-            stamped_global_vector_index: self.stamped_global_vector_index.clone(),
-            stamped_drained_ranges: self.stamped_drained_ranges.clone(),
-            stamped_schema: self.stamped_schema.clone(),
-            derived_length_totals: Arc::clone(&self.derived_length_totals),
-            inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-        }))
-    }
-
     /// Commit a new manifest version.
     ///
     /// Orchestrates the four-step sequence:
@@ -1634,20 +1516,15 @@ impl ManifestSnapshot {
         // Step 4: conditional pointer write — the visibility
         // barrier. Until this succeeds, no reader sees the new
         // manifest version.
-        match write_pointer(storage, &pointer, expected_prev_etag)
+        write_pointer(storage, &pointer, expected_prev_etag)
             .instrument(detail_span!("manifest.write_pointer"))
             .await
-        {
-            Ok(()) => Ok(()),
-            Err(CommitError::WriteContentionExhausted) => {
-                record("lost", "pointer");
-                Err(CommitError::WriteContentionExhausted)
-            }
-            Err(error) => {
-                let tokened = list_to_write.idempotency.recorded_in(pointer.manifest_id);
-                settle_pointer_write(storage, &pointer, expected_prev_etag, tokened, error).await
-            }
-        }
+            .inspect_err(|e| {
+                if matches!(e, CommitError::WriteContentionExhausted) {
+                    record("lost", "pointer");
+                }
+            })?;
+        Ok(())
     }
 
     pub fn get_all_superfiles(&self) -> &[Arc<SuperfileEntry>] {
@@ -1989,48 +1866,6 @@ impl ManifestSnapshot {
         }
     }
 
-    /// Whether this snapshot's list records `token`'s write as committed;
-    /// see [`idempotency::Idempotency::committed`].
-    pub(crate) fn holds_idempotency_token(
-        &self,
-        token: &OwnedToken,
-    ) -> Result<bool, idempotency::TokenReused> {
-        match &self.list {
-            Some(list) => list.idempotency.committed(token),
-            None => Ok(false),
-        }
-    }
-
-    /// What this snapshot's list records about `token`; see
-    /// [`idempotency::Idempotency::status`]. A snapshot with no list holds
-    /// no tokens.
-    pub(crate) fn idempotency_token_status(
-        &self,
-        token: IdempotencyToken<'_>,
-        since_ms: u64,
-    ) -> TokenStatus {
-        self.list.as_ref().map_or(TokenStatus::Absent, |list| {
-            list.idempotency.status(token, since_ms)
-        })
-    }
-
-    /// This snapshot with `token` recorded as committed by `manifest_id`,
-    /// id unchanged, for the commit that publishes it, and `ttl` as the
-    /// table's token retention. `None` for a snapshot with no list, which
-    /// has nowhere to record it.
-    pub(crate) fn with_idempotency_token_recorded(
-        &self,
-        token: &OwnedToken,
-        manifest_id: u64,
-        now_ms: u64,
-        ttl: Duration,
-    ) -> Option<Self> {
-        self.list.as_ref()?;
-        Some(self.with_list_edited(false, |list| {
-            list.idempotency.record(token, manifest_id, now_ms, ttl);
-        }))
-    }
-
     /// The manifest's term-index root reference, when one has been built.
     /// See `manifest::term_index`.
     pub(crate) fn term_index_ref(&self) -> Option<&RoutingRef> {
@@ -2118,23 +1953,6 @@ impl ManifestSnapshot {
             .as_ref()?
             .slow_vector_state_centroid_graph
             .as_ref()
-    }
-
-    /// The last centroid graph ref stamped, which a membership change keeps.
-    pub(crate) fn slow_vector_state_centroid_graph_last_blob(&self) -> Option<&RoutingRef> {
-        self.list
-            .as_ref()?
-            .slow_vector_state_centroid_graph_last
-            .as_ref()
-    }
-
-    /// This manifest with `last` as the centroid graph ref a membership
-    /// change keeps.
-    pub(crate) fn with_centroid_graph_last(mut self, last: Option<RoutingRef>) -> Self {
-        if let Some(list) = self.list.as_mut() {
-            list.slow_vector_state_centroid_graph_last = last;
-        }
-        self
     }
 
     test_visible! {
@@ -2682,34 +2500,6 @@ impl ManifestSnapshot {
             .find(|id| ids.contains(id))
     }
 
-    /// Which of `ids` this manifest lists. Reads the resident superfiles when
-    /// they are the whole table, and loads the list's parts otherwise: a
-    /// lazily loaded manifest holds only the parts read so far, and an id in
-    /// a part not yet read is listed all the same. One pass, stopping once
-    /// every id is found.
-    pub(crate) async fn listed_of(
-        &self,
-        mut ids: FxHashSet<Uuid>,
-    ) -> Result<FxHashSet<Uuid>, ManifestLoadError> {
-        let mut listed = FxHashSet::default();
-        if ids.is_empty() {
-            return Ok(listed);
-        }
-        let all = match self.resident_superfiles() {
-            Some(all) => all,
-            None => Cow::Owned(self.get_all_superfiles_loaded().await?),
-        };
-        for entry in all.iter() {
-            if ids.remove(&entry.superfile_id) {
-                listed.insert(entry.superfile_id);
-                if ids.is_empty() {
-                    break;
-                }
-            }
-        }
-        Ok(listed)
-    }
-
     /// The parts that hold any of `ids`, found without loading a part. A
     /// complete flat view lists every part's superfiles in list order, so
     /// each run of `n_superfiles` entries is one part. `None` when the flat
@@ -2877,13 +2667,11 @@ impl ManifestSnapshot {
             } else {
                 Some(self.get_part_by_id(entry.part_id).await?)
             };
-            // Reads every group of the part's section here, which the
-            // re-encode below would anyway.
             let existing_part = existing_part.filter(|part| {
-                let readable = part
+                let readable = !part
                     .superfiles
                     .iter()
-                    .all(|superfile| superfile.scalar_stats.readable());
+                    .any(|superfile| superfile.scalar_stats.is_unavailable());
                 if !readable {
                     warn!(
                         part_id = %entry.part_id,
@@ -3143,21 +2931,6 @@ impl ManifestSnapshot {
             .as_ref()
             .map(|list| list.split_checks.clone())
             .unwrap_or_default();
-        // Tokens carry forward on every commit, rewrites included: a list
-        // that dropped one would let a retry of its write commit the rows
-        // again. Retention runs here, as each list is written.
-        let mut idempotency = self
-            .list
-            .as_ref()
-            .map(|list| list.idempotency.clone())
-            .unwrap_or_default();
-        if !idempotency.is_empty() {
-            idempotency.expire(
-                idempotency::now_ms(),
-                idempotency::MAX_KEY_ENTRIES,
-                self.get_next_manifest_id(),
-            );
-        }
 
         let opts_hash = options_hash::compute_options_hash(opts.as_ref(), &strategy);
         let new_list = Manifest {
@@ -3168,7 +2941,6 @@ impl ManifestSnapshot {
             tombstone_seqs,
             superseded_cells,
             split_checks,
-            idempotency,
             format_version: LIST_FORMAT_VERSION.into(),
             manifest_id: self.get_next_manifest_id(),
             options_hash: opts_hash,
@@ -3226,10 +2998,6 @@ impl ManifestSnapshot {
             // set), so it is cleared here like the centroid section and the
             // settle restamps it for the new generation — never carried forward.
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: self
-                .list
-                .as_ref()
-                .and_then(|l| l.slow_vector_state_centroid_graph_last.clone()),
             parts: out_list_entries_after_removal
                 .into_iter()
                 .map(|mut entry| {
@@ -3531,8 +3299,8 @@ fn rebuild_part_and_entry(
 /// hands its rows over as they are; nothing is decoded to be encoded
 /// again.
 ///
-/// An entry whose statistics this handle cannot read, whole
-/// ([`ScalarStats::readable`]), is refused: a section written from what
+/// An entry whose statistics this handle could not read
+/// ([`ScalarStats::Unavailable`]) is refused: a section written from what
 /// the handle sees would record the superfile as having none, for good.
 /// The commit fails instead, and a fresh handle reads the section again.
 ///
@@ -3543,7 +3311,10 @@ fn section_entries(
     entries: Vec<Arc<SuperfileEntry>>,
     part_id: PartId,
 ) -> Result<(Vec<Arc<SuperfileEntry>>, Option<(Bytes, ContentHash)>), ManifestError> {
-    if let Some(entry) = entries.iter().find(|entry| !entry.scalar_stats.readable()) {
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.scalar_stats.is_unavailable())
+    {
         return Err(ManifestError::StatisticsUnavailable {
             superfile_id: entry.superfile_id,
         });
@@ -3668,7 +3439,6 @@ enum TermIndexSlot {
 
 /// What the list says about one part: where its objects are and what
 /// they must hash to.
-#[derive(Clone)]
 struct PartRefs {
     content_hash: ContentHash,
     uri: String,
@@ -3676,7 +3446,6 @@ struct PartRefs {
     summaries: Option<SummariesRef>,
 }
 
-#[derive(Clone)]
 pub struct ManifestPartLoader {
     storage: Arc<dyn StorageProvider>,
     /// Each part's objects, read off the manifest list at construction;
@@ -3700,16 +3469,13 @@ pub struct ManifestPartLoader {
     /// the same reference reuses it; a commit that published a delta has a
     /// new root and loads that instead. A root that can never load is kept
     /// as its failure.
-    term_index: Arc<Mutex<Option<TermIndexSlot>>>,
+    term_index: tokio::sync::Mutex<Option<TermIndexSlot>>,
     /// The tier chunks read so far, shared by every root this loader goes
     /// through: a delta commit replaces the root, not the tiers.
     tier_chunks: term_index::TierChunkCache,
     /// Resolves the column names a part written before field ids used as
     /// summary keys.
     legacy: Arc<LegacyNames>,
-    /// Whether a part load also reads its summaries section; `false` on a handle opened without
-    /// statistics ([`SupertableOptions::load_statistics`]).
-    statistics: bool,
 }
 
 impl ManifestPartLoader {
@@ -3771,13 +3537,12 @@ impl ManifestPartLoader {
                 },
             );
         }
-        // Keeps every part of the list, so a full load reuses the cache
-        // instead of evicting parts before the next load reads them. The
-        // latest loader sets the size, whichever list it loads; one for an
-        // older list costs refetches until the next load corrects it.
+        // Holds every part of the list, so a full load reuses the cache
+        // instead of evicting parts before the next load reads them.
         if let Some(cache) = &metadata_disk_cache {
-            cache.keep_whole(KeptWhole::Manifest, part_bytes);
-            cache.note_listed(list.manifest_id, listed_objects(list));
+            cache.raise_budget(
+                part_bytes.saturating_add(part_bytes / MANIFEST_CACHE_HEADROOM_DIVISOR),
+            );
         }
         Self {
             storage,
@@ -3785,10 +3550,9 @@ impl ManifestPartLoader {
             metadata_disk_cache,
             prefer_routing,
             open_blob_budget: Arc::new(OpenBlobBudget::new(DEFAULT_OPEN_BLOB_BUDGET_BYTES)),
-            term_index: Arc::default(),
+            term_index: tokio::sync::Mutex::new(None),
             tier_chunks: term_index::new_tier_chunk_cache(),
             legacy: Arc::new(legacy),
-            statistics: true,
         }
     }
 
@@ -3833,12 +3597,6 @@ impl ManifestPartLoader {
         }
     }
 
-    /// This loader reading no summaries sections: every part's superfiles read as unavailable.
-    fn without_statistics(mut self) -> Self {
-        self.statistics = false;
-        self
-    }
-
     /// Fetch + verify + decode one part. Returns the parsed
     /// `Arc<ManifestPart>`.
     ///
@@ -3875,7 +3633,10 @@ impl ManifestPartLoader {
         part_id: PartId,
         prefer_routing: bool,
     ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        let refs = self.refs(part_id)?;
+        let refs = self
+            .parts_index
+            .get(&part_id)
+            .ok_or(ManifestLoadError::PartNotInList { part_id })?;
         // Routing decode lands in the stripped in-memory shape; both forms
         // are content-addressed, so the disk cache can never mix them.
         let (expected_hash, uri) = match (prefer_routing, &refs.routing) {
@@ -3886,65 +3647,15 @@ impl ManifestPartLoader {
         // The part and its summaries section are fetched together: the
         // list entry names both, so the section's round trip overlaps the
         // part's instead of following its decode.
-        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), self.section(refs));
-        let mut part = parsed?;
-        if part.part_id != part_id {
-            return Err(ManifestLoadError::PartIdMismatch {
-                listed: part_id,
-                decoded: part.part_id,
-            });
-        }
-        if !self.statistics && refs.summaries.is_some() {
-            mark_statistics_unavailable(&mut part);
-            return Ok(Arc::new(part));
-        }
+        let section = async {
+            match refs.summaries.as_ref() {
+                Some(reference) => self.load_summaries(reference).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), section);
         Ok(Arc::new(attach_summaries(
-            part,
-            refs.summaries.as_ref(),
-            section,
-        )?))
-    }
-
-    /// What the list says about part `part_id`.
-    fn refs(&self, part_id: PartId) -> Result<&PartRefs, ManifestLoadError> {
-        self.parts_index
-            .get(&part_id)
-            .ok_or(ManifestLoadError::PartNotInList { part_id })
-    }
-
-    /// The summaries section `refs` names, when this loader reads statistics and the part has one.
-    async fn section(
-        &self,
-        refs: &PartRefs,
-    ) -> Result<Option<Arc<SummariesSection>>, ManifestLoadError> {
-        match refs.summaries.as_ref().filter(|_| self.statistics) {
-            Some(reference) => self.load_summaries(reference).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// A copy of this loader that also reads the summaries sections, sharing the term index and
-    /// tier chunks already read.
-    fn reading_statistics(&self) -> Self {
-        Self {
-            statistics: true,
-            ..self.clone()
-        }
-    }
-
-    /// `part`, loaded without its statistics, with its summaries section attached; `part` itself
-    /// when it has none.
-    async fn with_section(
-        &self,
-        part: &Arc<ManifestPart>,
-    ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        let refs = self.refs(part.part_id)?;
-        if refs.summaries.is_none() {
-            return Ok(Arc::clone(part));
-        }
-        let section = self.section(refs).await;
-        Ok(Arc::new(attach_summaries(
-            (**part).clone(),
+            parsed?,
             refs.summaries.as_ref(),
             section,
         )?))
@@ -3998,27 +3709,16 @@ impl ManifestPartLoader {
     }
 
     /// Fetch, verify and parse a summaries section: from the disk cache
-    /// when it holds the section, else from storage and into the cache.
-    ///
-    /// A section in the cache is verified against its hash, streamed, and
-    /// parsed from its header and tables alone; its groups are read back
-    /// from the cache file on first use, each checked against the hash it
-    /// had when the file was verified, so the handle holds none of its
-    /// bytes and never reads a group the section did not hold. A cache file
-    /// that is not the section (a crash left it torn) is removed and the
-    /// section fetched from storage. A section from storage is verified and
-    /// parsed whole, off the runtime as a part is, then handed to the cache
-    /// and read from there too; only when the cache cannot take it does the
-    /// section keep its bytes. Either way the section pins its cache file,
-    /// so no other occupant of the cache evicts it while the section lives.
+    /// when it holds the bytes, else from storage and into the cache. The
+    /// hash and the parse run off the runtime, as a part's do.
     async fn load_summaries(
         &self,
         reference: &SummariesRef,
     ) -> Result<Arc<SummariesSection>, ManifestLoadError> {
         if let Some(cache) = &self.metadata_disk_cache
-            && let Some(section) =
-                open_cached_summaries_off_thread(Arc::clone(cache), reference.content_hash).await?
+            && let Some(bytes) = cache.get(&reference.content_hash).await
         {
+            let section = parse_summaries_off_thread(Bytes::from(bytes), None).await?;
             return Ok(Arc::new(section));
         }
         let (bytes, _) = self
@@ -4026,17 +3726,10 @@ impl ManifestPartLoader {
             .get(&reference.uri)
             .await
             .map_err(ManifestLoadError::Storage)?;
-        let mut section =
+        let section =
             parse_summaries_off_thread(bytes.clone(), Some(reference.content_hash)).await?;
-        if let Some(cache) = &self.metadata_disk_cache
-            && cache.put(reference.content_hash, bytes).await
-            && let Some(pin) = cache.pin(reference.content_hash)
-        {
-            section = summaries_task(move || {
-                section.read_groups_from(pin);
-                Ok(section)
-            })
-            .await?;
+        if let Some(cache) = &self.metadata_disk_cache {
+            cache.put(reference.content_hash, bytes).await;
         }
         Ok(Arc::new(section))
     }
@@ -4173,33 +3866,10 @@ async fn parse_summaries_off_thread(
         }
         SummariesSection::parse(bytes).map_err(ManifestLoadError::from)
     };
-    summaries_task(verify_then_parse).await
-}
-
-/// Open the section cached under `hash`, off the runtime: a verifying
-/// read of the cache file, which keeps its header. `None` when the cache
-/// does not hold it whole.
-async fn open_cached_summaries_off_thread(
-    cache: Arc<MetadataDiskCache>,
-    hash: ContentHash,
-) -> Result<Option<SummariesSection>, ManifestLoadError> {
-    summaries_task(move || {
-        SummariesSection::open_cached(&cache, hash).map_err(ManifestLoadError::from)
-    })
-    .await
-}
-
-/// Run `task`, a section read or parse, as a blocking task under the
-/// current span; a task that does not finish reads as a malformed section.
-async fn summaries_task<T, F>(task: F) -> Result<T, ManifestLoadError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, ManifestLoadError> + Send + 'static,
-{
-    match spawn_blocking(carry_span(task)).await {
+    match spawn_blocking(carry_span(verify_then_parse)).await {
         Ok(result) => result,
         Err(join_error) => Err(ManifestLoadError::Summaries(SummariesError::Malformed(
-            format!("section task failed: {join_error}"),
+            format!("section parse task failed: {join_error}"),
         ))),
     }
 }
@@ -4269,28 +3939,6 @@ async fn fill_rollups(
         }
     }
     Ok(())
-}
-
-/// The objects of `list` the metadata cache may retire once a newer list
-/// drops them: each part, its routing sibling and rollups, which a reader
-/// fetches again when they are gone. Not a summaries section: a handle reads
-/// it in place for its whole life, pinned, and another cache over the same
-/// folder cannot see that pin.
-fn listed_objects(list: &Manifest) -> HashSet<ContentHash> {
-    list.parts
-        .iter()
-        .flat_map(|entry| {
-            [
-                Some(entry.content_hash),
-                entry.routing.as_ref().map(|routing| routing.content_hash),
-                entry
-                    .rollups
-                    .reference()
-                    .map(|rollups| rollups.content_hash),
-            ]
-        })
-        .flatten()
-        .collect()
 }
 
 /// Fetch, verify and parse one part's rollups object: from the disk cache
@@ -4479,10 +4127,6 @@ pub enum ManifestLoadError {
     /// missing an entry.
     #[error("part_id not in manifest list: {part_id}")]
     PartNotInList { part_id: PartId },
-    /// The part the list names `listed` decodes as part `decoded`: a corrupt list that names one
-    /// part under two ids. Its hash checks pass, as the bytes are the part's own.
-    #[error("manifest list names part {decoded} as {listed}")]
-    PartIdMismatch { listed: PartId, decoded: PartId },
     /// Storage backend returned an error.
     #[error("storage error during part load: {0}")]
     Storage(#[source] StorageError),
@@ -4575,9 +4219,7 @@ pub enum ScalarStats {
     /// such an entry into a new section (`section_entries`) and appends
     /// beside its part rather than into it, so a failure to read the
     /// statistics never becomes their loss; a fresh handle reads the
-    /// section again. A [`Self::Section`] row whose group cannot be read
-    /// back from the cache is treated the same way ([`Self::readable`]), and so is every row of a
-    /// handle opened without statistics ([`ManifestSnapshot::statistics_loaded`]).
+    /// section again.
     Unavailable,
 }
 
@@ -4648,116 +4290,10 @@ impl ScalarStats {
         }
     }
 
-    /// Whether the statistics live in a section this handle did not or could
-    /// not read, or has so far failed to read a group of, so that no commit may
-    /// write them anew from what it sees. Cheap: it reads nothing. A writer
-    /// asks [`Self::readable`], which reads everything first.
+    /// Whether the statistics live in a section this handle could not
+    /// read, so that no commit may write them anew from what it sees.
     pub fn is_unavailable(&self) -> bool {
-        match self {
-            Self::Inline(_) => false,
-            Self::Section { section, .. } => section.has_unreadable_group(),
-            Self::Unavailable => true,
-        }
-    }
-
-    /// Whether every statistic the superfile holds can be read by this
-    /// handle, reading every group of its section to find out. What a
-    /// writer asks before it writes the statistics anew from what it sees:
-    /// a commit that re-encodes a part's section, a repair that carries an
-    /// entry's statistics into a rewritten superfile. A statistic that
-    /// reads as none because a group could not be read would otherwise be
-    /// written as none, for good.
-    pub fn readable(&self) -> bool {
-        match self {
-            Self::Inline(_) => true,
-            Self::Section { section, .. } => section.all_groups_readable(),
-            Self::Unavailable => false,
-        }
-    }
-}
-
-/// Read and decode, off the runtime, the summaries section groups that
-/// hold `columns` for `entries`, before a caller on the runtime reads them.
-///
-/// The statistics readers are synchronous (the pruner, the planner's
-/// statistics, the rollup fold), and a section group is read back from the
-/// metadata disk cache and decoded on first use, which on a wide table is
-/// megabytes per part. A query path that knows its columns calls this
-/// first, so the read and the decode run as blocking tasks, a few sections
-/// each and as many tasks as the machine has threads, and the readers find
-/// the groups decoded. A reader that was not preceded by a load still
-/// works: it reads the group where it stands. Entries whose statistics are
-/// inline or unavailable have nothing to load, and neither has a section
-/// whose groups for `columns` are already read, so a warm handle answers
-/// without starting a task.
-pub(crate) async fn load_section_groups(entries: &[Arc<SuperfileEntry>], columns: &[FieldId]) {
-    if columns.is_empty() {
-        return;
-    }
-    // Each section once: a part's entries share theirs. The set of
-    // addresses stays in this block, off the future across the await.
-    let sections: Vec<Arc<SummariesSection>> = {
-        let mut seen: FxHashSet<*const SummariesSection> = FxHashSet::default();
-        entries
-            .iter()
-            .filter_map(|entry| match &entry.scalar_stats {
-                ScalarStats::Section { section, .. } => Some(section),
-                ScalarStats::Inline(_) | ScalarStats::Unavailable => None,
-            })
-            .filter(|section| seen.insert(Arc::as_ptr(section)))
-            .filter(|section| !section.groups_of_read(columns))
-            .cloned()
-            .collect()
-    };
-    if sections.is_empty() {
-        return;
-    }
-    let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
-    let per_task = sections.len().div_ceil(tasks);
-    let columns: Arc<[FieldId]> = Arc::from(columns);
-    let loads = sections.chunks(per_task).map(|chunk| {
-        let chunk = chunk.to_vec();
-        let columns = Arc::clone(&columns);
-        spawn_blocking(carry_span(move || {
-            for section in chunk {
-                section.decode_groups_of(&columns);
-            }
-        }))
-    });
-    // A task that does not finish leaves its groups to be read on first
-    // use, which reads them as before; nothing is lost.
-    join_all(loads).await;
-}
-
-/// [`load_section_groups`] for a synchronous caller that may stand on a
-/// runtime worker, such as a plan rewrite that answers from statistics.
-///
-/// On a multi-thread runtime it tells the runtime the worker blocks
-/// (`block_in_place`) and drives the load there, so the reads and decodes
-/// still run as blocking tasks and the worker's other tasks move to its
-/// siblings. Anywhere else (no runtime, or a current-thread one, which
-/// cannot hand its tasks off) it decodes on the calling thread, as a
-/// reader that was not preceded by a load would. A warm handle returns
-/// before either, reading nothing.
-pub(crate) fn load_section_groups_blocking(entries: &[Arc<SuperfileEntry>], columns: &[FieldId]) {
-    let unread = entries.iter().any(|entry| match &entry.scalar_stats {
-        ScalarStats::Section { section, .. } => !section.groups_of_read(columns),
-        ScalarStats::Inline(_) | ScalarStats::Unavailable => false,
-    });
-    if columns.is_empty() || !unread {
-        return;
-    }
-    match Handle::try_current() {
-        Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
-            block_in_place(|| handle.block_on(load_section_groups(entries, columns)));
-        }
-        _ => {
-            for entry in entries {
-                if let ScalarStats::Section { section, .. } = &entry.scalar_stats {
-                    section.decode_groups_of(columns);
-                }
-            }
-        }
+        matches!(self, Self::Unavailable)
     }
 }
 
@@ -5514,26 +5050,6 @@ pub(crate) fn add_sum_arrays(a: &ArrayRef, b: &ArrayRef) -> Option<ArrayRef> {
             let x = a.as_any().downcast_ref::<Float64Array>()?.value(0);
             let y = b.as_any().downcast_ref::<Float64Array>()?.value(0);
             Some(Arc::new(Float64Array::from(vec![x + y])) as ArrayRef)
-        }
-        _ => None,
-    }
-}
-
-/// `a` less `b`, two length-1 integer sums of the same type (see
-/// [`column_sum`]): the sum of the values `a` added up that `b` did not.
-/// `None` on a type mismatch, a float sum (whose difference is not the sum
-/// of the rest), or overflow.
-pub(crate) fn sub_sum_arrays(a: &ArrayRef, b: &ArrayRef) -> Option<ArrayRef> {
-    match (a.data_type(), b.data_type()) {
-        (DataType::Int64, DataType::Int64) => {
-            let x = a.as_any().downcast_ref::<Int64Array>()?.value(0);
-            let y = b.as_any().downcast_ref::<Int64Array>()?.value(0);
-            Some(Arc::new(Int64Array::from(vec![x.checked_sub(y)?])) as ArrayRef)
-        }
-        (DataType::UInt64, DataType::UInt64) => {
-            let x = a.as_any().downcast_ref::<UInt64Array>()?.value(0);
-            let y = b.as_any().downcast_ref::<UInt64Array>()?.value(0);
-            Some(Arc::new(UInt64Array::from(vec![x.checked_sub(y)?])) as ArrayRef)
         }
         _ => None,
     }
@@ -6405,9 +5921,8 @@ impl ClusterCentroids {
         .unwrap_or(0)
     }
 
-    /// Assign each row in `vectors` to its nearest cell. Parallel over row
-    /// chunks, each scored as a tile of rows; every assignment matches
-    /// [`Self::nearest_cell`] on that row.
+    /// Assign each row in `vectors` to its nearest cell. Parallel over rows;
+    /// each assignment uses [`Self::nearest_cell`].
     pub fn assign_rows(&self, metric: Metric, vectors: &[f32], assignments: &mut [u32]) {
         let dim = self.dim as usize;
         assert_eq!(vectors.len() % dim, 0, "assign_rows: vectors len mismatch");
@@ -6421,90 +5936,11 @@ impl ClusterCentroids {
             return;
         }
         assignments
-            .par_chunks_mut(CENTROID_ASSIGN_ROWS_PER_TASK)
+            .par_iter_mut()
             .enumerate()
-            .for_each(|(task, slots)| {
-                let start = task * CENTROID_ASSIGN_ROWS_PER_TASK;
-                let rows = &vectors[start * dim..(start + slots.len()) * dim];
-                let tops = nearest_k_centroids_transposed_rows(
-                    metric,
-                    rows,
-                    self.transposed(),
-                    self.n_cent as usize,
-                    dim,
-                    Some(&self.counts),
-                    1,
-                );
-                for (slot, top) in slots.iter_mut().zip(tops) {
-                    *slot = top.first().map(|&(cell, _)| cell).unwrap_or(0);
-                }
+            .for_each(|(d, slot)| {
+                *slot = self.nearest_cell(metric, &vectors[d * dim..(d + 1) * dim]);
             });
-    }
-}
-
-/// Settle a pointer write that failed with something other than lost
-/// contention: the request may have landed before the error reached us (a
-/// timeout, a dropped connection), so the pointer is read back to decide.
-///
-/// - The pointer names this commit's list: the commit landed, and it is
-///   reported as landed. An append that landed never returns an error,
-///   so a caller that retries on error cannot write the rows twice.
-/// - The pointer is where the commit found it (same etag, or still
-///   absent for a create): the write did not land, and `error` stands.
-/// - The pointer moved to another commit: this one lost the slot, or
-///   landed and was built on since. For a `tokened` commit, one whose list
-///   records an idempotency token, whose write failed with no answer (a
-///   timeout, a 5xx, a dropped connection, once retries ran out), that is
-///   reported as contention: the commit loop refreshes and the token in the
-///   list it reads settles which. A refusal, such as rejected credentials,
-///   cannot have landed and stands as itself, so the caller sees what to
-///   fix. For any other commit `error` stands, since a retry could not tell
-///   that it landed and might apply it twice.
-/// - The read-back fails too: nothing is known, and `error` stands.
-async fn settle_pointer_write(
-    storage: &dyn StorageProvider,
-    pointer: &PointerFile,
-    expected_prev_etag: Option<&str>,
-    tokened: bool,
-    error: CommitError,
-) -> Result<(), CommitError> {
-    let current = match read_pointer(storage).await {
-        Ok(current) => current,
-        Err(read_error) => {
-            warn!(
-                manifest_id = pointer.manifest_id,
-                %error,
-                %read_error,
-                "pointer write failed and the read-back failed too; the commit is uncertain"
-            );
-            return Err(error);
-        }
-    };
-    match current {
-        Some((found, _)) if found == *pointer => {
-            warn!(
-                manifest_id = pointer.manifest_id,
-                %error,
-                "pointer write reported an error but landed; the commit stands"
-            );
-            Ok(())
-        }
-        None if expected_prev_etag.is_none() => Err(error),
-        Some((_, meta))
-            if expected_prev_etag.is_some() && meta.etag.as_deref() == expected_prev_etag =>
-        {
-            Err(error)
-        }
-        _ if tokened
-            && matches!(
-                error,
-                CommitError::Storage(StorageError::TransientExhausted { .. })
-            ) =>
-        {
-            record("lost", "pointer");
-            Err(CommitError::WriteContentionExhausted)
-        }
-        _ => Err(error),
     }
 }
 
@@ -6535,7 +5971,7 @@ mod tests {
     use super::*;
     use crate::{
         IndexSpec, connect,
-        runtime_metrics::{io::UsageMeter, rss::purge_allocator},
+        runtime_metrics::rss::purge_allocator,
         storage::LocalFsStorageProvider,
         superfile::{builder::FtsConfig, vector::distance::distance},
         supertable::{
@@ -7629,7 +7065,6 @@ mod tests {
                 tombstone_seqs: Default::default(),
                 superseded_cells: Default::default(),
                 split_checks: Default::default(),
-                idempotency: Default::default(),
                 format_version: LIST_FORMAT_VERSION.into(),
                 manifest_id: 1,
                 options_hash: ContentHash([0u8; 32]),
@@ -7648,7 +7083,6 @@ mod tests {
                 slow_vector_state_centroids: None,
                 slow_vector_state_graphs: None,
                 slow_vector_state_centroid_graph: None,
-                slow_vector_state_centroid_graph_last: None,
                 term_index: None,
                 term_index_complete: false,
                 parts: entries,
@@ -8317,30 +7751,6 @@ mod tests {
             ));
         }
 
-        /// A list that names one part under a second id fails the load of that id, rather than
-        /// file the part under an id it does not carry.
-        #[tokio::test]
-        async fn a_part_listed_under_another_id_fails_its_load() {
-            let part = make_test_part(23);
-            let (objects, mut entries) = encode_and_index(&[part]);
-            let mut alias = entries[0].clone();
-            alias.part_id = PartId(Uuid::from_bytes([24; 16]));
-            entries.push(alias.clone());
-            let storage = Arc::new(CountingMockStorage::new(objects));
-            let manifest = build_manifest_with_loader(
-                fresh_list(entries),
-                Arc::clone(&storage) as Arc<dyn StorageProvider>,
-            );
-            let err = manifest
-                .get_part_by_id(alias.part_id)
-                .await
-                .expect_err("must reject");
-            assert!(
-                matches!(err, ManifestLoadError::PartIdMismatch { .. }),
-                "expected PartIdMismatch, got {err:?}"
-            );
-        }
-
         #[tokio::test]
         async fn part_id_not_in_list_surfaces_typed_error() {
             let part = make_test_part(19);
@@ -8381,7 +7791,7 @@ mod tests {
             let cache_root = std::env::temp_dir()
                 .join("infino-manifest-cache-loader-test-disk_cache_hit_second_loader");
             let _ = std::fs::remove_dir_all(&cache_root);
-            let cache = MetadataDiskCache::new(cache_root.clone(), 1 << 20, None).expect("cache");
+            let cache = MetadataDiskCache::new(cache_root.clone(), 1 << 20).expect("cache");
 
             // Loader A: cold — one storage GET, cache populated.
             let loader_a = ManifestPartLoader::new_with_cache(
@@ -8424,7 +7834,7 @@ mod tests {
             let cache_root = std::env::temp_dir()
                 .join("infino-manifest-cache-loader-test-grows_to_hold_every_part");
             let _ = std::fs::remove_dir_all(&cache_root);
-            let cache = MetadataDiskCache::new(cache_root.clone(), 1, None).expect("cache");
+            let cache = MetadataDiskCache::new(cache_root.clone(), 1).expect("cache");
 
             for _ in 0..2 {
                 let loader = ManifestPartLoader::new_with_cache(
@@ -8441,54 +7851,6 @@ mod tests {
                 parts.len(),
                 "the second load is served from the cache"
             );
-
-            let _ = std::fs::remove_dir_all(&cache_root);
-        }
-
-        #[tokio::test]
-        async fn a_smaller_list_evicts_the_parts_only_the_old_list_read() {
-            // A list of four parts, then its successor of one new part: the
-            // cache shrinks to the new list, and caching the new part makes
-            // room by evicting the old list's parts.
-            let old: Vec<ManifestPart> = (41..45).map(make_test_part).collect();
-            let new = make_test_part(45);
-            let (mut objects, old_entries) = encode_and_index(&old);
-            let (new_objects, new_entries) = encode_and_index(from_ref(&new));
-            objects.extend(new_objects);
-            let storage = Arc::new(CountingMockStorage::new(objects)) as Arc<dyn StorageProvider>;
-            let old_hashes: Vec<ContentHash> =
-                old_entries.iter().map(|entry| entry.content_hash).collect();
-            let new_hash = new_entries[0].content_hash;
-            let cache_root =
-                std::env::temp_dir().join("infino-manifest-cache-loader-test-smaller_list_evicts");
-            let _ = std::fs::remove_dir_all(&cache_root);
-            let cache = MetadataDiskCache::new(cache_root.clone(), 0, None).expect("cache");
-
-            let old_list = fresh_list(old_entries);
-            let loader = ManifestPartLoader::new_with_cache(
-                Arc::clone(&storage),
-                &old_list,
-                Some(Arc::clone(&cache)),
-            );
-            for part in &old {
-                loader.load(part.part_id).await.expect("load old");
-            }
-            for hash in &old_hashes {
-                assert!(cache.contains(hash), "the old list is cached whole");
-            }
-
-            let new_list = fresh_list(new_entries);
-            let loader = ManifestPartLoader::new_with_cache(
-                Arc::clone(&storage),
-                &new_list,
-                Some(Arc::clone(&cache)),
-            );
-            loader.load(new.part_id).await.expect("load new");
-            assert!(cache.contains(&new_hash), "the new part is cached");
-            for hash in &old_hashes {
-                assert!(!cache.contains(hash), "an old part made room");
-            }
-            assert!(cache.stats().current_bytes <= cache.budget_bytes());
 
             let _ = std::fs::remove_dir_all(&cache_root);
         }
@@ -8585,7 +7947,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 1,
             options_hash: part::ContentHash([0u8; 32]),
@@ -8604,7 +7965,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![list::ManifestPartEntry {
@@ -8777,7 +8137,6 @@ mod tests {
                 tombstone_seqs: Default::default(),
                 superseded_cells: Default::default(),
                 split_checks: Default::default(),
-                idempotency: Default::default(),
                 format_version: list::FORMAT_VERSION.into(),
                 manifest_id: 0,
                 options_hash: ContentHash([0u8; 32]),
@@ -8796,7 +8155,6 @@ mod tests {
                 slow_vector_state_centroids: None,
                 slow_vector_state_graphs: None,
                 slow_vector_state_centroid_graph: None,
-                slow_vector_state_centroid_graph_last: None,
                 term_index: None,
                 term_index_complete: false,
                 parts: vec![],
@@ -8810,39 +8168,6 @@ mod tests {
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
         })
-    }
-
-    /// A membership change clears the centroid graph ref and keeps the last
-    /// one stamped, so gc still knows the objects it names.
-    #[tokio::test]
-    async fn a_membership_change_keeps_the_last_centroid_graph_ref() {
-        let opts = make_opts();
-        let graph = RoutingRef {
-            uri: "slow-vector-state/state-head.bin".into(),
-            content_hash: ContentHash([7u8; 32]),
-        };
-        let stamped = empty_manifest(&opts)
-            .with_slow_vector_state(
-                "slow-vector-state/state-x.bin".into(),
-                ContentHash([3u8; 32]),
-                RoutingRef {
-                    uri: "slow-vector-state/state-c.bin".into(),
-                    content_hash: ContentHash([5u8; 32]),
-                },
-                None,
-                Some(graph.clone()),
-            )
-            .with_centroid_graph_last(Some(graph.clone()));
-        let new_entry = make_new_entry(100);
-        let (updated, _parts) = stamped
-            .update(from_ref(&new_entry), &[])
-            .await
-            .expect("update");
-        assert!(updated.slow_vector_state_centroid_graph_blob().is_none());
-        assert_eq!(
-            updated.slow_vector_state_centroid_graph_last_blob(),
-            Some(&graph)
-        );
     }
 
     /// Slow-CAS section semantics: `with_slow_vector_state` stamps the ref
@@ -8959,7 +8284,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -8978,7 +8302,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![part_entry(pa_id), part_entry(pb_id)],
@@ -9043,7 +8366,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 1,
             options_hash: ContentHash([0u8; 32]),
@@ -9062,7 +8384,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: Vec::new(),
@@ -9175,87 +8496,6 @@ mod tests {
         let store: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local"));
         (dir, store)
-    }
-
-    #[tokio::test]
-    async fn a_failed_pointer_write_finding_the_pointer_moved_retries_only_a_tokened_commit() {
-        // The pointer names another commit's list and its etag is not the
-        // one this commit expected: it lost the slot, or landed and was
-        // built on. A tokened commit whose write got no answer tells which
-        // from the token on retry, so it is contention; a refusal, which
-        // cannot have landed, keeps its error, as does any other commit,
-        // since a retry could apply it twice.
-        let (_dir, storage) = local_storage();
-        let pointer = |manifest_id: u64| PointerFile {
-            manifest_id,
-            manifest_uri: format!("manifest-{manifest_id}"),
-            content_hash: ContentHash::of(&manifest_id.to_le_bytes()),
-        };
-        write_pointer(storage.as_ref(), &pointer(3), None)
-            .await
-            .expect("another commit's pointer");
-        let no_answer = || {
-            CommitError::Storage(StorageError::TransientExhausted {
-                uri: "the pointer write's own timeout".into(),
-                source: "timed out".into(),
-            })
-        };
-        let refused = || {
-            CommitError::Storage(StorageError::PermissionDenied {
-                uri: "the pointer write's own refusal".into(),
-            })
-        };
-        let tokened = settle_pointer_write(
-            storage.as_ref(),
-            &pointer(2),
-            Some("seen"),
-            true,
-            no_answer(),
-        )
-        .await;
-        assert!(
-            matches!(tokened, Err(CommitError::WriteContentionExhausted)),
-            "{tokened:?}"
-        );
-        let tokened_refused =
-            settle_pointer_write(storage.as_ref(), &pointer(2), Some("seen"), true, refused())
-                .await;
-        assert!(
-            matches!(
-                tokened_refused,
-                Err(CommitError::Storage(StorageError::PermissionDenied { .. }))
-            ),
-            "a refusal reaches the caller as itself: {tokened_refused:?}"
-        );
-        let plain = settle_pointer_write(
-            storage.as_ref(),
-            &pointer(2),
-            Some("seen"),
-            false,
-            no_answer(),
-        )
-        .await;
-        assert!(
-            matches!(
-                plain,
-                Err(CommitError::Storage(
-                    StorageError::TransientExhausted { .. }
-                ))
-            ),
-            "{plain:?}"
-        );
-        let ours = settle_pointer_write(
-            storage.as_ref(),
-            &pointer(3),
-            Some("seen"),
-            false,
-            no_answer(),
-        )
-        .await;
-        assert!(
-            ours.is_ok(),
-            "the pointer names this commit: it landed: {ours:?}"
-        );
     }
 
     /// The variables of the handle measurement: a `file://` catalog root and
@@ -9673,7 +8913,7 @@ mod tests {
             let batch = wide_batch(&schema, commit);
             let built = resident_mib();
             let started = Instant::now();
-            table.append(&batch, None).expect("append");
+            table.append(&batch).expect("append");
             drop(batch);
             let seconds = started.elapsed().as_secs_f64();
             eprintln!(
@@ -9734,7 +8974,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 1,
             options_hash: ContentHash([0u8; 32]),
@@ -9753,7 +8992,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -9953,7 +9191,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 1,
             options_hash: ContentHash([0u8; 32]),
@@ -9972,7 +9209,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -10247,7 +9483,19 @@ mod tests {
     ) {
         let opts = make_opts();
         let (dir, storage) = local_storage();
-        let (committed, objects) = sectioned_snapshot(&opts).await;
+        let amount = fid("amount");
+        let mut first = (*make_new_entry(3)).clone();
+        first.scalar_stats =
+            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![3, 9, 4]))]));
+        let mut second = (*make_new_entry(2)).clone();
+        second.scalar_stats =
+            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![10, 20]))]));
+        let entries = vec![Arc::new(first), Arc::new(second)];
+        let (committed, parts) = ManifestSnapshot::empty(Arc::clone(&opts))
+            .update(&entries, &[])
+            .await
+            .expect("update");
+        let objects: Vec<(String, Bytes)> = parts.iter().flat_map(|p| p.objects()).collect();
         committed
             .write(storage.as_ref(), None, &objects)
             .await
@@ -10257,367 +9505,6 @@ mod tests {
             .clone()
             .expect("the list names the section");
         (dir, storage, opts, reference)
-    }
-
-    /// A snapshot of two parts whose statistics go to summaries sections, and
-    /// the objects its commit writes.
-    async fn sectioned_snapshot(
-        opts: &Arc<SupertableOptions>,
-    ) -> (ManifestSnapshot, Vec<(String, Bytes)>) {
-        let amount = fid("amount");
-        let mut first = (*make_new_entry(3)).clone();
-        first.scalar_stats =
-            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![3, 9, 4]))]));
-        let mut second = (*make_new_entry(2)).clone();
-        second.scalar_stats =
-            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![10, 20]))]));
-        let entries = vec![Arc::new(first), Arc::new(second)];
-        let (committed, parts) = ManifestSnapshot::empty(Arc::clone(opts))
-            .update(&entries, &[])
-            .await
-            .expect("update");
-        let objects = parts.iter().flat_map(|p| p.objects()).collect();
-        (committed, objects)
-    }
-
-    /// A list offers its parts to the metadata cache to retire, never a
-    /// summaries section, which another cache over the same folder may hold
-    /// pinned.
-    #[tokio::test]
-    async fn a_list_never_offers_a_summaries_section_to_retire() {
-        let (committed, _) = sectioned_snapshot(&make_opts()).await;
-        let list = committed.list.as_ref().expect("a list");
-        let listed = listed_objects(list);
-        for entry in &list.parts {
-            assert!(listed.contains(&entry.content_hash));
-            let section = entry.summaries.as_ref().expect("a section");
-            assert!(!listed.contains(&section.content_hash));
-        }
-    }
-
-    /// A list names each part's routing sibling and rollups object besides the part, so once a
-    /// newer list stops naming them they leave the metadata cache at the next put.
-    #[tokio::test]
-    async fn a_parts_routing_sibling_and_rollups_retire_with_it() {
-        let (committed, _) = sectioned_snapshot(&make_opts()).await;
-        let mut list = committed.list.clone().expect("a list");
-        let routing: &'static [u8] = b"routing sibling";
-        let rollups: &'static [u8] = b"rollups";
-        list.parts[0].routing = Some(RoutingRef {
-            uri: "routing".into(),
-            content_hash: ContentHash::of(routing),
-        });
-        list.parts[0].rollups = RollupsAt::Stored(RollupsRef {
-            uri: "rollups".into(),
-            content_hash: ContentHash::of(rollups),
-            size_bytes: rollups.len() as u64,
-        });
-        let dir = TempDir::new().expect("tempdir");
-        let cache = MetadataDiskCache::new(dir.path().to_path_buf(), 1 << 20, None).expect("cache");
-        for bytes in [routing, rollups] {
-            assert!(
-                cache
-                    .put(ContentHash::of(bytes), Bytes::from_static(bytes))
-                    .await
-            );
-        }
-        cache.note_listed(1, listed_objects(&list));
-
-        let mut newer = list.clone();
-        newer.parts[0].routing = None;
-        newer.parts[0].rollups = RollupsAt::Inline;
-        cache.note_listed(2, listed_objects(&newer));
-        let next: &'static [u8] = b"a later part";
-        assert!(
-            cache
-                .put(ContentHash::of(next), Bytes::from_static(next))
-                .await
-        );
-
-        for (bytes, what) in [(routing, "routing sibling"), (rollups, "rollups")] {
-            assert!(
-                !cache.contains(&ContentHash::of(bytes)),
-                "the replaced {what} went"
-            );
-        }
-    }
-
-    /// Room for every part and section of the test tables in a metadata
-    /// cache.
-    const SECTION_TEST_CACHE_BUDGET_BYTES: u64 = 1 << 20;
-    /// A field id no test table has.
-    const NO_SUCH_COLUMN: FieldId = FieldId(u32::MAX);
-
-    /// The options of [`published_sectioned_table`] with a metadata disk
-    /// cache under `dir`, as a table opened with a cache directory has.
-    fn opts_with_cache(dir: &TempDir) -> (Arc<SupertableOptions>, Arc<MetadataDiskCache>) {
-        let cache = MetadataDiskCache::new(
-            dir.path().join("metadata-cache"),
-            SECTION_TEST_CACHE_BUDGET_BYTES,
-            None,
-        )
-        .expect("cache");
-        let opts = SupertableOptions::new(simple_schema(), vec![], vec![])
-            .expect("valid options")
-            .with_metadata_disk_cache(Arc::clone(&cache));
-        (Arc::new(opts), cache)
-    }
-
-    /// A handle with a metadata cache reads a section through it: the
-    /// first load fetches the section and hands it to the cache, the next
-    /// opens it from the cache's file. Neither holds the section's bytes,
-    /// and the second needs the section in storage no more. A handle
-    /// without a cache keeps the bytes.
-    #[tokio::test]
-    async fn a_section_is_read_through_the_metadata_cache_and_not_held() {
-        let (dir, storage, opts, reference) = published_sectioned_table().await;
-        let amount = fid("amount");
-        let expected = [
-            sectioned_stats(vec![3, 9, 4]),
-            sectioned_stats(vec![10, 20]),
-        ];
-        let (cached_opts, cache) = opts_with_cache(&dir);
-
-        let without_cache = ManifestSnapshot::load(None, Arc::clone(&storage), Some(opts))
-            .await
-            .expect("load");
-        for entry in without_cache.get_all_superfiles() {
-            assert!(
-                entry
-                    .scalar_stats
-                    .section()
-                    .expect("a section")
-                    .holds_bytes()
-            );
-        }
-
-        let first =
-            ManifestSnapshot::load(None, Arc::clone(&storage), Some(Arc::clone(&cached_opts)))
-                .await
-                .expect("load");
-        assert!(
-            cache.contains(&reference.content_hash),
-            "the section is in the cache"
-        );
-        for (row, entry) in first.get_all_superfiles().iter().enumerate() {
-            let section = entry.scalar_stats.section().expect("a section");
-            assert!(!section.holds_bytes(), "the bytes went to the cache");
-            assert_eq!(
-                entry.scalar_stats.get(amount).as_ref(),
-                Some(&expected[row])
-            );
-        }
-
-        storage
-            .delete(&reference.uri)
-            .await
-            .expect("delete the section from storage");
-        let second = ManifestSnapshot::load(None, Arc::clone(&storage), Some(cached_opts))
-            .await
-            .expect("the cache serves the section");
-        let entries = second.get_all_superfiles();
-        let section = entries[0].scalar_stats.section().expect("a section");
-        assert!(!section.holds_bytes());
-        assert_eq!(section.resident_bytes(), 0, "nothing decoded yet");
-        for (row, entry) in entries.iter().enumerate() {
-            assert_eq!(
-                entry.scalar_stats.get(amount).as_ref(),
-                Some(&expected[row])
-            );
-        }
-        assert!(section.resident_bytes() > 0, "the group read is resident");
-        assert!(
-            section.resident_bytes() < reference.size_bytes as usize,
-            "less than the section"
-        );
-    }
-
-    /// A cache file that is not the section it is named for, as a crash
-    /// that renamed a write ahead of its data could leave, is not read as
-    /// the section: the loader fetches the section from storage again and
-    /// reads its statistics, and caches it anew.
-    #[tokio::test]
-    async fn a_torn_section_cache_file_is_fetched_from_storage_again() {
-        let (dir, storage, _, reference) = published_sectioned_table().await;
-        let amount = fid("amount");
-        let (cached_opts, cache) = opts_with_cache(&dir);
-        drop(
-            ManifestSnapshot::load(None, Arc::clone(&storage), Some(Arc::clone(&cached_opts)))
-                .await
-                .expect("load"),
-        );
-        let file = dir
-            .path()
-            .join("metadata-cache")
-            .join(format!("part-{}.avro.zst", reference.content_hash.to_hex()));
-        let length = std::fs::metadata(&file).expect("cached").len() as usize;
-        std::fs::write(&file, vec![0xab; length]).expect("tear the file");
-
-        let reloaded = ManifestSnapshot::load(None, Arc::clone(&storage), Some(cached_opts))
-            .await
-            .expect("load");
-        let expected = [
-            sectioned_stats(vec![3, 9, 4]),
-            sectioned_stats(vec![10, 20]),
-        ];
-        for (row, entry) in reloaded.get_all_superfiles().iter().enumerate() {
-            assert!(entry.scalar_stats.readable());
-            assert_eq!(
-                entry.scalar_stats.get(amount).as_ref(),
-                Some(&expected[row])
-            );
-        }
-        assert!(cache.contains(&reference.content_hash), "cached anew");
-        assert_eq!(
-            std::fs::read(&file).expect("cached").len(),
-            length,
-            "the section, not the torn bytes"
-        );
-    }
-
-    /// A query path loads the groups of the columns it will read before
-    /// it reads them: after the load the section holds those groups
-    /// decoded, read back from the cache off the runtime, and the readers
-    /// answer from them. A column nobody named is not loaded.
-    #[tokio::test]
-    async fn the_groups_a_query_names_are_loaded_before_it_reads_them() {
-        let (dir, storage, _, _) = published_sectioned_table().await;
-        let amount = fid("amount");
-        let (cached_opts, _cache) = opts_with_cache(&dir);
-        let loaded = ManifestSnapshot::load(None, Arc::clone(&storage), Some(cached_opts))
-            .await
-            .expect("load");
-        let entries = loaded.get_all_superfiles();
-        let section = Arc::clone(entries[0].scalar_stats.section().expect("a section"));
-
-        load_section_groups(entries, &[]).await;
-        assert_eq!(section.resident_bytes(), 0, "no column, nothing loaded");
-        load_section_groups(entries, &[NO_SUCH_COLUMN]).await;
-        assert_eq!(section.resident_bytes(), 0, "a column no group holds");
-
-        assert!(!section.groups_of_read(&[amount]));
-        load_section_groups(entries, &[amount]).await;
-        assert!(
-            section.groups_of_read(&[amount]),
-            "a warm handle loads nothing"
-        );
-        let loaded_bytes = section.resident_bytes();
-        assert!(loaded_bytes > 0, "the column's group is decoded");
-        assert_eq!(
-            entries[1].scalar_stats.get(amount).as_ref(),
-            Some(&sectioned_stats(vec![10, 20]))
-        );
-        assert_eq!(
-            section.resident_bytes(),
-            loaded_bytes,
-            "the read found the group decoded"
-        );
-    }
-
-    /// A synchronous reader on a multi-thread runtime's worker loads the
-    /// groups of its columns as the async load does; one on a
-    /// current-thread runtime, which cannot hand its worker's tasks off,
-    /// decodes them where it stands. Either way the groups are read after.
-    #[test]
-    fn a_synchronous_reader_loads_its_groups_before_it_reads_them() {
-        for multi_thread in [true, false] {
-            let runtime = match multi_thread {
-                true => tokio::runtime::Builder::new_multi_thread(),
-                false => tokio::runtime::Builder::new_current_thread(),
-            }
-            .enable_all()
-            .build()
-            .expect("runtime");
-            runtime.block_on(async {
-                let (dir, storage, _, _) = published_sectioned_table().await;
-                let amount = fid("amount");
-                let (cached_opts, _cache) = opts_with_cache(&dir);
-                let loaded = ManifestSnapshot::load(None, Arc::clone(&storage), Some(cached_opts))
-                    .await
-                    .expect("load");
-                let entries = loaded.get_all_superfiles();
-                let section = Arc::clone(entries[0].scalar_stats.section().expect("a section"));
-                assert!(!section.groups_of_read(&[amount]));
-                load_section_groups_blocking(entries, &[amount]);
-                assert!(
-                    section.groups_of_read(&[amount]),
-                    "multi_thread: {multi_thread}"
-                );
-                assert_eq!(
-                    entries[0].scalar_stats.get(amount).as_ref(),
-                    Some(&sectioned_stats(vec![3, 9, 4]))
-                );
-            });
-        }
-    }
-
-    /// A section whose cache file is gone when its groups are first read
-    /// reads as no statistics, and the handle will not write the part
-    /// anew from that: a commit refuses to section the entries, and an
-    /// append goes beside the part, which keeps its section. A fresh
-    /// handle reads the section from storage again.
-    #[tokio::test]
-    async fn a_section_whose_cache_file_is_gone_is_not_rewritten() {
-        let (dir, storage, _, reference) = published_sectioned_table().await;
-        let amount = fid("amount");
-        let (cached_opts, cache) = opts_with_cache(&dir);
-        let loaded =
-            ManifestSnapshot::load(None, Arc::clone(&storage), Some(Arc::clone(&cached_opts)))
-                .await
-                .expect("load");
-        let entries = loaded.get_all_superfiles();
-        assert!(
-            entries
-                .iter()
-                .all(|entry| !entry.scalar_stats.is_unavailable())
-        );
-
-        // Evict the section while the handle is open; nothing has read a
-        // group yet.
-        cache.remove(&reference.content_hash);
-        for entry in entries.iter() {
-            assert!(entry.scalar_stats.get(amount).is_none());
-            assert!(entry.scalar_stats.is_unavailable());
-            assert!(!entry.scalar_stats.readable());
-        }
-        assert!(matches!(
-            section_entries(entries.to_vec(), PartId::new_v4()),
-            Err(ManifestError::StatisticsUnavailable { .. })
-        ));
-
-        let before = loaded.get_all_list_entries().to_vec();
-        let mut third = (*make_new_entry(4)).clone();
-        third.scalar_stats =
-            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![30, 40]))]));
-        let (committed, parts) = loaded
-            .update(&[Arc::new(third)], &[])
-            .await
-            .expect("the append is not refused");
-        let after = committed.get_all_list_entries();
-        assert_eq!(after.len(), 2, "a part of its own for the new superfile");
-        assert_eq!(after[0].summaries, before[0].summaries);
-        assert!(after[1].summaries.is_some());
-
-        let objects: Vec<(String, Bytes)> = parts.iter().flat_map(|p| p.objects()).collect();
-        let (_, meta) = read_pointer(storage.as_ref())
-            .await
-            .expect("read pointer")
-            .expect("pointer present");
-        let etag = meta.etag.expect("localfs pointer etag");
-        committed
-            .write(storage.as_ref(), Some(etag.as_str()), &objects)
-            .await
-            .expect("write");
-        let fresh = ManifestSnapshot::load(None, Arc::clone(&storage), Some(cached_opts))
-            .await
-            .expect("load");
-        let fresh_entries = fresh.get_all_superfiles();
-        assert_eq!(fresh_entries.len(), 3);
-        assert!(
-            fresh_entries
-                .iter()
-                .all(|entry| entry.scalar_stats.get(amount).is_some())
-        );
     }
 
     /// A section that cannot be read — corrupted, or gone — does not keep
@@ -10654,85 +9541,6 @@ mod tests {
                 .get_all_superfiles()
                 .iter()
                 .all(|entry| entry.scalar_stats.get(amount).is_none())
-        );
-    }
-
-    /// The sectioned table's options for a handle opened without statistics, whose parts load
-    /// lazily, one by one, when `lazy`.
-    fn statistics_free_opts(lazy: bool) -> Arc<SupertableOptions> {
-        let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
-            .expect("valid options")
-            .without_statistics();
-        if lazy {
-            opts.eager_load_threshold_parts = 0;
-        }
-        Arc::new(opts)
-    }
-
-    /// A snapshot loaded without statistics reads them in place: every part's entries get their
-    /// section rows, whether its parts were loaded at open or are loaded after.
-    #[tokio::test]
-    async fn a_snapshot_without_statistics_reads_them_in_place_eager_or_lazy() {
-        let (_dir, storage, _, _) = published_sectioned_table().await;
-        let amount = fid("amount");
-        for lazy in [false, true] {
-            let loaded = ManifestSnapshot::load(
-                None,
-                Arc::clone(&storage),
-                Some(statistics_free_opts(lazy)),
-            )
-            .await
-            .expect("load");
-            assert!(!loaded.statistics_loaded());
-            let upgraded = loaded.with_statistics().await.expect("read the statistics");
-            assert!(upgraded.statistics_loaded());
-            let part_id = upgraded.get_all_list_entries()[0].part_id;
-            let part = upgraded.get_part_by_id(part_id).await.expect("part");
-            assert!(
-                part.superfiles
-                    .iter()
-                    .all(|entry| entry.scalar_stats.get(amount).is_some()),
-                "lazy: {lazy}"
-            );
-            // An eager snapshot's flat entries are what SQL pruning and aggregates read, so they
-            // carry the statistics too, not only the part cache.
-            if !lazy {
-                let flat = upgraded.get_all_superfiles();
-                assert_eq!(flat.len(), part.superfiles.len());
-                assert!(
-                    flat.iter()
-                        .all(|entry| entry.scalar_stats.get(amount).is_some())
-                );
-            }
-        }
-    }
-
-    /// A section that cannot be read when a snapshot reads its statistics in place leaves its part
-    /// without them, as a load with them would, and does not fail the read.
-    #[tokio::test]
-    async fn a_section_that_cannot_be_read_in_place_leaves_its_part_without_statistics() {
-        let (_dir, storage, _, reference) = published_sectioned_table().await;
-        let loaded = ManifestSnapshot::load(
-            None,
-            Arc::clone(&storage),
-            Some(statistics_free_opts(false)),
-        )
-        .await
-        .expect("load");
-        storage
-            .put_overwrite(&reference.uri, Bytes::from_static(b"not a section"))
-            .await
-            .expect("corrupt the section");
-        let upgraded = loaded
-            .with_statistics()
-            .await
-            .expect("a corrupt section does not fail the read");
-        assert!(upgraded.statistics_loaded());
-        assert!(
-            upgraded
-                .get_all_superfiles()
-                .iter()
-                .all(|entry| entry.scalar_stats.is_unavailable())
         );
     }
 
@@ -10908,7 +9716,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -10927,7 +9734,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -11091,7 +9897,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -11110,7 +9915,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -11259,7 +10063,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -11278,7 +10081,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -11479,7 +10281,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -11498,7 +10299,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -11594,7 +10394,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -11613,7 +10412,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -11736,7 +10534,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -11755,7 +10552,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -11868,7 +10664,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -11887,7 +10682,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -12019,7 +10813,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -12038,7 +10831,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -12180,7 +10972,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -12199,7 +10990,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -12355,7 +11145,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -12374,7 +11163,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -12598,7 +11386,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -12617,7 +11404,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -12710,7 +11496,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -12729,7 +11514,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -12838,7 +11622,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -12857,7 +11640,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -12992,7 +11774,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -13011,7 +11792,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -13143,7 +11923,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -13162,7 +11941,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -13245,7 +12023,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -13264,7 +12041,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![ManifestPartEntry {
@@ -13366,7 +12142,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 0,
             options_hash: ContentHash([0u8; 32]),
@@ -13385,7 +12160,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts: vec![
@@ -13516,7 +12290,6 @@ mod tests {
             tombstone_seqs: Default::default(),
             superseded_cells: Default::default(),
             split_checks: Default::default(),
-            idempotency: Default::default(),
             format_version: list::FORMAT_VERSION.into(),
             manifest_id: 1,
             options_hash: part::ContentHash([0u8; 32]),
@@ -13535,7 +12308,6 @@ mod tests {
             slow_vector_state_centroids: None,
             slow_vector_state_graphs: None,
             slow_vector_state_centroid_graph: None,
-            slow_vector_state_centroid_graph_last: None,
             term_index: None,
             term_index_complete: false,
             parts,
@@ -13841,64 +12613,6 @@ mod tests {
         assert_eq!(read.get_all_list_entries().len(), entries.len());
         for (back, entry) in read.get_all_list_entries().iter().zip(entries) {
             assert_eq!(back.rollups, entry.rollups);
-            assert_eq!(back.scalar_stats_agg, entry.scalar_stats_agg);
-        }
-    }
-
-    /// A wide table opened without statistics reads none of its rollups
-    /// objects; reading the statistics in place reads each once, and fills
-    /// every part's rollups as the commits folded them.
-    #[test]
-    fn a_wide_table_without_statistics_reads_each_rollups_object_once_in_place() {
-        let (dir, _, st) = wide_rollups_table();
-        let rt = Runtime::new().expect("runtime");
-        let written = st.inner().manifest.load_full();
-        let stored: HashSet<String> = written
-            .get_all_list_entries()
-            .iter()
-            .map(|entry| {
-                entry
-                    .rollups
-                    .reference()
-                    .expect("stored rollups")
-                    .uri
-                    .clone()
-            })
-            .collect();
-        assert!(stored.len() > 1, "the fixture spans several parts");
-        // A meter of its own: the process-wide one counts every other test's reads too.
-        let meter = UsageMeter::new();
-        let traced: Arc<dyn StorageProvider> = Arc::new(
-            LocalFsStorageProvider::new_with_meter(dir.path(), Arc::clone(&meter))
-                .expect("provider"),
-        );
-        let rollups_gets = || {
-            meter
-                .take_trace()
-                .into_iter()
-                .filter(|get| get.uri.contains(MANIFEST_ROLLUPS_DIR))
-                .map(|get| get.uri)
-                .collect::<Vec<_>>()
-        };
-
-        meter.start_trace();
-        let fresh =
-            Supertable::open(rollups_wide_options(&traced).without_statistics()).expect("open");
-        assert_eq!(rollups_gets(), Vec::<String>::new(), "no rollups at open");
-
-        let loaded = fresh.inner().manifest.load_full();
-        meter.start_trace();
-        let upgraded = rt
-            .block_on(loaded.with_statistics())
-            .expect("read the statistics");
-        let read = rollups_gets();
-        assert_eq!(read.len(), stored.len(), "one read per object: {read:?}");
-        assert_eq!(read.into_iter().collect::<HashSet<_>>(), stored);
-        for (back, entry) in upgraded
-            .get_all_list_entries()
-            .iter()
-            .zip(written.get_all_list_entries())
-        {
             assert_eq!(back.scalar_stats_agg, entry.scalar_stats_agg);
         }
     }

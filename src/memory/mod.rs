@@ -126,10 +126,9 @@ use tokio::{
 mod datafusion_pool;
 mod resident;
 
-pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
+pub(crate) use datafusion_pool::budgeted_session_context;
 pub(crate) use resident::{
     over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
-    recent_anon_rss_bytes,
 };
 
 test_visible! {
@@ -146,10 +145,6 @@ test_visible! {
 /// once, in [`ConnectionMemoryBudget::with_limit`].
 const ENFORCED_BUDGET_NUMERATOR: u128 = 9;
 const ENFORCED_BUDGET_DENOMINATOR: u128 = 10;
-
-/// The limit of [`ConnectionMemoryBudget::with_room`]: far past what any test holds.
-#[cfg(test)]
-const ROOM_FOR_TESTS: u64 = 1 << 40;
 
 /// Longest a cold read waits for room before it fails with [`OverBudget`].
 /// Far longer than a cold read takes to finish, so a read still waiting this
@@ -192,8 +187,6 @@ pub struct ConnectionMemoryBudget {
     // Cold reads waiting for room, so a release wakes them only when there
     // are any: most releases pay one atomic load.
     cold_read_waiters: AtomicUsize,
-    // Bytes background downloads hold. Also counted in `used` and `cold_read_bytes`.
-    background_bytes: AtomicUsize,
     // Sent on every release while a cold read is waiting, to all of them.
     released: Notify,
 }
@@ -207,28 +200,6 @@ pub(crate) trait Reclaim: Send + Sync {
 }
 
 impl ConnectionMemoryBudget {
-    /// A bounded budget no test fills, for a test of what only a limited budget does.
-    #[cfg(test)]
-    pub(crate) fn with_room() -> Arc<Self> {
-        Self::with_limit(ROOM_FOR_TESTS)
-    }
-
-    /// Hold every byte the budget has room for, once the holders that can give memory back have
-    /// given it, so a test's next reservation fits only in what the test frees.
-    #[cfg(test)]
-    pub(crate) fn hold_all(self: &Arc<Self>) -> Reservation {
-        let mut held = Reservation {
-            budget: Arc::clone(self),
-            size: 0,
-        };
-        // A request past the room asks those holders first.
-        while held
-            .try_grow(self.remaining().expect("a bounded budget").max(1))
-            .is_ok()
-        {}
-        held
-    }
-
     /// A measure-only budget: counts usage but never refuses. The default when
     /// no limit is configured.
     pub fn measured() -> Arc<Self> {
@@ -240,7 +211,6 @@ impl ConnectionMemoryBudget {
             reclaimers: Mutex::new(Vec::new()),
             cold_read_bytes: Mutex::new(0),
             cold_read_waiters: AtomicUsize::new(0),
-            background_bytes: AtomicUsize::new(0),
             released: Notify::new(),
         })
     }
@@ -270,7 +240,6 @@ impl ConnectionMemoryBudget {
             reclaimers: Mutex::new(Vec::new()),
             cold_read_bytes: Mutex::new(0),
             cold_read_waiters: AtomicUsize::new(0),
-            background_bytes: AtomicUsize::new(0),
             released: Notify::new(),
         })
     }
@@ -433,7 +402,6 @@ impl ConnectionMemoryBudget {
         *held += reservation.size;
         ColdReadPermit {
             reservation: Some(reservation),
-            background: 0,
         }
     }
 
@@ -529,71 +497,17 @@ impl ConnectionMemoryBudget {
         n: usize,
         percent: usize,
     ) -> Option<Reservation> {
-        if !self.fits_share(n, percent) {
+        let over_share = |extra: usize| {
+            self.limit.is_some_and(|limit| {
+                self.used().saturating_add(extra).saturating_mul(100)
+                    > limit.saturating_mul(percent)
+            })
+        };
+        if over_share(n) {
             return None;
         }
         let reservation = self.try_reserve_without_reclaim(n).ok()?;
-        self.fits_share(0, percent).then_some(reservation)
-    }
-
-    /// Reserve `n` bytes for a background download (a cache fill), or `None` if it does not fit.
-    ///
-    /// - All downloads together hold at most `percent` of the limit.
-    /// - A download never takes the connection past `100 - percent`, so queries keep room.
-    /// - It is held as a cold read, so a cold read refused for room waits for it instead of
-    ///   failing.
-    ///
-    /// Never waits and never asks anyone to give memory back.
-    pub(crate) fn try_admit_background(
-        self: &Arc<Self>,
-        n: usize,
-        percent: usize,
-    ) -> Option<ColdReadPermit> {
-        // Claim the share first, so two downloads racing for the last of it can't both get in.
-        self.background_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                let next = held.checked_add(n)?;
-                self.within(next, percent).then_some(next)
-            })
-            .ok()?;
-        let mut held = self.lock_cold_read_bytes();
-        let Some(reservation) = self.try_reserve_within_share(n, 100usize.saturating_sub(percent))
-        else {
-            self.background_bytes.fetch_sub(n, Ordering::Relaxed);
-            return None;
-        };
-        let mut permit = self.hold(&mut held, reservation);
-        permit.background = n;
-        Some(permit)
-    }
-
-    /// Whether [`Self::try_admit_background`] would admit `n` bytes right now. Always true for a
-    /// measure-only budget.
-    pub(crate) fn fits_background(&self, n: usize, percent: usize) -> bool {
-        self.within(
-            self.background_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(n),
-            percent,
-        ) && self.fits_share(n, 100usize.saturating_sub(percent))
-    }
-
-    /// Whether `n` bytes fit in a download share of `percent` at all, with nothing else held.
-    /// Always true for a measure-only budget.
-    pub(crate) fn share_holds(&self, n: usize, percent: usize) -> bool {
-        self.within(n, percent)
-    }
-
-    /// Whether `n` more bytes keep the budget within `percent` of its limit, as things stand.
-    /// Always true for a measure-only budget.
-    pub(crate) fn fits_share(&self, n: usize, percent: usize) -> bool {
-        self.within(self.used().saturating_add(n), percent)
-    }
-
-    /// Whether `bytes` are at most `percent` of the limit. Always true for a measure-only budget.
-    fn within(&self, bytes: usize, percent: usize) -> bool {
-        self.limit
-            .is_none_or(|limit| bytes.saturating_mul(100) <= limit.saturating_mul(percent))
+        (!over_share(0)).then_some(reservation)
     }
 
     /// Bytes currently reserved.
@@ -679,25 +593,6 @@ impl Reservation {
         Ok(())
     }
 
-    /// [`Self::try_grow`] for a [`Reclaim`] holder: it never asks the others
-    /// to give memory back, so one holder can't take another's (nor ask
-    /// itself while it is changing what it holds).
-    pub(crate) fn try_grow_without_reclaim(&mut self, extra: usize) -> Result<(), OverBudget> {
-        self.budget.grow_within_limit(extra).inspect_err(|_| {
-            self.budget.denials.fetch_add(1, Ordering::Relaxed);
-        })?;
-        self.size += extra;
-        Ok(())
-    }
-
-    /// Give `by` bytes of the reservation back to the budget, at most what
-    /// it holds.
-    pub(crate) fn shrink(&mut self, by: usize) {
-        let by = by.min(self.size);
-        self.size -= by;
-        self.budget.release(by);
-    }
-
     /// Bytes currently held.
     pub(crate) fn size(&self) -> usize {
         self.size
@@ -756,8 +651,6 @@ impl Drop for ColdReadWaiting<'_> {
 pub(crate) struct ColdReadPermit {
     // Always `Some` until dropped; taken in `drop` to release it under the lock.
     reservation: Option<Reservation>,
-    // How many of those bytes belong to a background download.
-    background: usize,
 }
 
 impl Drop for ColdReadPermit {
@@ -769,9 +662,6 @@ impl Drop for ColdReadPermit {
         {
             let mut held = budget.lock_cold_read_bytes();
             *held -= reservation.size;
-            budget
-                .background_bytes
-                .fetch_sub(self.background, Ordering::Relaxed);
             // Released under the lock, so a refused read never sees the count
             // without the bytes.
             drop(reservation);
@@ -1140,10 +1030,6 @@ mod tests {
     /// cold read, as the rest of a query (hit lookup, operators) holds it.
     const SHARED_BUDGET: u64 = 100 * KB;
 
-    /// Share of the limit a download may use in the share tests: room for a quarter of the
-    /// ceiling but not that plus a tenth, so one admission fits and a second does not.
-    const DOWNLOAD_SHARE_PERCENT: usize = 30;
-
     /// A budget whose ceiling is half held outside any cold read, the
     /// ceiling, and that outside reservation.
     fn half_held_budget() -> (Arc<ConnectionMemoryBudget>, usize, Reservation) {
@@ -1170,77 +1056,6 @@ mod tests {
             .now_or_never()
             .expect("the read retries once the first one lets go")
             .expect("and then fits");
-    }
-
-    /// A download admitted within its share holds memory as a cold read: a refused cold read waits
-    /// for it to come back instead of failing, and past the share the download gets nothing.
-    #[tokio::test]
-    async fn a_refused_cold_read_waits_for_a_download_admitted_within_its_share() {
-        let budget = ConnectionMemoryBudget::with_limit(SHARED_BUDGET);
-        let ceiling = budget.limit().expect("bounded");
-        let download = budget
-            .try_admit_background(ceiling / 4, DOWNLOAD_SHARE_PERCENT)
-            .expect("within the share");
-        assert!(
-            budget
-                .try_admit_background(ceiling / 10, DOWNLOAD_SHARE_PERCENT)
-                .is_none(),
-            "past the share, a download gets nothing"
-        );
-        let _outside = budget.try_reserve(ceiling / 2).expect("fits");
-        let mut read = Box::pin(budget.admit_cold_read(ceiling / 3));
-        assert!(
-            (&mut read).now_or_never().is_none(),
-            "a refused read waits while a download holds memory"
-        );
-        drop(download);
-        read.now_or_never()
-            .expect("the read retries once the download lets go")
-            .expect("and then fits");
-    }
-
-    /// A download gets its share even while the rest of the connection holds more than that
-    /// (read-ahead in a cold scan, say), and gets the share back when it drops its bytes.
-    #[test]
-    fn a_download_gets_its_share_whatever_else_the_connection_holds() {
-        let budget = ConnectionMemoryBudget::with_limit(SHARED_BUDGET);
-        let ceiling = budget.limit().expect("bounded");
-        let _outside = budget.try_reserve(ceiling * 2 / 5).expect("fits");
-        assert!(budget.fits_background(ceiling / 4, DOWNLOAD_SHARE_PERCENT));
-        let download = budget
-            .try_admit_background(ceiling / 4, DOWNLOAD_SHARE_PERCENT)
-            .expect("within the download share, past the connection's");
-        assert!(
-            !budget.fits_background(ceiling / 10, DOWNLOAD_SHARE_PERCENT),
-            "downloads together stay within their share"
-        );
-        drop(download);
-        assert!(
-            budget
-                .try_admit_background(ceiling / 4, DOWNLOAD_SHARE_PERCENT)
-                .is_some(),
-            "a dropped download gives its bytes back to the share"
-        );
-    }
-
-    /// A download never takes the connection past the rest of the limit, even with share to
-    /// spare, so queries keep room to grow.
-    #[test]
-    fn a_download_leaves_queries_room_to_grow() {
-        let (budget, ceiling, _outside) = half_held_budget();
-        assert!(!budget.fits_background(ceiling / 4, DOWNLOAD_SHARE_PERCENT));
-        assert!(
-            budget
-                .try_admit_background(ceiling / 4, DOWNLOAD_SHARE_PERCENT)
-                .is_none(),
-            "half held plus a quarter is past the 70% a download may bring the connection to"
-        );
-        assert!(
-            budget
-                .try_admit_background(ceiling / 10, DOWNLOAD_SHARE_PERCENT)
-                .is_some(),
-            "a smaller download still fits under it"
-        );
     }
 
     /// Every waiting read retries when memory comes back, not just one.

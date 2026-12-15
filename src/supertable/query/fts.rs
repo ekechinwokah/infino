@@ -72,9 +72,8 @@
 
 use std::{
     borrow::Cow,
-    cmp::{Ordering, Reverse},
+    cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
-    future::Future,
     iter::repeat_n,
     slice,
     sync::{
@@ -86,13 +85,9 @@ use std::{
 
 use arrow::record_batch::RecordBatch;
 use arrow_array::{Array, LargeStringArray};
-use datafusion::{error::Result as DfResult, logical_expr::Expr};
 use futures::future::join;
-use rayon::ThreadPool;
 use roaring::RoaringBitmap;
-#[cfg(test)]
-use tokio::sync::mpsc::channel;
-use tokio::sync::{OnceCell, Semaphore, mpsc::Sender};
+use tokio::sync::OnceCell;
 use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
@@ -114,15 +109,11 @@ const RANGED_KERNEL_POOL_MIN_TERMS: usize = OR_WINDOW_MIN_TERMS;
 /// start past 60,000 — so this sits in the gap.
 const UNRANGED_KERNEL_POOL_MIN_MASS: u64 = 20_000;
 
-/// The error a match's column take fails with once its consumer has gone.
-const MATCH_COLUMNS_CLOSED: &str = "token_match columns: the consumer stopped reading";
-
 pub use crate::superfile::fts::reader::BoolMode;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
     InfinoError, config,
-    memory::{ConnectionMemoryBudget, Reservation},
     runtime_bridge::run_on_pool_unless_blocking,
     runtime_metrics::op_stats,
     superfile::{
@@ -131,16 +122,14 @@ use crate::{
         fts::{
             bm25,
             bm25::Bm25Params,
-            fuzzy_term::FuzzyTerm,
             reader::{
-                Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
-                ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
-                GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, PreparedClauses,
-                QueryDict, QueryIdf, ScoringView,
+                Bm25SearchOptions, ClauseLists, ColumnLengthStats, FetchedTermMemo, GlobalTermIdf,
+                LiveFloor, MatchWork, OR_WINDOW_MIN_TERMS, OrCursorSet, PreparedClauses, QueryIdf,
+                ScoringView,
             },
-            tokenize::{KEYWORD_TOKENIZER, Phrase},
+            tokenize::Phrase,
         },
-        id_space::{Admitted, FtsDocId, RowId, row_bitmap},
+        id_space::RowId,
     },
     supertable::{
         error::QueryError,
@@ -151,15 +140,11 @@ use crate::{
         },
         query::{
             SuperfileHit,
-            candidate::{CandidatePlan, CandidateScope, RankScope, TermMemos},
+            candidate::{CandidatePlan, CandidateScope, TermMemos},
             dispatch,
             exec::common::{
-                RowCheck, candidate_plan_for_filters, hit_output_schema, resolve_hits_named,
-                take_file_columns, take_rows_byte_source,
+                hit_output_schema, resolve_hits_named, take_file_columns, take_rows_byte_source,
             },
-            heads,
-            match_order::MatchOrder,
-            provider::{holds_no_postings, prune_leaves_for_filters},
             prune::{PruneLeaf, select_superfiles},
             tier,
         },
@@ -310,73 +295,10 @@ struct MatchKernel {
     negatives: Vec<String>,
     negative_phrases: Vec<Phrase<String>>,
     locations: IndexLocations,
-    /// The pushed-down `WHERE`'s rows, when its indexes can bound them.
-    row_filter: Option<RowFilter>,
     op_stats: Option<Arc<op_stats::OpStatsCollector>>,
-    /// The budget a file's kept dictionary is reserved from.
-    budget: Arc<ConnectionMemoryBudget>,
-}
-
-/// The distinct terms a match resolves in each superfile: its bare terms and
-/// its phrases' members, on both sides of the negation.
-fn located_terms<'a>(
-    match_set: &'a UnrankedMatchSet,
-    negatives: &'a UnrankedNegatives,
-) -> Vec<&'a str> {
-    let mut terms: Vec<&str> = match_set
-        .terms
-        .iter()
-        .chain(&negatives.terms)
-        .chain(match_set.phrases.iter().flat_map(|p| &p.terms))
-        .chain(negatives.phrases.iter().flat_map(|p| &p.terms))
-        .map(String::as_str)
-        .collect();
-    terms.sort_unstable();
-    terms.dedup();
-    terms
-}
-
-/// The dictionary copy a file's match walks share: kept only when the positive walk and the negated
-/// walk both read the dictionary, i.e. the memo answers neither; otherwise it keeps nothing.
-fn walk_dict(
-    phrase_involved: bool,
-    memo: Option<&FetchedTermMemo>,
-    positive: &[&str],
-    negated: &[&str],
-    budget: &Arc<ConnectionMemoryBudget>,
-) -> QueryDict {
-    let reads = |tokens: &[&str]| !memo.is_some_and(|m| m.covers(tokens));
-    match !phrase_involved && !negated.is_empty() && reads(positive) && reads(negated) {
-        true => QueryDict::with_budget(budget),
-        false => QueryDict::default(),
-    }
 }
 
 impl MatchKernel {
-    /// `docs` of superfile `suid` without the rows the `WHERE` rules out,
-    /// when [`RowFilter::rows`] finds them; `hits` bounds how many rows the
-    /// match keeps there, and `shared` keeps the rows for the file's other
-    /// slices.
-    async fn keep_filtered(
-        &self,
-        r: &Arc<SuperfileReader>,
-        suid: Uuid,
-        hits: u64,
-        shared: bool,
-        mut docs: Vec<RowId>,
-    ) -> Result<Vec<RowId>, QueryError> {
-        let Some(filter) = &self.row_filter else {
-            return Ok(docs);
-        };
-        if docs.is_empty() {
-            return Ok(docs);
-        }
-        if let Some(rows) = filter.rows(r, suid, hits, shared).await? {
-            docs.retain(|d| rows.contains(d.get()));
-        }
-        Ok(docs)
-    }
-
     /// What every walk of superfile `suid` starts from: the matched column
     /// under the name `r` knows it by, the index's memo of the terms'
     /// postings there, and the terms.
@@ -384,43 +306,31 @@ impl MatchKernel {
         &self,
         r: &SuperfileReader,
         suid: Uuid,
-    ) -> Result<(String, Option<Arc<FetchedTermMemo>>, Vec<&str>), QueryError> {
+    ) -> (String, Option<Arc<FetchedTermMemo>>, Vec<&str>) {
         // A file written before a rename labels the column as it was then,
         // and its dictionary is keyed by that label; the id is what finds
         // the column in either file.
-        let column = r.fts_column(self.column_field_id, &self.column)?.to_owned();
+        let column = r
+            .column_alias(self.column_field_id, &self.column)
+            .to_owned();
         let memo = memo_from_locations(r, &self.locations, suid).await;
         let refs: Vec<&str> = self.terms.iter().map(String::as_str).collect();
-        Ok((column, memo, refs))
+        (column, memo, refs)
     }
 
     /// The rows of superfile `suid`, read through `r`, that the match
     /// keeps: the positive walk minus any row a negated atom reaches.
-    async fn docs(&self, r: &Arc<SuperfileReader>, suid: Uuid) -> Result<Vec<RowId>, QueryError> {
-        let (column, memo, refs) = self.file_inputs(r, suid).await?;
-        let neg_refs: Vec<&str> = self.negatives.iter().map(String::as_str).collect();
-        let dict = walk_dict(
-            self.phrase_involved,
-            memo.as_deref(),
-            &refs,
-            &neg_refs,
-            &self.budget,
-        );
+    async fn docs(&self, r: &SuperfileReader, suid: Uuid) -> Result<Vec<RowId>, QueryError> {
+        let (column, memo, refs) = self.file_inputs(r, suid).await;
         // Any phrase atom (match or negated) takes the phrase-aware walk;
         // plain-token queries keep the optimized token_match path.
         let (docs, mut work) = match self.phrase_involved {
             true => {
-                r.atoms_match_ids_prefetched(
-                    &column,
-                    &refs,
-                    &self.phrases,
-                    self.mode,
-                    memo.as_deref(),
-                )
-                .await?
+                r.atoms_match_ids(&column, &refs, &self.phrases, self.mode)
+                    .await?
             }
             false => {
-                r.token_match_prefetched(&column, &refs, self.mode, memo.as_deref(), &dict)
+                r.token_match_prefetched(&column, &refs, self.mode, memo.as_deref())
                     .await?
             }
         };
@@ -428,42 +338,28 @@ impl MatchKernel {
         // of the negatives). The df / count fast paths can't express
         // exclusion, so negation forces a materialized walk over both sets.
         let docs = if self.has_negatives {
+            let neg_refs: Vec<&str> = self.negatives.iter().map(String::as_str).collect();
             let (neg_docs, neg_work) = match self.negative_phrases.is_empty() {
                 true => {
-                    r.token_match_prefetched(
-                        &column,
-                        &neg_refs,
-                        BoolMode::Or,
-                        memo.as_deref(),
-                        &dict,
-                    )
-                    .await?
+                    r.token_match_prefetched(&column, &neg_refs, BoolMode::Or, memo.as_deref())
+                        .await?
                 }
                 false => {
-                    r.atoms_match_ids_prefetched(
-                        &column,
-                        &neg_refs,
-                        &self.negative_phrases,
-                        BoolMode::Or,
-                        memo.as_deref(),
-                    )
-                    .await?
+                    r.atoms_match_ids(&column, &neg_refs, &self.negative_phrases, BoolMode::Or)
+                        .await?
                 }
             };
             work.merge(neg_work);
-            let excluded = row_bitmap(&neg_docs);
+            let excluded: RoaringBitmap = neg_docs.into_iter().map(RowId::get).collect();
             docs.into_iter()
                 .filter(|d| !excluded.contains(d.get()))
                 .collect::<Vec<_>>()
         } else {
             docs
         };
-        // The row filter reads the dictionary on its own; the kept copy is not held through it.
-        drop(dict);
         // One flush per superfile: positive + negation walks.
-        work.add_to(self.op_stats.as_deref());
-        let hits = docs.len() as u64;
-        self.keep_filtered(r, suid, hits, false, docs).await
+        self.flush(&work);
+        Ok(docs)
     }
 
     /// Whether one superfile's walk may be cut into doc-id slices: a plain
@@ -478,160 +374,33 @@ impl MatchKernel {
 
     /// The cursors every slice of superfile `suid` walks, built once.
     async fn cursor_set(&self, r: &SuperfileReader, suid: Uuid) -> Result<OrCursorSet, QueryError> {
-        let (column, memo, refs) = self.file_inputs(r, suid).await?;
+        let (column, memo, refs) = self.file_inputs(r, suid).await;
         let (set, work) = r.match_cursor_set(&column, &refs, memo.as_deref()).await?;
-        work.add_to(self.op_stats.as_deref());
+        self.flush(&work);
         Ok(set)
     }
 
-    /// What doc-id slice `[start, end)` of a superfile matches against `set`, its
-    /// [`Self::cursor_set`]: its rows when the file holds its doc-id map, else its blob ids for
-    /// the page read. A [`Self::slices`] kernel only.
+    /// The rows in doc-id slice `[start, end)` of a superfile that `set`,
+    /// its [`Self::cursor_set`], matches. A [`Self::slices`] kernel only.
     fn slice(
         &self,
         r: &SuperfileReader,
         set: &OrCursorSet,
         start: u32,
         end: u32,
-    ) -> Result<SliceMatch, QueryError> {
-        let (ids, work) = r.token_match_range_in_blob_ids(set, start, end)?;
-        work.add_to(self.op_stats.as_deref());
-        Ok(match r.held_ids_to_rows(&ids)? {
-            Some(rows) => SliceMatch::Rows(rows),
-            None => SliceMatch::Unmapped(ids),
-        })
-    }
-}
-
-/// What one slice of a sliced match found.
-enum SliceMatch {
-    /// Its rows, translated through the doc-id map the file holds.
-    Rows(Vec<RowId>),
-    /// Its blob ids, when the file keeps no map, for a read of the map's pages.
-    Unmapped(Vec<FtsDocId>),
-}
-
-/// The row filter walks a superfile's postings only when the match keeps at
-/// least this many times the rows the filter's estimate keeps. Below it the
-/// walk drops too few rows to pay for itself, and the narrowed rows miss the
-/// decoded-column cache an unnarrowed repeat would hit.
-const ROW_FILTER_MIN_HITS_RATIO: u64 = 2;
-
-/// Fewest rows a match must keep in a superfile before the row filter is
-/// tried there. Below it, taking the extra rows costs less than the
-/// filter's estimate, which may read the superfile's dictionary.
-pub(crate) const ROW_FILTER_MIN_HITS: u64 = 1024;
-
-/// The rows a pushed-down `WHERE` keeps in each superfile, read from its
-/// indexes on the reader the match already opened, so a match takes no
-/// column for a row the filter rules out. A row set is a superset of the
-/// rows that pass: the `FilterExec` above the scan still decides the rows.
-struct RowFilter {
-    /// The `WHERE` as a bounded candidate plan with no `LIKE` leaf.
-    plan: Arc<CandidatePlan>,
-    /// The index's locations for the plan's terms in the kept superfiles.
-    locations: PlanLocations,
-    pool: Arc<ThreadPool>,
-    /// Bounds how many filter walks this query puts on `pool` at once.
-    slots: Semaphore,
-    op_stats: Option<Arc<op_stats::OpStatsCollector>>,
-    /// A sliced superfile's rows, found once and shared by its slices.
-    found: SuperfileCells<Option<Arc<RoaringBitmap>>>,
-}
-
-impl RowFilter {
-    /// The filter for `filters` over `kept`, or `None` when the indexes
-    /// bound no row. A `LIKE` is left to the `FilterExec`: binding it walks
-    /// each superfile's dictionary.
-    async fn new(
-        manifest: &ManifestSnapshot,
-        filters: &[Expr],
-        kept: &[Arc<SuperfileEntry>],
-        op_stats: Option<Arc<op_stats::OpStatsCollector>>,
-    ) -> Result<Option<Self>, QueryError> {
-        if filters.is_empty() {
-            return Ok(None);
-        }
-        let plan = candidate_plan_for_filters(manifest, filters);
-        if matches!(plan, CandidatePlan::Unbounded) || plan.has_like() {
-            return Ok(None);
-        }
-        let locations = plan_locations_for(manifest, &plan, kept).await?;
-        let pool = Arc::clone(&manifest.options.reader_pool);
-        Ok(Some(Self {
-            plan: Arc::new(plan),
-            locations,
-            slots: Semaphore::new(pool.current_num_threads()),
-            pool,
-            op_stats,
-            found: SuperfileCells::default(),
-        }))
+    ) -> Result<Vec<RowId>, QueryError> {
+        let (rows, work) = r.token_match_range_prebuilt(set, start, end)?;
+        self.flush(&work);
+        Ok(rows)
     }
 
-    /// The rows of superfile `suid` the filter can keep, or `None` when it
-    /// does not narrow them. `hits` bounds the rows the match keeps there:
-    /// the filter is tried only from [`ROW_FILTER_MIN_HITS`], and its
-    /// postings are walked only when its estimate is well below `hits`
-    /// (see [`ROW_FILTER_MIN_HITS_RATIO`]). With `shared`, the rows are
-    /// found once and kept for the file's other slices.
-    async fn rows(
-        &self,
-        r: &Arc<SuperfileReader>,
-        suid: Uuid,
-        hits: u64,
-        shared: bool,
-    ) -> Result<Option<Arc<RoaringBitmap>>, QueryError> {
-        if hits < ROW_FILTER_MIN_HITS {
-            return Ok(None);
+    /// Adds a walk's work to the statement's statistics.
+    fn flush(&self, work: &MatchWork) {
+        if let Some(stats) = &self.op_stats {
+            stats.add_fts_postings_bytes(work.postings_bytes);
+            stats.add_planned_read_ranges(work.planned_ranges);
+            stats.add_kernel_cpu_ns(work.kernel_cpu_ns);
         }
-        if !shared {
-            return self.find(r, suid, hits).await;
-        }
-        let cell = cell_for(&self.found, suid);
-        let rows = cell.get_or_try_init(|| self.find(r, suid, hits)).await?;
-        Ok(rows.clone())
-    }
-
-    /// [`Self::rows`] without the cache.
-    async fn find(
-        &self,
-        r: &Arc<SuperfileReader>,
-        suid: Uuid,
-        hits: u64,
-    ) -> Result<Option<Arc<RoaringBitmap>>, QueryError> {
-        let located = IndexedSuperfile {
-            locations: &self.locations,
-            superfile: suid,
-        };
-        let estimated = self
-            .plan
-            .estimate(r, Some(&self.pool), Some(located), &QueryDict::default())
-            .await;
-        let (estimate, work) = match estimated {
-            Ok(estimated) => estimated,
-            // A superfile written before a filter column was indexed holds
-            // no postings for it: its rows are left to the `FilterExec`.
-            Err(e) if holds_no_postings(&e) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        work.add_to(self.op_stats.as_deref());
-        if estimate.saturating_mul(ROW_FILTER_MIN_HITS_RATIO) > hits {
-            return Ok(None);
-        }
-        // The walk is CPU work: on the pool, not on a runtime worker.
-        let memos = memos_from_plan_locations(r, &self.locations, suid).await;
-        let (rows, work) = Arc::clone(&self.plan)
-            .evaluate_on_pool(
-                Arc::clone(r),
-                suid,
-                &self.pool,
-                &self.slots,
-                memos,
-                Arc::default(),
-            )
-            .await?;
-        work.add_to(self.op_stats.as_deref());
-        Ok(rows.map(Arc::new))
     }
 }
 
@@ -690,31 +459,6 @@ impl UnrankedNegatives {
 /// anchor (e.g. `-foo`). Shared by the scored and unranked FTS paths so
 /// both reject the case identically.
 const NEGATION_ONLY_QUERY_MSG: &str = "only negated terms; at least one positive term is required";
-
-/// Message for a ranked query with a required fuzzy term (`+word~N`, or
-/// `word~N` under `'and'`) beside another required or optional clause, which
-/// the search does not serve yet.
-const REQUIRED_FUZZY_BESIDE_CLAUSES_MSG: &str = "a required fuzzy term (`+word~N`, or `word~N` \
-     under 'and') can only stand beside negated clauses; make it optional or search it alone";
-
-/// Message for a ranked query whose fuzzy term expands to a word of one of
-/// its phrases.
-const FUZZY_PHRASE_WORD_MSG: &str =
-    "a fuzzy term may not expand to a word of a phrase in the same query";
-
-/// A ranked query's fuzzy terms by polarity, as parsed.
-#[derive(Debug, Default)]
-struct FuzzyClauses {
-    must: Vec<FuzzyTerm>,
-    should: Vec<FuzzyTerm>,
-    negative: Vec<FuzzyTerm>,
-}
-
-impl FuzzyClauses {
-    fn is_empty(&self) -> bool {
-        self.must.is_empty() && self.should.is_empty() && self.negative.is_empty()
-    }
-}
 
 /// Message for a bm25 / token query naming a column that carries no
 /// full-text index. Names the requested column and the searchable set so the
@@ -776,9 +520,9 @@ struct SharedTopK {
 /// Ordered by score, then by `_id` range *descending*, so of two equal
 /// scores the one from the higher range is the lesser and leaves the
 /// heap first: the stable top-k keeps the lower `_id` of a tie, and so
-/// does the heap — a seed placeholder from the tier merge in particular
-/// gives way to a real score equal to it from a lower range. BM25 scores
-/// are finite, but `f32` still needs an `Ord` shim.
+/// does the heap — a seed placeholder (`i128::MAX`) in particular gives
+/// way to a real score equal to it. BM25 scores are finite, but `f32`
+/// still needs an `Ord` shim.
 #[derive(PartialEq, Clone, Copy)]
 struct FloorEntry {
     score: f32,
@@ -899,11 +643,8 @@ impl SharedTopK {
     /// ranks behind each of those, and one below it is out regardless.
     /// Sound for any `_id` ranges: every `_id` of this superfile is at
     /// least `id_min`, and every tied document's is at most its
-    /// superfile's `id_max`. A seed placeholder from the tier merge stands
-    /// for `k` real documents scoring at least its score, from superfiles
-    /// whose `_id`s are at most its `id_max`; while one is among the top
-    /// `k`, those documents rank at least as high as the last entry, so a
-    /// tie behind it is behind `k` real documents.
+    /// superfile's `id_max`. A seed placeholder carries `i128::MAX` and so
+    /// never justifies a skip.
     ///
     /// Of the entries at the floor the last is the one from the highest
     /// range (equal scores order by range descending), so one look settles
@@ -915,14 +656,6 @@ impl SharedTopK {
             let last = top[self.k - 1];
             last.score == floor && last.id_max < id_min
         }
-    }
-
-    /// The floor for a unit [`Self::tie_skippable`] judged at `tied`: only
-    /// scores above `tied` can enter, since its ties lose. A floor raised
-    /// past `tied` since then is kept as is, ties included: the scores that
-    /// raised it came from `_id`s this unit was never compared against.
-    fn strict_floor(&self, tied: f32) -> f32 {
-        self.floor().max(tied.next_up())
     }
 }
 
@@ -941,9 +674,9 @@ pub(crate) struct LocatedTerms {
 }
 
 impl LocatedTerms {
-    /// What the index lists for `superfile`, which for a superfile it covers is every asked term
-    /// the superfile holds, none perhaps; `None` for a superfile it does not cover (not indexed
-    /// yet), whose dictionary the caller reads.
+    /// What the index lists for `superfile`, or `None` if it lists nothing
+    /// there. `None` does not mean the terms are absent: the superfile may
+    /// not be indexed yet, so the caller reads its dictionary.
     pub(crate) fn held(&self, superfile: Uuid) -> Option<HeldTerms<'_>> {
         Some(HeldTerms {
             asked: &self.terms,
@@ -966,21 +699,6 @@ impl<'a> HeldTerms<'a> {
         held.binary_search_by(|(t, _, _)| t.as_str().cmp(term))
             .ok()
             .map(|i| &held[i])
-    }
-
-    /// Bytes of `term`'s postings in this superfile, as the index records them: `0` when the
-    /// superfile does not hold it or holds it in one document, `None` when the index carries
-    /// no location for it.
-    pub(crate) fn postings_bytes(&self, term: &str) -> Option<u64> {
-        match self.entry(term) {
-            None => Some(0),
-            Some((_, _, location)) => match location {
-                term_index::Location::Pfor { len, .. }
-                | term_index::Location::Short { len, .. } => Some(u64::from(*len)),
-                term_index::Location::Inline { .. } => Some(0),
-                term_index::Location::None => None,
-            },
-        }
     }
 
     /// The `df` of `term` here, the same number the superfile's dictionary
@@ -1032,44 +750,22 @@ pub(crate) async fn index_locations_for(
     terms: &[&str],
     kept: &[Arc<SuperfileEntry>],
 ) -> Result<IndexLocations, QueryError> {
-    // A table without a term index lists nothing: answer before the terms
-    // are copied and sorted for a lookup that would find no index.
-    if manifest.term_index_ref().is_none() {
-        return Ok(Arc::new(LocatedTerms {
-            terms: Vec::new(),
-            by_superfile: HashMap::new(),
-        }));
-    }
     let mut owned: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
     owned.sort_unstable();
     owned.dedup();
     let sorted: Vec<&str> = owned.iter().map(String::as_str).collect();
     let by_superfile = match (manifest.field_id(column), manifest.term_index().await?) {
-        (Some(column), Some(index)) => {
-            let mut located: HashMap<Uuid, Arc<Vec<(String, u64, term_index::Location)>>> = index
-                .locations(column, &sorted, kept)
-                .await?
-                .into_iter()
-                .map(|(k, v)| {
-                    // `locations` keeps the order of `sorted`, which
-                    // `HeldTerms`' binary search needs.
-                    debug_assert!(v.is_sorted_by(|a, b| a.0 <= b.0));
-                    (k, Arc::new(v))
-                })
-                .collect();
-            // A file the index covers holds every term of it the index lists, as its routing
-            // assumes: one it lists none for holds none of the terms, and says so here, so its
-            // dictionary is not read to learn it.
-            let none: Arc<Vec<(String, u64, term_index::Location)>> = Arc::default();
-            for entry in kept {
-                if index.is_indexed(&entry.superfile_id) {
-                    located
-                        .entry(entry.superfile_id)
-                        .or_insert_with(|| Arc::clone(&none));
-                }
-            }
-            located
-        }
+        (Some(column), Some(index)) => index
+            .locations(column, &sorted, kept)
+            .await?
+            .into_iter()
+            .map(|(k, v)| {
+                // `locations` keeps the order of `sorted`, which
+                // `HeldTerms`' binary search needs.
+                debug_assert!(v.is_sorted_by(|a, b| a.0 <= b.0));
+                (k, Arc::new(v))
+            })
+            .collect(),
         _ => HashMap::new(),
     };
     Ok(Arc::new(LocatedTerms {
@@ -1101,22 +797,9 @@ pub(crate) async fn memos_from_plan_locations(
     locations: &PlanLocations,
     superfile: Uuid,
 ) -> TermMemos {
-    memos_from_plan_locations_except(r, locations, superfile, &|_, _| false).await
-}
-
-/// [`memos_from_plan_locations`] without the terms `skip` names (by column and term): their
-/// postings are not fetched, and they stay out of the memo, unknown rather than absent, so a
-/// read that needs one after all looks it up.
-pub(crate) async fn memos_from_plan_locations_except(
-    r: &SuperfileReader,
-    locations: &PlanLocations,
-    superfile: Uuid,
-    skip: &(dyn Fn(&str, &str) -> bool + Sync),
-) -> TermMemos {
     let mut memos = TermMemos::new();
     for (column, locations) in locations {
-        let skip = |term: &str| skip(column, term);
-        if let Some(memo) = memo_from_locations_except(r, locations, superfile, &skip).await {
+        if let Some(memo) = memo_from_locations(r, locations, superfile).await {
             memos.insert(column.clone(), memo);
         }
     }
@@ -1136,26 +819,15 @@ pub(crate) async fn memo_from_locations(
     locations: &IndexLocations,
     superfile: Uuid,
 ) -> Option<Arc<FetchedTermMemo>> {
-    memo_from_locations_except(r, locations, superfile, &|_| false).await
-}
-
-/// [`memo_from_locations`] without the terms `skip` names, which stay out of the memo.
-async fn memo_from_locations_except(
-    r: &SuperfileReader,
-    locations: &IndexLocations,
-    superfile: Uuid,
-    skip: &(dyn Fn(&str) -> bool + Sync),
-) -> Option<Arc<FetchedTermMemo>> {
     let located = locations.held(superfile)?;
     let pairs: Vec<(&str, u64, DictEntry)> = located
         .held
         .iter()
-        .filter(|(t, _, _)| !skip(t))
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
     let mut memo = r.term_memo_from_dict_values(&pairs).await.ok()?;
     for term in located.asked {
-        if !skip(term) && located.entry(term).is_none() {
+        if located.entry(term).is_none() {
             memo.note_absent(term);
         }
     }
@@ -1190,71 +862,6 @@ pub(crate) fn ceiling_can_compete(ceiling: f32, floor: f32) -> bool {
     ceiling.partial_cmp(&floor) != Some(std::cmp::Ordering::Less)
 }
 
-/// Wall a ranked query's opens may take before a query that accepts an
-/// approximate answer (a score tolerance above zero) takes one: past it,
-/// such a query whose bounds leave too many superfiles in play keeps only
-/// those that can matter most.
-const APPROXIMATE_BUDGET_NS: u64 = 60_000_000_000;
-/// What one open is taken to cost before the table has measured it: a
-/// cold read of a superfile's dictionary and postings from object storage.
-const UNMEASURED_OPEN_COST_NS: u64 = 50_000_000;
-/// Parts per million, the unit an approximate answer's gap is noted in.
-const PPM: f32 = 1_000_000.0;
-
-/// How many of a ranked query's superfiles to open, in descending bound
-/// order, and the gap that leaves.
-#[derive(Debug, PartialEq)]
-struct ApproximateCut {
-    keep: usize,
-    gap_ppm: u64,
-}
-
-/// Where to cut a ranked query's superfiles, `ceilings` in descending
-/// order, given its threshold `theta`, what an open costs and the caller's
-/// score `tolerance`. Every one is kept — the answer is exact — unless the
-/// caller accepts an approximate answer (`tolerance` above zero), a
-/// threshold is known, and opening those in play would run past
-/// [`APPROXIMATE_BUDGET_NS`]. Then first those bounded more than the
-/// tolerance above the threshold are kept; still past it, as many of those
-/// as fit, best first. The gap is the largest bound left unopened over the
-/// threshold, less one: no missed document scores further above the
-/// returned k-th score, which is at least the threshold.
-fn approximate_cut(
-    ceilings: &[f32],
-    theta: f32,
-    open_cost_ns: u64,
-    tolerance: f32,
-) -> ApproximateCut {
-    let exact = ApproximateCut {
-        keep: ceilings.len(),
-        gap_ppm: 0,
-    };
-    let accepts = tolerance.is_finite() && tolerance > 0.0;
-    let bounded = theta.is_finite() && theta > 0.0;
-    if !(accepts && bounded) {
-        return exact;
-    }
-    let per_open = match open_cost_ns {
-        0 => UNMEASURED_OPEN_COST_NS,
-        ns => ns,
-    };
-    let fit = (APPROXIMATE_BUDGET_NS / per_open).max(1) as usize;
-    let in_play = ceilings.iter().filter(|c| **c > theta).count();
-    if in_play <= fit {
-        return exact;
-    }
-    let past_tolerance = ceilings
-        .iter()
-        .filter(|c| **c > theta * (1.0 + tolerance))
-        .count();
-    let keep = past_tolerance.min(fit);
-    let gap_ppm = match ceilings.get(keep) {
-        None => 0,
-        Some(&next) => (((next / theta) - 1.0).max(0.0) * PPM).ceil() as u64,
-    };
-    ApproximateCut { keep, gap_ppm }
-}
-
 /// The score a superfile's ceiling is actually tested against: the running
 /// k-th score, raised by the caller's tolerance.
 ///
@@ -1277,7 +884,6 @@ pub(crate) fn competitive_floor(floor: f32, tolerance: f32) -> f32 {
 /// is scored at the table's.
 fn table_scoring(column: &str, params: Option<Bm25Params>, avgdl: Option<f32>) -> ScoringView<'_> {
     ScoringView {
-        norms: None,
         params,
         avgdl: avgdl.map(|avgdl| (column, avgdl)),
     }
@@ -1344,75 +950,6 @@ struct ScoredClauses {
     must_phrases: Vec<Phrase<String>>,
     should_phrases: Vec<Phrase<String>>,
     negative_phrases: Vec<Phrase<String>>,
-    /// How the expansions of the query's fuzzy terms score (see
-    /// [`FuzzyWeights`]); empty for a query with none.
-    fuzzy: FuzzyWeights,
-}
-
-/// The scoring of a query's fuzzy terms, as Lucene's fuzzy rewrite scores
-/// them: each fuzzy term's kept expansions, already among the clauses'
-/// terms, with their boosts. Within one fuzzy term every expansion takes the
-/// largest document count among them, so the smallest idf (`blended`), and
-/// scores `blended × boost`; the expansions a document holds add up. A term
-/// the query also names on its own adds that score to its own, once however
-/// often the query names the term.
-#[derive(Debug, Default)]
-struct FuzzyWeights {
-    /// Each fuzzy term's kept expansions and their boosts.
-    groups: Vec<Vec<(String, f32)>>,
-    /// The terms the query names on its own, outside any fuzzy term, each
-    /// with how many times it names them.
-    plain: HashMap<String, usize>,
-}
-
-impl FuzzyWeights {
-    fn is_empty(&self) -> bool {
-        self.groups.is_empty()
-    }
-
-    /// How a query's shoulds combine when nothing is required: under `mode`,
-    /// unless they hold fuzzy expansions, which are any-of. A fuzzy term under
-    /// `And` is required and stands alone (beside negations only), so its
-    /// expansions are then the only shoulds.
-    fn should_mode(&self, mode: BoolMode) -> BoolMode {
-        match self.is_empty() {
-            true => mode,
-            false => BoolMode::Or,
-        }
-    }
-
-    /// `idf` with each fuzzy expansion's weight in place of its idf: its
-    /// fuzzy terms' `blended × boost`, plus its own idf where the query also
-    /// names it on its own. The kernels score a term the query names `n` times
-    /// `n` times its weight, so the fuzzy part is split over the `n`: the
-    /// clauses add up as Lucene sums them, `n × own + fuzzy`.
-    fn reweigh(&self, idf: HashMap<String, f32>) -> HashMap<String, f32> {
-        if self.is_empty() {
-            return idf;
-        }
-        let mut weights: HashMap<&str, f32> = HashMap::new();
-        for group in &self.groups {
-            let blended = group
-                .iter()
-                .filter_map(|(term, _)| idf.get(term).copied())
-                .fold(f32::INFINITY, f32::min);
-            if !blended.is_finite() {
-                continue;
-            }
-            for (term, boost) in group {
-                *weights.entry(term.as_str()).or_default() += blended * boost;
-            }
-        }
-        let mut out = idf.clone();
-        for (term, weight) in weights {
-            let weight = match self.plain.get(term) {
-                Some(&named) => idf.get(term).copied().unwrap_or(0.0) + weight / named as f32,
-                None => weight,
-            };
-            out.insert(term.to_owned(), weight);
-        }
-        out
-    }
 }
 
 impl SupertableReader {
@@ -1481,53 +1018,7 @@ impl SupertableReader {
             .await
     }
 
-    /// Look up the term index's runs of `query`'s scored terms on `column` (parsed under `mode`
-    /// as a search parses it), so a search for it that starts later finds them resident rather
-    /// than reading them then: a caller with other work before its search (a `WHERE` to resolve)
-    /// runs this beside it. Nothing when the table has no term index; a lookup that fails is left
-    /// to the search, which reads the same runs itself.
-    pub(crate) async fn prefetch_term_runs(&self, column: &str, query: &str, mode: BoolMode) {
-        let manifest = self.manifest();
-        let (Some(tokenizer), Some(column_id)) = (
-            manifest.try_fts_tokenizer_for(column),
-            manifest.field_id(column),
-        ) else {
-            return;
-        };
-        let clauses = tokenizer.parse(query).into_clauses(mode);
-        let mut terms: Vec<String> = clauses
-            .musts
-            .iter()
-            .chain(clauses.shoulds.iter())
-            .map(|term| term.to_string())
-            .chain(
-                clauses
-                    .must_phrases
-                    .iter()
-                    .chain(clauses.should_phrases.iter())
-                    .flat_map(|phrase| phrase.iter().map(|term| term.to_string())),
-            )
-            .collect();
-        terms.sort_unstable();
-        terms.dedup();
-        if terms.is_empty() {
-            return;
-        }
-        let index = match manifest.term_index().await {
-            Ok(Some(index)) => index,
-            Ok(None) => return,
-            Err(error) => {
-                debug!(%error, "the term index did not load ahead of a search");
-                return;
-            }
-        };
-        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-        if let Err(error) = index.runs_many(column_id, &refs).await {
-            debug!(%error, "a search's term runs were not read ahead of it");
-        }
-    }
-
-    /// [`Self::bm25_search_async`] confined to a [`RankScope`]: what a
+    /// [`Self::bm25_search_async`] confined to a [`CandidateScope`] — what a
     /// SQL `WHERE` pushed into the `bm25_search` / `hybrid_search` table
     /// functions admits. Only the scope's superfiles are searched, and
     /// under a bounded scope each superfile's kernel admits only its
@@ -1540,30 +1031,10 @@ impl SupertableReader {
         query: &str,
         k: usize,
         opts: Bm25SearchOptions,
-        scope: Option<&RankScope>,
+        scope: Option<&CandidateScope>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         let (hits, _) = self
-            .bm25_scored_async(column, query, k, opts, scope, None, false)
-            .await?;
-        Ok(hits)
-    }
-
-    /// [`Self::bm25_search_scoped_async`] keeping only hits that pass
-    /// `check`, a `WHERE` the index cannot bound. Each superfile checks its
-    /// best-scoring rows first and looks deeper only until `k` pass, so the
-    /// running k-th score rises from passing rows alone and a superfile it
-    /// rules out is never checked. `scope` must bound rows.
-    pub(crate) async fn bm25_search_checked_async(
-        &self,
-        column: &str,
-        query: &str,
-        k: usize,
-        opts: Bm25SearchOptions,
-        scope: &RankScope,
-        check: Arc<RowCheck>,
-    ) -> Result<Vec<SuperfileHit>, QueryError> {
-        let (hits, _) = self
-            .bm25_scored_async(column, query, k, opts, Some(scope), Some(check), false)
+            .bm25_scored_async(column, query, k, opts, scope, false)
             .await?;
         Ok(hits)
     }
@@ -1577,8 +1048,7 @@ impl SupertableReader {
         query: &str,
         k: usize,
         opts: Bm25SearchOptions,
-        scope: Option<&RankScope>,
-        check: Option<Arc<RowCheck>>,
+        scope: Option<&CandidateScope>,
         exact_count: bool,
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         if k == 0 {
@@ -1630,27 +1100,6 @@ impl SupertableReader {
         let must_phrases = own_phrases(clauses.must_phrases);
         let should_phrases = own_phrases(clauses.should_phrases);
         let negative_phrases = own_phrases(clauses.negative_phrases);
-        let (mut shoulds, mut negatives) = (shoulds, negatives);
-        let fuzzy = match self
-            .expand_query_fuzzies(
-                column,
-                &FuzzyClauses {
-                    must: clauses.must_fuzzies,
-                    should: clauses.should_fuzzies,
-                    negative: clauses.negative_fuzzies,
-                },
-                &musts,
-                &mut shoulds,
-                &mut negatives,
-                &must_phrases,
-                &should_phrases,
-            )
-            .await?
-        {
-            Some(fuzzy) => fuzzy,
-            // A fuzzy term with no expansion, standing alone, matches nothing.
-            None => return Ok((Vec::new(), 0)),
-        };
         let has_musts = !musts.is_empty() || !must_phrases.is_empty();
 
         if !has_musts && shoulds.is_empty() && should_phrases.is_empty() {
@@ -1677,12 +1126,7 @@ impl SupertableReader {
         // must exists, since they only affect scores.
         let prune_leaf = match has_musts {
             true => presence_leaf(&column_owned, &musts, &must_phrases, BoolMode::And),
-            false => presence_leaf(
-                &column_owned,
-                &shoulds,
-                &should_phrases,
-                fuzzy.should_mode(mode),
-            ),
+            false => presence_leaf(&column_owned, &shoulds, &should_phrases, mode),
         };
         let kept = self.select_scored(column, &prune_leaf, scope).await?;
         self.bm25_search_clauses(
@@ -1694,175 +1138,15 @@ impl SupertableReader {
                 must_phrases,
                 should_phrases,
                 negative_phrases,
-                fuzzy,
             },
             kept,
             k,
             bm25_params,
             score_tolerance,
             scope,
-            check,
             exact_count,
         )
         .await
-    }
-
-    /// Expand a ranked query's fuzzy terms over the whole table and fold them
-    /// into its clauses, as Lucene's fuzzy rewrite does: a should or required
-    /// fuzzy term's kept expansions join `shoulds` (a term already named once),
-    /// a negated one's join `negatives`. Returns how the expansions score, or
-    /// `None` when the query matches nothing: a required fuzzy term has no
-    /// expansion, or the query's only positive clauses are fuzzy terms and
-    /// none has one.
-    ///
-    /// The expansions of one fuzzy term are alternatives, so the shoulds they
-    /// join are matched as a union whatever the query's mode (see
-    /// [`FuzzyWeights::should_mode`]).
-    ///
-    /// A required fuzzy term asks for any one of its expansions. The kernels
-    /// take each required term as required on its own, so a required fuzzy
-    /// term is served only as the query's one positive clause, where "any of
-    /// the expansions" is the union the shoulds already give; beside another
-    /// required or optional clause the query is refused. An expansion that is
-    /// a word of a scored phrase is refused too: the phrase scores its words at
-    /// their own idf, which the fuzzy weight would replace.
-    #[allow(clippy::too_many_arguments)]
-    async fn expand_query_fuzzies(
-        &self,
-        column: &str,
-        fuzzies: &FuzzyClauses,
-        musts: &[String],
-        shoulds: &mut Vec<String>,
-        negatives: &mut Vec<String>,
-        must_phrases: &[Phrase<String>],
-        should_phrases: &[Phrase<String>],
-    ) -> Result<Option<FuzzyWeights>, QueryError> {
-        if fuzzies.is_empty() {
-            return Ok(Some(FuzzyWeights::default()));
-        }
-        let required = &fuzzies.must;
-        if !required.is_empty()
-            && (required.len() > 1
-                || !musts.is_empty()
-                || !must_phrases.is_empty()
-                || !shoulds.is_empty()
-                || !should_phrases.is_empty()
-                || !fuzzies.should.is_empty())
-        {
-            return Err(QueryError::InvalidQuery(
-                REQUIRED_FUZZY_BESIDE_CLAUSES_MSG.to_owned(),
-            ));
-        }
-        let mut plain: HashMap<String, usize> = HashMap::new();
-        for term in musts.iter().chain(shoulds.iter()) {
-            *plain.entry(term.clone()).or_default() += 1;
-        }
-        let positive_before = !musts.is_empty()
-            || !must_phrases.is_empty()
-            || !shoulds.is_empty()
-            || !should_phrases.is_empty();
-        let phrase_words: HashSet<&str> = must_phrases
-            .iter()
-            .chain(should_phrases)
-            .flat_map(|phrase| phrase.iter().map(String::as_str))
-            .collect();
-        let mut groups = Vec::new();
-        for fuzzy in required.iter().chain(&fuzzies.should) {
-            let kept = self.expand_fuzzy(column, fuzzy).await?;
-            if kept.is_empty() && !required.is_empty() {
-                return Ok(None);
-            }
-            if kept
-                .iter()
-                .any(|(term, _)| phrase_words.contains(term.as_str()))
-            {
-                return Err(QueryError::InvalidQuery(FUZZY_PHRASE_WORD_MSG.to_owned()));
-            }
-            for (term, _) in &kept {
-                if !plain.contains_key(term) && !shoulds.contains(term) {
-                    shoulds.push(term.clone());
-                }
-            }
-            groups.push(kept);
-        }
-        // Positive fuzzy terms, none of which expanded, beside nothing else
-        // positive: the query matches nothing, as a lone fuzzy term with no
-        // expansion does, rather than reading as negations alone.
-        if !positive_before && !groups.is_empty() && groups.iter().all(Vec::is_empty) {
-            return Ok(None);
-        }
-        for fuzzy in &fuzzies.negative {
-            for (term, _) in self.expand_fuzzy(column, fuzzy).await? {
-                if !negatives.contains(&term) {
-                    negatives.push(term);
-                }
-            }
-        }
-        Ok(Some(FuzzyWeights { groups, plain }))
-    }
-
-    /// The terms `fuzzy` expands to over the whole table, with their boosts,
-    /// highest first: Lucene's top-terms rewrite ([`FuzzyTerm::top_terms`])
-    /// over every superfile holding the column, so every superfile scores the
-    /// same terms. The term index answers for the superfiles it covers; the
-    /// dictionaries of the rest are walked.
-    pub(crate) async fn expand_fuzzy(
-        &self,
-        column: &str,
-        fuzzy: &FuzzyTerm,
-    ) -> Result<Vec<(String, f32)>, QueryError> {
-        // Every superfile holding the column, unpruned: routing them through
-        // the term index by the empty prefix would walk, and read, every
-        // slice of the column whole, the cost the walk below avoids.
-        let kept = select_fts_superfiles(self.manifest().as_ref(), &[], column).await?;
-        let column_field_id = self.manifest().field_id(column);
-        let index = self
-            .manifest()
-            .term_index()
-            .await
-            .map_err(QueryError::from)?;
-        let mut candidates: Vec<(String, u32)> = Vec::new();
-        let rest: Vec<Arc<SuperfileEntry>> = match (&index, column_field_id) {
-            (Some(index), Some(field)) => {
-                let (covered, rest): (Vec<_>, Vec<_>) = kept
-                    .into_iter()
-                    .partition(|entry| index.is_indexed(&entry.superfile_id));
-                let live: HashSet<Uuid> = covered.iter().map(|e| e.superfile_id).collect();
-                if !live.is_empty() {
-                    candidates = index
-                        .similar_terms(field, fuzzy, &live)
-                        .await
-                        .map_err(QueryError::from)?;
-                }
-                rest
-            }
-            _ => kept,
-        };
-        let column_arc: Arc<str> = Arc::from(column);
-        let fuzzy_arc = Arc::new(fuzzy.clone());
-        let pool = Arc::clone(&self.manifest().options.reader_pool);
-        let units = rest.into_iter().map(|entry| (entry, ())).collect();
-        let per_superfile: Vec<Vec<(String, u32)>> = dispatch::fanout_with(
-            self,
-            units,
-            false,
-            self.open_intent(),
-            move |r, _entry, _sidecars, _now, ()| {
-                let column_arc = Arc::clone(&column_arc);
-                let fuzzy_arc = Arc::clone(&fuzzy_arc);
-                let pool = Arc::clone(&pool);
-                async move {
-                    let fts = r
-                        .fts()
-                        .ok_or_else(|| QueryError::Internal("superfile has no FTS index".into()))?;
-                    let column = r.fts_column(column_field_id, &column_arc)?;
-                    Ok(fts.similar_terms(column, &fuzzy_arc, Some(&pool)).await?)
-                }
-            },
-        )
-        .await?;
-        candidates.extend(per_superfile.into_iter().flatten());
-        Ok(fuzzy.top_terms(candidates))
     }
 
     /// The superfiles `leaf` keeps for `column`. A pushed-down `WHERE`
@@ -1875,7 +1159,7 @@ impl SupertableReader {
         &self,
         column: &str,
         leaf: &PruneLeaf,
-        scope: Option<&RankScope>,
+        scope: Option<&CandidateScope>,
     ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
         let manifest = self.manifest();
         let select_span = trace::phase(self.phase_spans(), || {
@@ -1913,8 +1197,7 @@ impl SupertableReader {
         k: usize,
         bm25_params: Option<Bm25Params>,
         score_tolerance: f32,
-        scope: Option<&RankScope>,
-        check: Option<Arc<RowCheck>>,
+        scope: Option<&CandidateScope>,
         exact_count: bool,
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         let ScoredClauses {
@@ -1924,21 +1207,9 @@ impl SupertableReader {
             must_phrases,
             should_phrases,
             negative_phrases,
-            fuzzy,
         } = clauses;
         let has_phrases =
             !must_phrases.is_empty() || !should_phrases.is_empty() || !negative_phrases.is_empty();
-        // A sloppy phrase scores its sloppy frequency, which can pass every
-        // member's tf, so the bounds the index derives for a phrase from its
-        // members (the tiers' heads, the ceilings, the candidate scores) do
-        // not hold for it; a fuzzy term's expansions score at weights the
-        // index's impacts were not stored at. Such a query skips them and
-        // runs on each superfile's own walk, whose bounds hold for both.
-        let skip_index_bounds = !fuzzy.is_empty()
-            || must_phrases
-                .iter()
-                .chain(&should_phrases)
-                .any(|phrase| phrase.slop > 0);
         let manifest = self.manifest();
         let pool_threads = manifest.options.reader_pool.current_num_threads();
         let column_owned = column.to_owned();
@@ -1998,7 +1269,7 @@ impl SupertableReader {
                 tiered_span!("fts.global_idf", terms = scored.len())
             }))
             .await?;
-        let global_idf = Arc::new(fuzzy.reweigh(global_idf));
+        let global_idf = Arc::new(global_idf);
 
         // Build the work-unit list. When the reader pool has more
         // threads than there are kept superfiles AND we're on the
@@ -2062,18 +1333,13 @@ impl SupertableReader {
         // rows, so its k best are live. A sidecar that cannot be read
         // leaves the query to its ceilings and the kernel's own filter.
         // Whether any kept superfile has deleted rows, from the sidecar
-        // cache's view of the manifest and without reading a sidecar. It
-        // only shapes the fan-out: a delete committed after this point can
-        // still reach a unit, which then builds its live-row set from its
-        // open superfile's row count.
+        // cache's view of the manifest and without reading a sidecar: a
+        // unit whose superfile has them builds its live-row set from the
+        // kept set's row counts.
         let tombstoned = self
             .tombstone_cache
             .as_ref()
             .is_some_and(|c| kept.iter().any(|e| c.may_have_tombstones(e.superfile_id)));
-        #[cfg(test)]
-        self.inner_arc()
-            .pause_at(crate::supertable::handle::PausePoint::FtsAfterPlan)
-            .await;
         // A scope that admits only some rows of a superfile is one the
         // index cannot see, and the merge's threshold is the k-th score
         // over every row: seeding the floor with it, or ruling a superfile
@@ -2085,13 +1351,12 @@ impl SupertableReader {
         // order, and its kernel seeds its own floor from its own blocks; the
         // merge would only cost its reads and rounds on every query, and the
         // gate its samples learning so.
-        let rows_scoped = check.is_some() || scope.is_some_and(|s| s.bounds_rows(&kept));
-        let index_serves = index_column.is_some()
+        let tiers_serve = index_column.is_some()
             && kept.len() > 1
+            && scope.is_none_or(|s| !s.bounds_rows(&kept))
             && all_terms.len() <= tier::MAX_TIER_TERMS
             && manifest.term_index_complete()
             && !config::global().diagnostics.disable_tier_selection;
-        let tiers_serve = index_serves && !rows_scoped;
         // Whether to merge at all is the table's learned call per class of
         // query; the search is timed from here so the call can be judged.
         let rarest_idf = all_terms
@@ -2107,39 +1372,7 @@ impl SupertableReader {
         );
         let ranked_started = Instant::now();
         let learned = manifest.options.tier_merge_gate;
-        // Past one open window of superfiles the merge always runs: there
-        // the opens it can save run to the table's size, and on a table
-        // whose best documents tie across superfiles — the same title in
-        // every hour of a time-ordered log — only the documents the merge
-        // reads tell the tied superfiles apart, where the ceilings, loose
-        // by the length rescale, open them all. Its measured costs still
-        // decide how deep it reads. Within a window the table's learned
-        // call stands.
-        let forced = tiers_serve && kept.len() > manifest.options.ordered_open_window();
-        // Whether the index chooses this query's superfiles before any
-        // open: forced past one window, else the table's learned call for
-        // the class, which times the search with the index's reads against
-        // without them and keeps the cheaper. Level heads take the same
-        // call as tiers: on a table whose opens are cheap — warm, or few
-        // superfiles — reading a level per term and layer can cost more
-        // than the opens it saves, and only the measured walls say which.
-        let merge_now =
-            tiers_serve && (forced || !learned || self.tier_policy().merge(policy_class));
-        // A term index with level heads for every term the query scores
-        // serves a merge from them. A query whose scope admits only some
-        // rows keeps the ceilings' path, as it does without heads: the k-th
-        // score over every row is no floor for the admitted ones. A `WHERE`
-        // that only chooses superfiles is ranked over their rows and its
-        // predicate applied by the widening fill, as the tiers serve it. A
-        // negated query is bounded by its positive terms only, and takes
-        // the ceilings' path too.
-        let every_row = !rows_scoped && negatives.is_empty() && negative_phrases.is_empty();
-        let heads_serve = match (merge_now && every_row, index_column) {
-            (true, Some((index, column_id))) => heads::available(index, column_id, &all_terms)
-                .await
-                .unwrap_or(false),
-            _ => false,
-        };
+        let merge_now = tiers_serve && (!learned || self.tier_policy().merge(policy_class));
         // The deny sets, resolved only for a merge: it reads past the
         // deleted rows, and the units then admit rows by the same sets, so
         // a delete committed between the two reads cannot leave the
@@ -2214,9 +1447,6 @@ impl SupertableReader {
             // A phrase's members in order, a repeated word repeated: the
             // kernel weights every occurrence.
             let members = |p: &[String]| -> Vec<usize> { p.iter().filter_map(index_of).collect() };
-            // A superfile lacking a word of a should-phrase bounds it at
-            // zero through that word's empty head, so only a must-phrase's
-            // words need be required.
             let tier_phrases: Vec<(Vec<usize>, bool)> = must_phrases
                 .iter()
                 .map(|p| (members(p), true))
@@ -2235,7 +1465,6 @@ impl SupertableReader {
             if let Some(params) = column_params(manifest, column)
                 && !repeated
                 && deny_known
-                && !skip_index_bounds
             {
                 tier_query = Some(tier::TierQuery {
                     column: column_id,
@@ -2243,11 +1472,6 @@ impl SupertableReader {
                     required,
                     scoring,
                     phrases: tier_phrases,
-                    phrase_offsets: must_phrases
-                        .iter()
-                        .chain(should_phrases.iter())
-                        .map(|p| p.offsets.clone())
-                        .collect(),
                     // A negated phrase excludes as a negated term does: the
                     // heads cannot see the adjacency that unmakes a match.
                     negated: !negatives.is_empty() || !negative_phrases.is_empty(),
@@ -2258,16 +1482,10 @@ impl SupertableReader {
                     open_cost_ns: self.open_cost_ns(),
                     entry_cost_ns: self.tier_entry_cost_ns(),
                     merge_gate: manifest.options.tier_merge_gate,
-                    forced,
-                    budget: Arc::clone(&manifest.options.connection_memory_budget),
-                    rows_scoped,
-                    score_tolerance,
                 });
             }
         }
-        if let Some((index, column_id)) = index_column
-            && !skip_index_bounds
-        {
+        if let Some((index, column_id)) = index_column {
             // Ceilings rescale by each term's table idf, so they order and
             // skip only when the map holds every scored term.
             let terms: Vec<&str> = musts
@@ -2325,8 +1543,8 @@ impl SupertableReader {
         // admission gate, only the clause kernels do. A scope whose
         // candidate sets admit every row of every kept superfile gates
         // nothing, so it is dropped here and the fast path stays open.
-        let per_row_scope: Option<Arc<HashMap<SuperfileUri, Admitted>>> = scope
-            .filter(|s| check.is_some() || s.bounds_rows(&kept))
+        let per_row_scope: Option<Arc<HashMap<SuperfileUri, Arc<RoaringBitmap>>>> = scope
+            .filter(|s| s.bounds_rows(&kept))
             .and_then(|s| s.allow.clone())
             .map(Arc::new);
         // An exact count walks each superfile whole: the ranged union
@@ -2364,31 +1582,16 @@ impl SupertableReader {
         let must_ph_arc: Arc<Vec<Phrase<String>>> = Arc::new(must_phrases);
         let should_ph_arc: Arc<Vec<Phrase<String>>> = Arc::new(should_phrases);
         let neg_ph_arc: Arc<Vec<Phrase<String>>> = Arc::new(negative_phrases);
-        // A multi-term or phrase query with nothing negated and no exact
-        // count scores only what can reach the floor.
-        let candidate_shape = !exact_count
-            && !skip_index_bounds
-            && neg_arc.is_empty()
-            && neg_ph_arc.is_empty()
-            && (must_arc.len() + should_arc.len() >= 2
-                || !must_ph_arc.is_empty()
-                || !should_ph_arc.is_empty());
-        let bare_counts: Arc<Vec<(String, u32)>> = Arc::new({
-            let mut counts: Vec<(String, u32)> = Vec::new();
-            let mut at: HashMap<&str, usize> = HashMap::new();
-            for term in must_arc.iter().chain(should_arc.iter()) {
-                match at.get(term.as_str()) {
-                    Some(&i) => counts[i].1 += 1,
-                    None => {
-                        at.insert(term, counts.len());
-                        counts.push((term.clone(), 1));
-                    }
-                }
-            }
-            counts
-        });
         let column_field_id = self.manifest().field_id(column);
         let column_arc = Arc::new(column_owned);
+        // Exact count only: each superfile's row count, to turn its
+        // tombstones into an allow-set, and the running total.
+        // What a live-row set is built against: every kept superfile's
+        // row count, when an exact count or a deleted row needs one.
+        let row_counts: Arc<HashMap<Uuid, u64>> = Arc::new(match exact_count || tombstoned {
+            true => kept.iter().map(|e| (e.superfile_id, e.n_docs)).collect(),
+            false => HashMap::new(),
+        });
         let total = Arc::new(AtomicU64::new(0));
         let count_handle = Arc::clone(&total);
 
@@ -2410,11 +1613,6 @@ impl SupertableReader {
         // 2.5x cold bytes when slicing widened. The OnceCell coalesces
         // concurrent slices of a file; un-ranged units never touch this.
         let cursor_sets = SharedCursorSets::default();
-        // Slices of one superfile share its candidate norms too: built once,
-        // at the floor the first slice reads. The floor only rises, so every
-        // later slice's candidates are among them. An un-ranged unit builds
-        // its own and drops them once scored.
-        let candidate_cells = SharedCandidateNorms::default();
         // Ranged kernels are multi-millisecond SYNC scans; run them as a
         // rayon wave on the reader pool, bridged with a oneshot, per the
         // concurrency contract. Inline on tokio workers they block the
@@ -2461,10 +1659,8 @@ impl SupertableReader {
             let must_ph_arc = Arc::clone(&must_ph_arc);
             let should_ph_arc = Arc::clone(&should_ph_arc);
             let neg_ph_arc = Arc::clone(&neg_ph_arc);
-            let bare_counts = Arc::clone(&bare_counts);
             let shared = Arc::clone(&shared);
             let cursor_sets = Arc::clone(&cursor_sets);
-            let candidate_cells = Arc::clone(&candidate_cells);
             let reader_pool = Arc::clone(&reader_pool);
             let tombstones = tombstones.clone();
             let deny_by_superfile = Arc::clone(&deny_by_superfile);
@@ -2472,23 +1668,22 @@ impl SupertableReader {
             let prefetch_memos = prefetch_memos.clone();
             let index_locations = Arc::clone(&index_locations);
             let op_stats = op_stats.clone();
+            let row_counts = Arc::clone(&row_counts);
             let total = Arc::clone(&total);
-            let check = check.clone();
-            // This superfile's admitted documents under a bounded scope. `kept`
+            // This superfile's admitted rows under a bounded scope. `kept`
             // holds only superfiles the scope admits, so the lookup
             // succeeds; an absent entry would mean no row and is treated
-            // as exactly that rather than as "every row". An empty blob-id
-            // set admits nothing and reads no doc-id map.
-            let allow: Option<Admitted> = per_row_scope.as_ref().map(|sets| {
-                sets.get(&uri)
+            // as exactly that rather than as "every row".
+            let allow: Option<Arc<RoaringBitmap>> = per_row_scope.as_ref().map(|rows| {
+                rows.get(&uri)
                     .cloned()
-                    .unwrap_or_else(|| Admitted::BlobIds(Arc::new(RoaringBitmap::new())))
+                    .unwrap_or_else(|| Arc::new(RoaringBitmap::new()))
             });
             async move {
                 // A file written before a rename labels the column as it was
                 // then, and its dictionary is keyed by that label; the id is
                 // what finds the column in either file.
-                let column_arc = r.fts_column(column_field_id, &column_arc)?.to_owned();
+                let column_arc = r.column_alias(column_field_id, &column_arc).to_owned();
                 let scoring = table_scoring(&column_arc, bm25_params, avgdl);
 
                 // This superfile's open-wave fetches (global stats): the
@@ -2511,90 +1706,12 @@ impl SupertableReader {
                 // A resident superfile has every byte in memory: nothing to
                 // prewarm, and on a warm table a future per superfile is
                 // measurable against a query of a millisecond.
-                // A unit whose documents can only tie the floor and lose the
-                // tie (k scores already hold it from lower `_id`s, see
-                // `tie_skippable`) keeps only scores above it. Then few of a
-                // lone term's documents can reach the floor (those that beat
-                // the tied score), so it scores from candidate norms too
-                // rather than reading the whole length array. Not under a
-                // score tolerance, whose floor is not the k-th score.
-                // The floor the tie was judged at: one that rises before
-                // scoring has ties this unit's `_id`s were never compared to.
-                let tied_floor = shared.floor();
-                let ties_lose = !exact_count
-                    && score_tolerance <= 0.0
-                    && shared.tie_skippable(tied_floor, params.id_min);
-                let lone_term = must_arc.len() + should_arc.len() == 1
-                    && neg_arc.is_empty()
-                    && must_ph_arc.is_empty()
-                    && should_ph_arc.is_empty()
-                    && neg_ph_arc.is_empty();
-                // One bare term with a block or less of postings here scores
-                // from those documents' buckets alone (see `few_norms`), so
-                // prewarming the whole length array would only add its bytes.
-                let few_postings = lone_term
-                    && must_arc
-                        .iter()
-                        .chain(should_arc.iter())
-                        .next()
-                        .and_then(|term| index_locations.held(suid)?.df(term))
-                        .is_some_and(|df| df as usize <= FEW_NORMS_MAX_DOCS);
-                // Candidate norms are worth trying only where the term index
-                // says the postings to decode are few: all the query's terms
-                // this superfile holds, or a lone phrase's rarest word, over
-                // few terms. Only those terms go on: a prefix's other
-                // expansions, thousands of them, are absent here. Elsewhere
-                // the length array is prewarmed and read as before.
-                let candidate_terms = (candidate_shape || (ties_lose && lone_term))
-                    .then(|| index_locations.held(suid))
-                    .flatten()
-                    .and_then(|held| {
-                        let mut bare: Vec<(&str, u32)> = Vec::new();
-                        let mut work = 0u64;
-                        let mut distinct: HashSet<&str> = HashSet::new();
-                        for (term, count) in bare_counts.iter() {
-                            let df = held.df(term)?;
-                            if df > 0 {
-                                bare.push((term.as_str(), *count));
-                                work += df;
-                                distinct.insert(term.as_str());
-                            }
-                        }
-                        let mut phrases: Vec<(&[String], Vec<u64>)> = Vec::new();
-                        for phrase in must_ph_arc.iter().chain(should_ph_arc.iter()) {
-                            let dfs = phrase
-                                .terms
-                                .iter()
-                                .map(|t| held.df(t))
-                                .collect::<Option<Vec<u64>>>()?;
-                            // A phrase missing a word here cannot match here.
-                            if dfs.iter().all(|&df| df > 0) {
-                                distinct.extend(phrase.terms.iter().map(String::as_str));
-                                phrases.push((phrase.terms.as_slice(), dfs));
-                            }
-                        }
-                        work = match (bare.is_empty(), phrases.as_slice()) {
-                            (true, [(_, dfs)]) => dfs.iter().copied().min().unwrap_or(0),
-                            _ => work + phrases.iter().flat_map(|(_, dfs)| dfs).sum::<u64>(),
-                        };
-                        let cheap = !distinct.is_empty()
-                            && work <= CANDIDATE_MAX_POSTINGS
-                            && work.saturating_mul(distinct.len() as u64) <= CANDIDATE_MAX_CELLS;
-                        cheap.then(|| {
-                            let phrases: Vec<&[String]> =
-                                phrases.into_iter().map(|(terms, _)| terms).collect();
-                            (bare, phrases)
-                        })
-                    });
-                let candidate_cheap = candidate_terms.is_some();
                 let prewarm = async {
                     if r.parquet_bytes().is_some() {
                         return;
                     }
                     let scoring = async {
-                        if !few_postings
-                            && !candidate_cheap
-                            && let Some(fts) = r.fts()
+                        if let Some(fts) = r.fts()
                             && let Err(error) = fts.prewarm_scoring(&column_arc).await
                         {
                             debug!(%error, "prewarm of the scoring reads failed; the kernel reads them");
@@ -2617,56 +1734,9 @@ impl SupertableReader {
                 // included — matches an uncoordinated run; only the amount
                 // of skipped work depends on segment completion order.
                 // An exact count prunes nothing, so it takes no floor.
-                let floor = match (exact_count, ties_lose) {
-                    (true, _) => f32::NEG_INFINITY,
-                    (false, true) => shared.strict_floor(tied_floor),
-                    (false, false) => shared.floor(),
-                };
-                // Few documents of a multi-term or phrase query can reach the
-                // floor: scoring reads only their length buckets (see
-                // `candidate_norms`). Anything it cannot read that way keeps
-                // the column's own norms.
-                let candidates = match (r.fts(), &candidate_terms) {
-                    (Some(fts), Some((bare, phrases))) if r.parquet_bytes().is_none() => {
-                        let build = || async {
-                            fts.candidate_norms(
-                                &column_arc,
-                                bare,
-                                phrases,
-                                &global_idf,
-                                &scoring,
-                                floor,
-                                memo.as_deref(),
-                                Some(&reader_pool),
-                            )
-                            .await
-                            .unwrap_or_else(|error| {
-                                debug!(
-                                    %error,
-                                    "candidate norms unreadable; scoring reads the column's"
-                                );
-                                None
-                            })
-                            .map(Arc::new)
-                        };
-                        match range.is_some() {
-                            true => cell_for(&candidate_cells, suid)
-                                .get_or_init(build)
-                                .await
-                                .clone(),
-                            // The file's only unit: a shared cell would hold
-                            // its norms until the whole fan-out returns.
-                            false => build().await,
-                        }
-                    }
-                    _ => None,
-                };
-                let scoring = ScoringView {
-                    norms: candidates.as_ref().map(|norms| CandidateNorms {
-                        column: &column_arc,
-                        norms,
-                    }),
-                    ..scoring
+                let floor = match exact_count {
+                    true => f32::NEG_INFINITY,
+                    false => shared.floor(),
                 };
                 let (live_floor, allow) = {
                     // The set the merge read for this superfile, when every
@@ -2683,12 +1753,7 @@ impl SupertableReader {
                     // never contradict. The sidecars were warmed by the
                     // dispatcher, so this lookup is an in-memory hit; on a
                     // miss/error the unit just keeps the snapshot floor.
-                    // A strict unit takes it too: the walk keeps the larger
-                    // of its strict snapshot and the live floor, whose ties
-                    // came from `_id`s this unit was never compared against.
-                    // A checked unit's heap holds rows not yet checked, so it
-                    // publishes nothing mid-walk.
-                    let live_floor = if exact_count || check.is_some() {
+                    let live_floor = if exact_count {
                         None
                     } else {
                         match &tomb {
@@ -2705,20 +1770,18 @@ impl SupertableReader {
                     // does).
                     let allow = match &tomb {
                         Some(Ok(deleted)) if !deleted.is_empty() => {
-                            // The open file's own count: a delete committed
-                            // after the query started can reach this lookup
-                            // for a superfile the query did not expect to
-                            // have deleted rows.
-                            let rows = u32::try_from(r.n_docs()).map_err(|_| {
+                            let rows = row_counts.get(&suid).copied().ok_or_else(|| {
+                                QueryError::Internal(format!(
+                                    "superfile {suid} missing from the kept set"
+                                ))
+                            })?;
+                            let rows = u32::try_from(rows).map_err(|_| {
                                 QueryError::Internal(format!(
                                     "superfile {suid} row count exceeds a local id"
                                 ))
                             })?;
-                            // Deletes are rows. A file with deletes already has a row set; a
-                            // blob-id set here (a delete seen since the scope was built) is
-                            // turned into rows through the doc-id map.
                             let mut live = match &allow {
-                                Some(set) => Arc::unwrap_or_clone(r.admitted_rows(set).await?),
+                                Some(set) => set.as_ref().clone(),
                                 None => {
                                     let mut all = RoaringBitmap::new();
                                     all.insert_range(0..rows);
@@ -2726,116 +1789,18 @@ impl SupertableReader {
                                 }
                             };
                             live -= deleted.as_ref();
-                            Some(Admitted::Rows(Arc::new(live)))
+                            Some(Arc::new(live))
                         }
                         _ => allow,
                     };
                     (live_floor, allow)
                 };
-                let must_refs: Vec<&str> = must_arc.iter().map(|s| s.as_str()).collect();
-                let should_refs: Vec<&str> = should_arc.iter().map(|s| s.as_str()).collect();
-                let neg_refs: Vec<&str> = neg_arc.iter().map(|s| s.as_str()).collect();
-                // The un-ranged walk over this unit's best `want` rows among
-                // `allow`, prepared, its read volume counted.
-                let prepare = async |want: usize,
-                                     live_floor: Option<&LiveFloor>,
-                                     allow: Option<Admitted>,
-                                     exact_count: bool| {
-                    let prep = r
-                        .prepare_clauses(
-                            &column_arc,
-                            ClauseLists {
-                                musts: &must_refs,
-                                shoulds: &should_refs,
-                                negatives: &neg_refs,
-                                must_phrases: &must_ph_arc,
-                                should_phrases: &should_ph_arc,
-                                negative_phrases: &neg_ph_arc,
-                                idf: QueryIdf::Table(&global_idf),
-                                prefetched: memo.as_deref(),
-                                live_floor,
-                                allow,
-                                exact_count,
-                            },
-                            want,
-                            floor,
-                            &scoring,
-                        )
-                        .instrument(trace::phase(phases, || detail_span!("fts.prepare")))
-                        .await?;
-                    if let Some(stats) = &op_stats {
-                        stats.add_fts_postings_bytes(prep.postings_bytes());
-                        stats.add_planned_read_ranges(prep.planned_ranges());
-                        // Single-term / phrase shapes finish inside
-                        // `prepare_clauses`; their walk's on-CPU time
-                        // rides the `Done` (0 for cursor shapes, whose
-                        // kernels are bracketed where they run).
-                        stats.add_kernel_cpu_ns(prep.inline_kernel_cpu_ns());
-                    }
-                    Ok::<_, QueryError>(prep)
-                };
-                // The un-ranged walk run to its top `want` hits, in rows.
-                let prepare_and_run =
-                    async |want: usize, live_floor: Option<&LiveFloor>, allow: Option<Admitted>| {
-                        let prep = prepare(want, live_floor, allow, false).await?;
-                        // The kernels score in blob ids; the top hits are
-                        // translated to rows here, on this runtime, reading
-                        // only the doc-id map pages they fall in.
-                        let hits = match prep {
-                            // Already-final shapes: the walk (and its kernel
-                            // time) happened inside `prepare_clauses`. Its hits
-                            // are blob ids like every other shape's, and are
-                            // turned into rows below with the rest.
-                            prep @ PreparedClauses::Done { .. } => {
-                                r.run_prepared_in_blob_ids(prep, &scoring)?
-                            }
-                            // Gate on posting mass, not term count: this scan
-                            // isn't sliced, so a rare-term query with many
-                            // terms can be cheaper than a common-term pair.
-                            prep if prep.posting_mass() >= UNRANGED_KERNEL_POOL_MIN_MASS => {
-                                let kernel_reader = Arc::clone(&r);
-                                let kernel_stats = op_stats.clone();
-                                let kernel_column = column_arc.clone();
-                                let kernel_candidates = candidates.clone();
-                                run_on_pool_unless_blocking(
-                                    Some(&reader_pool),
-                                    "un-ranged fts kernel",
-                                    move || {
-                                        op_stats::timed_kernel(&kernel_stats, || {
-                                            kernel_reader.run_prepared_in_blob_ids(
-                                                prep,
-                                                &ScoringView {
-                                                    norms: kernel_candidates.as_ref().map(
-                                                        |norms| CandidateNorms {
-                                                            column: &kernel_column,
-                                                            norms,
-                                                        },
-                                                    ),
-                                                    ..table_scoring(
-                                                        &kernel_column,
-                                                        bm25_params,
-                                                        avgdl,
-                                                    )
-                                                },
-                                            )
-                                        })
-                                    },
-                                )
-                                .await
-                                .map_err(|e| QueryError::Internal(e.to_string()))??
-                            }
-                            prep => op_stats::timed_kernel(&op_stats, || {
-                                r.run_prepared_in_blob_ids(prep, &scoring)
-                            })?,
-                        };
-                        Ok::<_, QueryError>(r.hits_to_rows_async(hits).await?)
-                    };
-                let hits = match (range, check.as_deref()) {
+                let hits = match range {
                     // Ranged units exist only for pure multi-should
                     // queries (`fanout_for` never slices when a must
                     // or negated clause exists).
-                    (Some((start, end)), _) => {
-                        let cell = cell_for(&cursor_sets, suid);
+                    Some((start, end)) => {
+                        let cell = cursor_cell(&cursor_sets, suid);
                         // The global idf is one map for the whole query, so
                         // every slice of a superfile wants cursors built
                         // with the same override — sharing the cursor set
@@ -2873,10 +1838,9 @@ impl SupertableReader {
                             let kernel_set = Arc::clone(set);
                             let kernel_stats = op_stats.clone();
                             let kernel_column = column_arc.clone();
-                            let kernel_candidates = candidates.clone();
                             run_on_pool_unless_blocking(
                                 Some(&reader_pool),
-                                "ranged fts kernel",
+                                "ranged fts kernel: reader pool dropped result",
                                 move || {
                                     op_stats::timed_kernel(&kernel_stats, || {
                                         kernel_reader.bm25_search_or_range_prebuilt(
@@ -2885,15 +1849,7 @@ impl SupertableReader {
                                             start,
                                             end,
                                             floor,
-                                            &ScoringView {
-                                                norms: kernel_candidates.as_ref().map(|norms| {
-                                                    CandidateNorms {
-                                                        column: &kernel_column,
-                                                        norms,
-                                                    }
-                                                }),
-                                                ..table_scoring(&kernel_column, bm25_params, avgdl)
-                                            },
+                                            &table_scoring(&kernel_column, bm25_params, avgdl),
                                         )
                                     })
                                 },
@@ -2907,110 +1863,123 @@ impl SupertableReader {
                         };
                         r.hits_to_rows_async(hits).await?
                     }
-                    (None, Some(check)) => {
-                        let Some(set) = allow else {
-                            return Err(QueryError::Internal(
-                                "a checked search needs a scope that bounds rows".to_owned(),
-                            ));
-                        };
-                        // The check works in rows. A checked search's scope is the rows its
-                        // search terms match (from `match_scope`), so nothing is turned into rows
-                        // here; each round's row gate still reads the whole doc-id map.
-                        let mut admitted = r.admitted_rows(&set).await?;
-                        // The unit's best `want` admitted rows, checked where
-                        // not checked before. Rows that fail leave the
-                        // admitted set, so the next round reaches deeper.
-                        let mut passing = RoaringBitmap::new();
-                        let mut want = k;
-                        loop {
-                            let hits = prepare_and_run(
-                                want,
-                                None,
-                                Some(Admitted::Rows(Arc::clone(&admitted))),
+                    None => {
+                        let must_refs: Vec<&str> = must_arc.iter().map(|s| s.as_str()).collect();
+                        let should_refs: Vec<&str> =
+                            should_arc.iter().map(|s| s.as_str()).collect();
+                        let neg_refs: Vec<&str> = neg_arc.iter().map(|s| s.as_str()).collect();
+                        let prep = r
+                            .prepare_clauses(
+                                &column_arc,
+                                ClauseLists {
+                                    musts: &must_refs,
+                                    shoulds: &should_refs,
+                                    negatives: &neg_refs,
+                                    must_phrases: &must_ph_arc,
+                                    should_phrases: &should_ph_arc,
+                                    negative_phrases: &neg_ph_arc,
+                                    idf: QueryIdf::Table(&global_idf),
+                                    prefetched: memo.as_deref(),
+                                    live_floor,
+                                    allow,
+                                    exact_count,
+                                },
+                                k,
+                                floor,
+                                &scoring,
                             )
+                            .instrument(trace::phase(phases, || detail_span!("fts.prepare")))
                             .await?;
-                            let fresh: RoaringBitmap = hits
-                                .iter()
-                                .map(|(row, _)| row.get())
-                                .filter(|row| !passing.contains(*row))
-                                .collect();
-                            let kept = check.keep(&r, &fresh).await?;
-                            passing |= &kept;
-                            // Fewer than `want` means every admitted row that
-                            // can reach the floor was scored.
-                            let exhausted = hits.len() < want;
-                            let found: Vec<(RowId, f32)> = hits
-                                .into_iter()
-                                .filter(|(row, _)| passing.contains(row.get()))
-                                .collect();
-                            if found.len() >= k || exhausted {
-                                break found;
-                            }
-                            let mut rest = admitted.as_ref().clone();
-                            rest -= &fresh - &kept;
-                            // Past the bounded round, each round would walk the
-                            // postings again: check every row left once and rank
-                            // within the ones that pass.
-                            if want >= CHECKED_UNIT_MAX_ROWS.max(k) {
-                                let mut passed = check.keep(&r, &(&rest - &passing)).await?;
-                                passed |= &passing;
-                                break prepare_and_run(
-                                    k,
-                                    None,
-                                    Some(Admitted::Rows(Arc::new(passed))),
-                                )
-                                .await?;
-                            }
-                            admitted = Arc::new(rest);
-                            want = next_checked_want(want, k);
+                        if let Some(stats) = &op_stats {
+                            stats.add_fts_postings_bytes(prep.postings_bytes());
+                            stats.add_planned_read_ranges(prep.planned_ranges());
+                            // Single-term / phrase shapes finish inside
+                            // `prepare_clauses`; their walk's on-CPU time
+                            // rides the `Done` (0 for cursor shapes, whose
+                            // kernels are bracketed below).
+                            stats.add_kernel_cpu_ns(prep.inline_kernel_cpu_ns());
                         }
-                    }
-                    (None, None) if exact_count => {
-                        let prep = prepare(k, live_floor, allow, exact_count).await?;
-                        // Every match is scored, so the scan is the heavy
-                        // case by definition: a pool job unless the walk
-                        // already finished inside `prepare_clauses`.
-                        let (hits, count) = match prep {
-                            prep @ PreparedClauses::Done { .. } => {
-                                r.run_prepared_with_count_in_blob_ids(prep, &scoring)?
-                            }
-                            prep => {
-                                let kernel_reader = Arc::clone(&r);
-                                let kernel_stats = op_stats.clone();
-                                let kernel_column = column_arc.clone();
-                                let kernel_candidates = candidates.clone();
-                                run_on_pool_unless_blocking(
-                                    Some(&reader_pool),
-                                    "exact-count fts kernel",
-                                    move || {
-                                        op_stats::timed_kernel(&kernel_stats, || {
-                                            kernel_reader.run_prepared_with_count_in_blob_ids(
-                                                prep,
-                                                &ScoringView {
-                                                    norms: kernel_candidates.as_ref().map(
-                                                        |norms| CandidateNorms {
-                                                            column: &kernel_column,
-                                                            norms,
-                                                        },
-                                                    ),
-                                                    ..table_scoring(
+                        if exact_count {
+                            // Every match is scored, so the scan is the heavy
+                            // case by definition: a pool job unless the walk
+                            // already finished inside `prepare_clauses`.
+                            let (hits, count) = match prep {
+                                prep @ PreparedClauses::Done { .. } => {
+                                    r.run_prepared_with_count_in_blob_ids(prep, &scoring)?
+                                }
+                                prep => {
+                                    let kernel_reader = Arc::clone(&r);
+                                    let kernel_stats = op_stats.clone();
+                                    let kernel_column = column_arc.clone();
+                                    run_on_pool_unless_blocking(
+                                        Some(&reader_pool),
+                                        "exact-count fts kernel: reader pool dropped result",
+                                        move || {
+                                            op_stats::timed_kernel(&kernel_stats, || {
+                                                kernel_reader.run_prepared_with_count_in_blob_ids(
+                                                    prep,
+                                                    &table_scoring(
                                                         &kernel_column,
                                                         bm25_params,
                                                         avgdl,
-                                                    )
-                                                },
-                                            )
-                                        })
-                                    },
-                                )
-                                .await
-                                .map_err(|e| QueryError::Internal(e.to_string()))??
-                            }
-                        };
-                        total.fetch_add(count, AtomicOrdering::Relaxed);
-                        r.hits_to_rows_async(hits).await?
+                                                    ),
+                                                )
+                                            })
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| QueryError::Internal(e.to_string()))??
+                                }
+                            };
+                            total.fetch_add(count, AtomicOrdering::Relaxed);
+                            r.hits_to_rows_async(hits).await?
+                        } else {
+                            // The kernels score in blob ids; the top hits are
+                            // translated to rows here, on this runtime, reading
+                            // only the doc-id map pages they fall in.
+                            let hits = match prep {
+                                // Already-final shapes: the walk (and its
+                                // kernel time) happened inside
+                                // `prepare_clauses`. Its hits are blob ids
+                                // like every other shape's, and are turned
+                                // into rows below with the rest.
+                                prep @ PreparedClauses::Done { .. } => {
+                                    r.run_prepared_in_blob_ids(prep, &scoring)?
+                                }
+                                // Gate on posting mass, not term count: this
+                                // scan isn't sliced, so a rare-term query
+                                // with many terms can be cheaper than a
+                                // common-term pair.
+                                prep if prep.posting_mass() >= UNRANGED_KERNEL_POOL_MIN_MASS => {
+                                    let kernel_reader = Arc::clone(&r);
+                                    let kernel_stats = op_stats.clone();
+                                    let kernel_column = column_arc.clone();
+                                    run_on_pool_unless_blocking(
+                                        Some(&reader_pool),
+                                        "un-ranged fts kernel: reader pool dropped result",
+                                        move || {
+                                            op_stats::timed_kernel(&kernel_stats, || {
+                                                kernel_reader.run_prepared_in_blob_ids(
+                                                    prep,
+                                                    &table_scoring(
+                                                        &kernel_column,
+                                                        bm25_params,
+                                                        avgdl,
+                                                    ),
+                                                )
+                                            })
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| QueryError::Internal(e.to_string()))??
+                                }
+                                prep => op_stats::timed_kernel(&op_stats, || {
+                                    r.run_prepared_in_blob_ids(prep, &scoring)
+                                })?,
+                            };
+                            r.hits_to_rows_async(hits).await?
+                        }
                     }
-                    (None, None) => prepare_and_run(k, live_floor, allow).await?,
                 };
                 // Raise the global floor with this unit's surviving
                 // scores. Sidecars were prefetched by the dispatcher,
@@ -3042,7 +2011,6 @@ impl SupertableReader {
                 units = units.len(),
                 resolved = tracing::field::Empty,
                 ruled_out = tracing::field::Empty,
-                approximate_skipped = tracing::field::Empty,
             )
         });
         let fanout_records = fanout_span.clone();
@@ -3064,11 +2032,6 @@ impl SupertableReader {
             let global_idf = merge_idf;
             let pool = &manifest.options.reader_pool;
             let span = fanout_span.clone();
-            // The floor the opens build, read by the merge between rounds:
-            // what it need no longer read for.
-            let floor_reader = Arc::clone(&merge_floor);
-            let live_floor: Arc<dyn Fn() -> f32 + Send + Sync> =
-                Arc::new(move || floor_reader.floor());
             let merger = merge_floor;
             // The kept superfiles in the order the merge bounds them.
             let merged_ids: Vec<Uuid> = merge_kept.iter().map(|e| e.superfile_id).collect();
@@ -3081,7 +2044,6 @@ impl SupertableReader {
                     m
                 });
             let reader = self;
-            let open_cost_ns = self.open_cost_ns();
             let selected = &selected;
             let pruned = &pruned;
             // What a selection does to the units it is handed: the
@@ -3095,10 +2057,6 @@ impl SupertableReader {
                 if let Some(per_entry) = selection.merge_ns.checked_div(selection.entries_read) {
                     reader.note_tier_entry_cost(per_entry);
                 }
-                // A plan may be made twice, from the heads' reads and then
-                // from their probes, each from its own copies.
-                let (merged_ids, units_of, merger, span) =
-                    (merged_ids.clone(), units_of.clone(), Arc::clone(&merger), span.clone());
                 Box::new(move |remaining: dispatch::Units<UnitParams>| {
                     let bounds_of: HashMap<Uuid, tier::SuperfileBounds> =
                         merged_ids.iter().copied().zip(selection.bounds).collect();
@@ -3154,32 +2112,11 @@ impl SupertableReader {
                             .then(yl.total_cmp(xl))
                             .then(a.id_min.cmp(&b.id_min))
                     });
-                    // Exact unless the caller accepts an approximate answer
-                    // and opening what is still in play would run past the
-                    // budget; then approximate, with the gap noted.
-                    let ceilings: Vec<f32> = keep.iter().map(|(_, p, _)| p.ceiling).collect();
-                    let cut =
-                        approximate_cut(&ceilings, selection.theta_lb, open_cost_ns, score_tolerance);
-                    let cut_any = cut.keep < keep.len();
-                    if cut_any {
-                        let skipped = (keep.len() - cut.keep) as u64;
-                        keep.truncate(cut.keep);
-                        if let Some(stats) = &reader.op_stats {
-                            stats.add_approximate(skipped, cut.gap_ppm);
-                        }
-                        span.record("approximate_skipped", skipped);
-                    }
                     // The tiers' lower bound on the k-th score is a floor
                     // every kernel may prune against; the real scores that
-                    // replace these placeholders only raise it. They stand
-                    // for k real documents at `_id`s no higher than the
-                    // threshold's, so a superfile that can only tie them and
-                    // holds only higher `_id`s is skipped on the tie. Not
-                    // after a cut: the documents they stand for may sit in a
-                    // superfile left unopened, and the answer would come back
-                    // short of k.
-                    if selection.theta_lb.is_finite() && !cut_any {
-                        merger.merge(selection.theta_id_max, repeat_n(selection.theta_lb, k));
+                    // replace these placeholders only raise it.
+                    if selection.theta_lb.is_finite() {
+                        merger.merge(i128::MAX, repeat_n(selection.theta_lb, k));
                     }
                     let resolved = answered.len() as u64;
                     if resolved > 0 && let Some(stats) = &reader.op_stats {
@@ -3201,31 +2138,42 @@ impl SupertableReader {
             let unreadable = |e: term_index::TermIndexError| {
                 warn!(error = %e, "term-index tier unreadable; the query keeps its ceilings");
             };
-            // The level heads choose first, before any open; a query they
-            // cannot serve takes the tier merge.
-            let by_heads = match heads_serve {
-                true => heads::select(index, manifest, column, &query, &merge_kept, &global_idf)
-                    .await
-                    .unwrap_or_else(|e| {
+            let prepared = tier::prepare_merge(index, &query, &merge_kept, &global_idf, pool)
+                .await
+                .unwrap_or_else(|e| {
+                    unreadable(e);
+                    None
+                });
+            if prepared.is_none() {
+                declined.store(true, AtomicOrdering::Relaxed);
+            }
+            let window = manifest.options.ordered_open_window();
+            match prepared {
+                Some(prepared) if prepared.resident => {
+                    let selection = prepared.run().await.unwrap_or_else(|e| {
                         unreadable(e);
                         None
-                    }),
-                false => None,
-            };
-            if let Some(chosen) = by_heads {
-                let (keep, settled) = make_plan(chosen.now)(units);
-                units = keep;
-                settled_before = settled;
-                // Probes run beside the opens, which go in bound order; what
-                // they settle replaces the plan for the units not yet opened.
-                // Where every unit in play issues at once there are none such:
-                // the probes would add their reads to the opens' and change
-                // nothing.
-                let window = manifest.options.ordered_open_window();
-                if let Some(stage) = chosen.probes.filter(|_| units.len() > window) {
+                    });
+                    if let Some(selection) = selection {
+                        let (keep, settled) = make_plan(selection)(units);
+                        units = keep;
+                        settled_before = settled;
+                    }
+                }
+                // On a table whose kept units all issue at once, a merge that
+                // must read its tiers would report after every open is under
+                // way and change none; its reads would only compete with the
+                // opens, and the gate would spend samples on a plan that
+                // cannot act. Its first wave is read without waiting, for the
+                // next query of these terms, and nothing is reported.
+                Some(prepared) if units.len() <= window => {
+                    prepared.prefetch(Arc::clone(index));
+                }
+                Some(prepared) => {
                     replan = Some(Box::pin(async move {
-                        match stage.run().await {
-                            Ok(selection) => Some(make_plan(selection)),
+                        match prepared.run().await {
+                            Ok(Some(selection)) => Some(make_plan(selection)),
+                            Ok(None) => None,
                             Err(e) => {
                                 unreadable(e);
                                 None
@@ -3233,52 +2181,7 @@ impl SupertableReader {
                         }
                     }));
                 }
-            } else {
-                let prepared = tier::prepare_merge(index, &query, &merge_kept, &global_idf, pool)
-                    .await
-                    .unwrap_or_else(|e| {
-                        unreadable(e);
-                        None
-                    });
-                if prepared.is_none() {
-                    declined.store(true, AtomicOrdering::Relaxed);
-                }
-                let window = manifest.options.ordered_open_window();
-                match prepared {
-                    Some(prepared) if prepared.resident => {
-                        let selection = prepared.run(live_floor).await.unwrap_or_else(|e| {
-                            unreadable(e);
-                            None
-                        });
-                        if let Some(selection) = selection {
-                            let (keep, settled) = make_plan(selection)(units);
-                            units = keep;
-                            settled_before = settled;
-                        }
-                    }
-                    // On a table whose kept units all issue at once, a merge that
-                    // must read its tiers would report after every open is under
-                    // way and change none; its reads would only compete with the
-                    // opens, and the gate would spend samples on a plan that
-                    // cannot act. Its first wave is read without waiting, for the
-                    // next query of these terms, and nothing is reported.
-                    Some(prepared) if units.len() <= window => {
-                        prepared.prefetch(Arc::clone(index));
-                    }
-                    Some(prepared) => {
-                        replan = Some(Box::pin(async move {
-                            match prepared.run(live_floor).await {
-                                Ok(Some(selection)) => Some(make_plan(selection)),
-                                Ok(None) => None,
-                                Err(e) => {
-                                    unreadable(e);
-                                    None
-                                }
-                            }
-                        }));
-                    }
-                    None => {}
-                }
+                None => {}
             }
         }
         let per_unit = match !exact_count && ceilings.is_some() {
@@ -3341,10 +2244,8 @@ impl SupertableReader {
         let hits = select_top_k_stable(self, per_unit, k, &id_mins).await?;
         // Noted for the way the policy chose, whether or not the merge
         // then ran: a shape it declines every time is thereby measured as
-        // the cost of asking, and the class settles on not asking. A merge
-        // the table's size forced was not the policy's choice, and what it
-        // cost says nothing of a query within one window.
-        if tiers_serve && learned && !forced {
+        // the cost of asking, and the class settles on not asking.
+        if tiers_serve && learned {
             // A merge that reported says whether it did anything; one that
             // declined did nothing by construction; one that did not get
             // to report says nothing.
@@ -3497,7 +2398,7 @@ impl SupertableReader {
                     // A file written before a rename labels the column as it was
                     // then, and its dictionary is keyed by that label; the id is
                     // what finds the column in either file.
-                    let column_arc = r.fts_column(column_field_id, &column_arc)?.to_owned();
+                    let column_arc = r.column_alias(column_field_id, &column_arc).to_owned();
 
                     let refs: Vec<&str> = terms_arc.iter().map(String::as_str).collect();
                     if full {
@@ -3514,7 +2415,11 @@ impl SupertableReader {
                         // from scoring): df only, from the dictionary value
                         // + header hint — no postings body.
                         let (dfs, work) = r.term_dfs(&column_arc, &refs).await?;
-                        work.add_to(op_stats.as_deref());
+                        if let Some(stats) = &op_stats {
+                            stats.add_fts_postings_bytes(work.postings_bytes);
+                            stats.add_planned_read_ranges(work.planned_ranges);
+                            stats.add_kernel_cpu_ns(work.kernel_cpu_ns);
+                        }
                         Ok((suid, dfs, None))
                     }
                 }
@@ -3570,23 +2475,17 @@ impl SupertableReader {
         // As in `bm25_search_async`: a prefix query over a column with no
         // full-text index would otherwise fail deep in the scan with an opaque
         // missing-metadata error. Reject up front, naming the searchable set.
-        let Some(tokenizer) = manifest.try_fts_tokenizer_for(column) else {
+        if manifest.try_fts_tokenizer_for(column).is_none() {
             return Err(QueryError::InvalidQuery(no_fts_index_message(
                 column,
                 &manifest.fts_configs(),
             )));
-        };
-        // Expansion matches the dictionary's bytes, and the term-range
-        // prune compares the same bytes, so both see one prefix: lowercased,
-        // except on a keyword column, whose terms keep their case. A
-        // `pattern` term is ASCII, so the ASCII fold matches it too.
-        let prefix = match tokenizer.name() {
-            KEYWORD_TOKENIZER => prefix.as_bytes().to_vec(),
-            _ => prefix.to_ascii_lowercase().into_bytes(),
-        };
+        }
+        // Expansion matches the dictionary's lowercased bytes, and the
+        // term-range prune compares the same bytes, so both see one prefix.
         let prune_leaf = PruneLeaf::Prefix {
             column: column.to_owned(),
-            prefix,
+            prefix: prefix.to_ascii_lowercase().into_bytes(),
         };
         let kept = self.select_scored(column, &prune_leaf, None).await?;
         let shoulds = self
@@ -3602,15 +2501,13 @@ impl SupertableReader {
         // Prefix search takes no search options, so columns score with the
         // parameters they declared.
         let (hits, _) = self
-            .bm25_search_clauses(column, clauses, kept, k, None, 0.0, None, None, false)
+            .bm25_search_clauses(column, clauses, kept, k, None, 0.0, None, false)
             .await?;
         Ok(hits)
     }
 
     /// Every term in `column` starting with `prefix_leaf`'s prefix, across
-    /// the superfiles in `kept`, deduplicated and in byte order: from the
-    /// term index for the superfiles it covers, from the dictionaries of
-    /// the rest.
+    /// the superfiles in `kept`, deduplicated and in byte order.
     async fn expand_prefix(
         &self,
         column: &str,
@@ -3623,32 +2520,6 @@ impl SupertableReader {
             ));
         };
         let column_field_id = self.manifest().field_id(column);
-        // The index holds every term of the superfiles it covers, in byte
-        // order: those expand from it, and only the superfiles it does not
-        // cover open to read their dictionaries.
-        let mut terms: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let index = self
-            .manifest()
-            .term_index()
-            .await
-            .map_err(QueryError::from)?;
-        let kept: Vec<Arc<SuperfileEntry>> = match (&index, column_field_id, str::from_utf8(prefix))
-        {
-            (Some(index), Some(field), Ok(text)) => {
-                let (covered, rest): (Vec<_>, Vec<_>) = kept
-                    .into_iter()
-                    .partition(|entry| index.is_indexed(&entry.superfile_id));
-                let live: HashSet<Uuid> = covered.iter().map(|e| e.superfile_id).collect();
-                if !live.is_empty() {
-                    terms = index
-                        .prefix_terms(field, text, &live)
-                        .await
-                        .map_err(QueryError::from)?;
-                }
-                rest
-            }
-            _ => kept,
-        };
         let column_arc: Arc<str> = Arc::from(column);
         let prefix_arc: Arc<[u8]> = Arc::from(prefix.as_slice());
         let pool = Arc::clone(&self.manifest().options.reader_pool);
@@ -3668,7 +2539,7 @@ impl SupertableReader {
                         .ok_or_else(|| QueryError::Internal("superfile has no FTS index".into()))?;
                     // A file written before a rename labels the column as it
                     // was then; the id finds it in either file.
-                    let column = r.fts_column(column_field_id, &column_arc)?;
+                    let column = r.column_alias(column_field_id, &column_arc);
                     Ok(fts
                         .terms_with_prefix(column, &prefix_arc, Some(&pool))
                         .await?)
@@ -3676,137 +2547,13 @@ impl SupertableReader {
             },
         )
         .await?;
-        terms.extend(per_superfile.into_iter().flatten());
+        let terms: BTreeSet<Vec<u8>> = per_superfile.into_iter().flatten().collect();
         // Dictionary keys are valid UTF-8 by construction: a tokenizer emits
         // `&str` terms.
         Ok(terms
             .into_iter()
             .filter_map(|t| String::from_utf8(t).ok())
             .collect())
-    }
-
-    /// Every term of `column` with its document count, summed over `files`,
-    /// deleted rows included. The term index answers for the superfiles it
-    /// covers; the dictionaries answer for the rest.
-    ///
-    /// The map holds every distinct value of the column, and each file
-    /// outside the index hands back its whole term list, so both are charged
-    /// to the connection memory budget as they are built. `None` when a
-    /// charge is refused: the caller then counts another way, budgeted and
-    /// able to spill. What was charged is released when the returned
-    /// [`TermCounts`] is dropped.
-    pub(crate) async fn term_doc_counts(
-        &self,
-        column: &str,
-        files: Vec<Arc<SuperfileEntry>>,
-    ) -> Result<Option<TermCounts>, QueryError> {
-        let field = self.manifest().field_id(column);
-        let budget = Arc::clone(&self.manifest().options.connection_memory_budget);
-        let Some(mut counts) = TermCounts::new(&budget) else {
-            return Ok(None);
-        };
-        let index = self
-            .manifest()
-            .term_index()
-            .await
-            .map_err(QueryError::from)?;
-        let rest: Vec<Arc<SuperfileEntry>> = match (&index, field) {
-            (Some(index), Some(field)) => {
-                let (covered, rest): (Vec<_>, Vec<_>) = files
-                    .into_iter()
-                    .partition(|entry| index.is_indexed(&entry.superfile_id));
-                let live: HashSet<Uuid> = covered.iter().map(|e| e.superfile_id).collect();
-                if !live.is_empty() {
-                    let head = field.term_key("").len();
-                    // Whether each superfile ordinal of the index is live, so a
-                    // posting is checked without a lookup by id.
-                    let live_ordinals: Vec<bool> = (0..index.root().superfiles.len() as u32)
-                        .map(|o| index.superfile_id(o).is_some_and(|id| live.contains(&id)))
-                        .collect();
-                    let mut fits = true;
-                    index
-                        .for_each_prefix(field, "", |key, run| {
-                            let held: u64 = run
-                                .iter()
-                                .filter(|p| live_ordinals.get(p.superfile as usize) == Some(&true))
-                                .map(|p| p.df)
-                                .sum();
-                            fits = held == 0 || counts.add(&key[head..], held);
-                            fits
-                        })
-                        .await
-                        .map_err(QueryError::from)?;
-                    if !fits {
-                        return Ok(None);
-                    }
-                }
-                rest
-            }
-            _ => files,
-        };
-        let column_arc: Arc<str> = Arc::from(column);
-        let pool = Arc::clone(&self.manifest().options.reader_pool);
-        let units = rest.into_iter().map(|entry| (entry, ())).collect();
-        // Set once any file's list is refused by the budget. The answer is
-        // then thrown away, so the other files check it and stop before
-        // reading or charging anything more.
-        let refused = Arc::new(AtomicBool::new(false));
-        let per_superfile: Vec<Option<(Vec<(Vec<u8>, u64)>, Reservation)>> = dispatch::fanout_with(
-            self,
-            units,
-            false,
-            self.open_intent(),
-            move |r, _entry, _sidecars, _now, ()| {
-                let column_arc = Arc::clone(&column_arc);
-                let pool = Arc::clone(&pool);
-                let budget = Arc::clone(&budget);
-                let refused = Arc::clone(&refused);
-                async move {
-                    if refused.load(AtomicOrdering::Relaxed) {
-                        return Ok(None);
-                    }
-                    let fts = r
-                        .fts()
-                        .ok_or_else(|| QueryError::Internal("superfile has no FTS index".into()))?;
-                    let column = r.fts_column(field, &column_arc)?;
-                    let terms = fts.terms_with_prefix(column, b"", Some(&pool)).await?;
-                    if refused.load(AtomicOrdering::Relaxed) {
-                        return Ok(None);
-                    }
-                    // Each file's list is held until the merge below takes
-                    // it.
-                    let bytes = terms.iter().map(|t| term_entry_bytes(t.len())).sum();
-                    let Ok(held) = budget.try_reserve(bytes) else {
-                        refused.store(true, AtomicOrdering::Relaxed);
-                        return Ok(None);
-                    };
-                    let texts = terms
-                        .iter()
-                        .map(|t| str::from_utf8(t))
-                        .collect::<Result<Vec<&str>, _>>()
-                        .map_err(|_| QueryError::Internal("a term is not UTF-8".into()))?;
-                    let (dfs, _) = fts.term_dfs(column, &texts).await?;
-                    Ok(Some((terms.into_iter().zip(dfs).collect(), held)))
-                }
-            },
-        )
-        .await?;
-        let mut lists = Vec::with_capacity(per_superfile.len());
-        for list in per_superfile {
-            let Some(list) = list else {
-                return Ok(None);
-            };
-            lists.push(list);
-        }
-        for (terms, held) in lists {
-            for (term, df) in terms {
-                if df > 0 && !counts.add(&term, df) {
-                    return Ok(None);
-                }
-            }
-            drop(held);
-        }
-        Ok(Some(counts))
     }
 
     /// Parse `query` into positive and negated tokens, then select the
@@ -3840,7 +2587,6 @@ impl SupertableReader {
         column: &str,
         query: &str,
         mode: BoolMode,
-        filters: &[Expr],
     ) -> Result<
         (
             UnrankedMatchSet,
@@ -3884,8 +2630,8 @@ impl SupertableReader {
             out
         };
         let musts: Vec<String> = dedup(clauses.musts);
-        let mut shoulds: Vec<String> = dedup(clauses.shoulds);
-        let mut negatives: Vec<String> = dedup(clauses.negatives);
+        let shoulds: Vec<String> = dedup(clauses.shoulds);
+        let negatives: Vec<String> = dedup(clauses.negatives);
         // `Phrase::map` keeps each term's offset, which is what a
         // phrase on a stopworded column needs: its terms were not
         // adjacent in the query and must not be required adjacent here.
@@ -3895,28 +2641,6 @@ impl SupertableReader {
         let must_phrases = own_phrases(clauses.must_phrases);
         let should_phrases = own_phrases(clauses.should_phrases);
         let negative_phrases = own_phrases(clauses.negative_phrases);
-        // A fuzzy term matches the rows holding any of its expansions, folded
-        // in as the ranked search folds them; the weights do not matter here.
-        let expanded = self
-            .expand_query_fuzzies(
-                column,
-                &FuzzyClauses {
-                    must: clauses.must_fuzzies,
-                    should: clauses.should_fuzzies,
-                    negative: clauses.negative_fuzzies,
-                },
-                &musts,
-                &mut shoulds,
-                &mut negatives,
-                &must_phrases,
-                &should_phrases,
-            )
-            .await?;
-        let Some(fuzzy) = expanded else {
-            // A fuzzy term with no expansion, standing alone, matches nothing.
-            let negs = UnrankedNegatives::default();
-            return Ok((UnrankedMatchSet::default(), negs, Vec::new()));
-        };
         let negs = UnrankedNegatives {
             terms: negatives,
             phrases: negative_phrases,
@@ -3943,22 +2667,17 @@ impl SupertableReader {
             false => UnrankedMatchSet {
                 terms: shoulds,
                 phrases: should_phrases,
-                mode: fuzzy.should_mode(mode),
+                mode,
             },
         };
-        let manifest = self.manifest();
-        let mut leaves = vec![presence_leaf(
+        let prune_leaf =
+            presence_leaf(column, &match_set.terms, &match_set.phrases, match_set.mode);
+        let kept = select_fts_superfiles(
+            self.manifest().as_ref(),
+            slice::from_ref(&prune_leaf),
             column,
-            &match_set.terms,
-            &match_set.phrases,
-            match_set.mode,
-        )];
-        leaves.extend(prune_leaves_for_filters(
-            manifest,
-            &manifest.scalar_schema(),
-            filters,
-        ));
-        let kept = select_fts_superfiles(manifest.as_ref(), &leaves, column).await?;
+        )
+        .await?;
         Ok((match_set, negs, kept))
     }
 
@@ -3984,73 +2703,7 @@ impl SupertableReader {
         query: &str,
         mode: BoolMode,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
-        self.token_match_hits_async(column, query, mode, true, &[], None)
-            .await
-    }
-
-    /// An unranked match's walk of `units` with `body`: every superfile at
-    /// once, or, under an `ORDER BY column LIMIT n` the walk can honour
-    /// ([`MatchOrder`]), in the column's order a few at a time, leaving out
-    /// the rows the `WHERE` drops and stopping once no superfile left can
-    /// place a row.
-    async fn match_fanout<P, B, Fut>(
-        &self,
-        units: Vec<(Arc<SuperfileEntry>, P)>,
-        body: B,
-        order: Option<&Arc<MatchOrder>>,
-    ) -> Result<Vec<Vec<SuperfileHit>>, QueryError>
-    where
-        P: Send + 'static,
-        B: Fn(
-                Arc<SuperfileReader>,
-                Arc<SuperfileEntry>,
-                Option<Arc<SidecarCache>>,
-                Instant,
-                P,
-            ) -> Fut
-            + Clone
-            + Send
-            + 'static,
-        Fut: Future<Output = Result<Vec<SuperfileHit>, QueryError>> + Send + 'static,
-    {
-        let Some((order, best)) = order.and_then(|order| Some((order, order.best_ranks(&units)?)))
-        else {
-            return dispatch::fanout_with(self, units, true, self.open_intent(), body).await;
-        };
-        // Each unit carries its best rank, best first.
-        let mut units: Vec<(Arc<SuperfileEntry>, (u64, P))> = units
-            .into_iter()
-            .zip(best)
-            .map(|((entry, params), best)| (entry, (best, params)))
-            .collect();
-        units.sort_by_key(|(_, (best, _))| Reverse(*best));
-        let widest = self.options().superfiles_in_flight;
-        let walk = Arc::clone(order);
-        let ordered = move |r: Arc<SuperfileReader>,
-                            entry: Arc<SuperfileEntry>,
-                            cache: Option<Arc<SidecarCache>>,
-                            now: Instant,
-                            (_, params): (u64, P)| {
-            let body = body.clone();
-            let walk = Arc::clone(&walk);
-            async move {
-                let hits = body(Arc::clone(&r), entry, cache, now, params).await?;
-                walk.keep(&r, hits).await
-            }
-        };
-        dispatch::fanout_with_ordered(
-            self,
-            units,
-            |answered| order.walk_window(answered, widest),
-            // The walk's window is the one it wants from the start: a walk
-            // that cannot pass superfiles opens them all at once.
-            false,
-            |(best, _): &(u64, P)| order.passed(*best),
-            ordered,
-            |_| {},
-            None::<dispatch::ReplanFuture<'_, _, _>>,
-        )
-        .await
+        self.token_match_hits_async(column, query, mode, true).await
     }
 
     /// [`Self::token_match_async`] with a say over whether every hit
@@ -4063,24 +2716,19 @@ impl SupertableReader {
     /// column, and that read is what the skip saves. Hits then carry a
     /// stable id only where the fan-out tagged one, and must not be asked
     /// for `_id`.
-    ///
-    /// Superfiles whose statistics cannot pass `filters` are not walked, and
-    /// where the filters' indexes bound their rows, only those rows come out.
     pub(crate) async fn token_match_hits_async(
         &self,
         column: &str,
         query: &str,
         mode: BoolMode,
         stamp_stable_ids: bool,
-        filters: &[Expr],
-        order: Option<&Arc<MatchOrder>>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
-        let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
+        let Some((units, kernel)) = self.match_kernel(column, query, mode).await? else {
             return Ok(Vec::new());
         };
         let phases = self.phase_spans();
         let fanout_span = trace::phase(phases, || tiered_span!("fts.fanout", units = units.len()));
-        let body = dispatch::local_hits_body(move |r: Arc<SuperfileReader>, suid: Uuid| {
+        let per_unit = dispatch::fanout_local_hits(self, units, move |r, suid| {
             let kernel = Arc::clone(&kernel);
             async move {
                 Ok(kernel
@@ -4090,11 +2738,9 @@ impl SupertableReader {
                     .map(|d| (d.get(), 0.0f32))
                     .collect::<Vec<_>>())
             }
-        });
-        let per_unit = self
-            .match_fanout(units, body, order)
-            .instrument(fanout_span)
-            .await?;
+        })
+        .instrument(fanout_span)
+        .await?;
         // Exact pre-size: `Flatten`'s size_hint is opaque, and growth
         // reallocations copy the whole hit vec repeatedly at 1M hits.
         let total: usize = per_unit.iter().map(Vec::len).sum();
@@ -4109,40 +2755,28 @@ impl SupertableReader {
     }
 
     /// The matching rows' `names` columns, one batch per superfile in no
-    /// particular order, sent to `out` as each superfile finishes, for a
-    /// consumer that reads neither `_id` nor the score: an aggregate over
-    /// the match. Each superfile's rows go from the kernel's walk to a
-    /// column take and out as their own batch, with no hit per row, no
-    /// stable-id stamping and no global interleave in between, which on a
-    /// match of a few hundred thousand rows is most of what producing a hit
-    /// set costs. Tombstoned rows are left out, as the hit path leaves them
-    /// out. Returns the rows sent.
-    ///
-    /// A superfile waits to send while `out` is full, holding its slot of
-    /// the fan-out, so the batches alive at once are bounded by the fan-out
-    /// and `out`, not by the superfiles matched; the decoded-column cache
-    /// also keeps copies, within its own budget. Once `out` closes (the
-    /// statement was cancelled or failed, or a `LIMIT` has its rows), the
-    /// next send fails the fan-out, which drops the superfiles still running.
+    /// particular order, for a consumer that reads neither `_id` nor the
+    /// score: an aggregate over the match. Each superfile's rows go from
+    /// the kernel's walk to a column take and out as their own batch, with
+    /// no hit per row, no stable-id stamping and no global interleave in
+    /// between, which on a match of a few hundred thousand rows is most of
+    /// what producing a hit set costs. Tombstoned rows are left out, as
+    /// the hit path leaves them out.
     ///
     /// A plain union of terms over a superfile holding a large share of the
     /// table is cut into doc-id slices, as many as its share of the reader
     /// pool ([`build_work_units`]), each walked and taken on its own and out
     /// as its own batch: a table compacted into one file would otherwise run
     /// the whole match on one thread.
-    ///
-    /// `filters` prune superfiles as in [`Self::token_match_hits_async`].
     pub(crate) async fn token_match_columns_async(
         &self,
         column: &str,
         query: &str,
         mode: BoolMode,
-        names: Vec<String>,
-        filters: &[Expr],
-        out: Sender<DfResult<RecordBatch>>,
-    ) -> Result<usize, QueryError> {
-        let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
-            return Ok(0);
+        names: &[&str],
+    ) -> Result<Vec<RecordBatch>, QueryError> {
+        let Some((units, kernel)) = self.match_kernel(column, query, mode).await? else {
+            return Ok(Vec::new());
         };
         let reader_pool = Arc::clone(&self.manifest().options.reader_pool);
         let fanout = match kernel.slices() {
@@ -4160,10 +2794,9 @@ impl SupertableReader {
                 .collect();
         let cursor_sets = SharedCursorSets::default();
         let manifest = Arc::clone(self.manifest());
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let out_schema =
-            hit_output_schema(&manifest.stored_schema(), &refs).map_err(QueryError::DataFusion)?;
-        let names = Arc::new(names);
+            hit_output_schema(&manifest.stored_schema(), names).map_err(QueryError::DataFusion)?;
+        let names: Arc<Vec<String>> = Arc::new(names.iter().map(|s| (*s).to_string()).collect());
         let op_stats = self.op_stats.clone();
         let shared = self.shared_inner();
         let schema_id = manifest.table_schema().schema_id();
@@ -4182,39 +2815,29 @@ impl SupertableReader {
             let shared = Arc::clone(&shared);
             let cursor_sets = Arc::clone(&cursor_sets);
             let reader_pool = Arc::clone(&reader_pool);
-            let out = out.clone();
             async move {
                 let docs = match range {
                     None => kernel.docs(&r, suid).await?,
                     Some((start, end)) => {
-                        let cell = cell_for(&cursor_sets, suid);
+                        let cell = cursor_cell(&cursor_sets, suid);
                         let set = cell
                             .get_or_try_init(|| async {
                                 Ok::<_, QueryError>(Arc::new(kernel.cursor_set(&r, suid).await?))
                             })
                             .await?;
-                        // The whole file's match keeps at most its terms'
-                        // summed counts, whichever slice asks.
-                        let hits = set.df_sum().min(r.n_docs());
                         // A slice's walk is a sync scan of a share of the
                         // file: a rayon job on the reader pool, so the
                         // slices run side by side and no runtime worker
                         // blocks under one.
-                        let (slice_set, slice_reader, slice_kernel) =
+                        let (set, slice_reader, slice_kernel) =
                             (Arc::clone(set), Arc::clone(&r), Arc::clone(&kernel));
-                        let found = run_on_pool_unless_blocking(
+                        run_on_pool_unless_blocking(
                             Some(&reader_pool),
-                            "match slice",
-                            move || slice_kernel.slice(&slice_reader, &slice_set, start, end),
+                            "match slice: reader pool dropped result",
+                            move || slice_kernel.slice(&slice_reader, &set, start, end),
                         )
                         .await
-                        .map_err(|e| QueryError::Internal(e.to_string()))??;
-                        let docs = match found {
-                            SliceMatch::Rows(rows) => rows,
-                            // The file keeps no map: read only this slice's pages of it.
-                            SliceMatch::Unmapped(ids) => r.ids_to_rows_in_pages(ids, set).await?,
-                        };
-                        kernel.keep_filtered(&r, suid, hits, true, docs).await?
+                        .map_err(|e| QueryError::Internal(e.to_string()))??
                     }
                 };
                 let mut locals: Vec<u32> = docs.into_iter().map(RowId::get).collect();
@@ -4230,67 +2853,20 @@ impl SupertableReader {
                 // superfile lives; the hit path memoises them under that
                 // key, and so does this.
                 let decoded = &shared.decoded_scalar_cache;
-                let batch = match decoded.get(entry.uri, schema_id, &locals, &refs) {
-                    Some(batch) => batch,
-                    None => {
-                        let batch = take_file_columns(
-                            &manifest,
-                            &r,
-                            locals.clone(),
-                            &refs,
-                            &out_schema,
-                            &op_stats,
-                        )
+                if let Some(batch) = decoded.get(entry.uri, schema_id, &locals, &refs) {
+                    return Ok(batch);
+                }
+                let batch =
+                    take_file_columns(&manifest, &r, locals.clone(), &refs, &out_schema, &op_stats)
                         .await
                         .map_err(QueryError::DataFusion)?;
-                        decoded.insert(entry.uri, schema_id, &locals, &refs, batch.clone());
-                        batch
-                    }
-                };
-                // Let go of the row ids and the reader before waiting on a
-                // consumer that may be behind: only the batch is sent.
-                drop(locals);
-                drop(r);
-                let rows = batch.num_rows();
-                out.send(Ok(batch))
-                    .await
-                    .map_err(|_| QueryError::Internal(MATCH_COLUMNS_CLOSED.to_string()))?;
-                Ok(rows)
+                decoded.insert(entry.uri, schema_id, &locals, &refs, batch.clone());
+                Ok(batch)
             }
         };
-        let sent = dispatch::fanout_with(self, units, true, self.open_intent(), body)
+        dispatch::fanout_with(self, units, true, self.open_intent(), body)
             .instrument(fanout_span)
-            .await?;
-        Ok(sent.into_iter().sum())
-    }
-
-    /// [`Self::token_match_columns_async`]'s batches, collected, for tests
-    /// that check them all at once.
-    #[cfg(test)]
-    pub(crate) async fn token_match_columns_collected(
-        &self,
-        column: &str,
-        query: &str,
-        mode: BoolMode,
-        names: &[&str],
-        filters: &[Expr],
-    ) -> Result<Vec<RecordBatch>, QueryError> {
-        let (out, mut batches) = channel::<DfResult<RecordBatch>>(1);
-        let collect = async move {
-            let mut collected = Vec::new();
-            while let Some(batch) = batches.recv().await {
-                collected.push(batch.map_err(QueryError::DataFusion)?);
-            }
-            Ok(collected)
-        };
-        let names = names.iter().map(|name| (*name).to_string()).collect();
-        let (sent, collected) = join(
-            self.token_match_columns_async(column, query, mode, names, filters, out),
-            collect,
-        )
-        .await;
-        sent?;
-        collected
+            .await
     }
 
     /// `scope` narrowed to the rows `query`'s terms match under `mode`: the
@@ -4301,20 +2877,19 @@ impl SupertableReader {
     /// bounds one (already free of tombstones) and has the superfile's
     /// tombstones taken out when it does not. The result is bounded, its
     /// sets free of tombstones, and holds only superfiles with a row left.
-    /// A blob-id set is turned into rows through its superfile's doc-id map.
     pub(crate) async fn match_scope(
         &self,
         column: &str,
         query: &str,
         mode: BoolMode,
-        scope: &RankScope,
+        scope: &CandidateScope,
     ) -> Result<CandidateScope, QueryError> {
-        let Some((units, kernel)) = self.match_kernel(column, query, mode, &[]).await? else {
+        let Some((units, kernel)) = self.match_kernel(column, query, mode).await? else {
             return Ok(CandidateScope::empty());
         };
         let admitted: HashSet<SuperfileUri> =
             scope.admitted_superfiles().map(|entry| entry.uri).collect();
-        let units: Vec<(Arc<SuperfileEntry>, (Uuid, Option<Admitted>))> = units
+        let units: Vec<(Arc<SuperfileEntry>, (Uuid, Option<Arc<RoaringBitmap>>))> = units
             .into_iter()
             .filter(|(entry, _)| admitted.contains(&entry.uri))
             .map(|(entry, suid)| {
@@ -4329,12 +2904,17 @@ impl SupertableReader {
                          entry: Arc<SuperfileEntry>,
                          cache: Option<Arc<SidecarCache>>,
                          now: Instant,
-                         (suid, within): (Uuid, Option<Admitted>)| {
+                         (suid, within): (Uuid, Option<Arc<RoaringBitmap>>)| {
             let kernel = Arc::clone(&kernel);
             async move {
-                let mut rows = row_bitmap(&kernel.docs(&r, suid).await?);
+                let mut rows: RoaringBitmap = kernel
+                    .docs(&r, suid)
+                    .await?
+                    .into_iter()
+                    .map(RowId::get)
+                    .collect();
                 match within {
-                    Some(within) => rows &= r.admitted_rows(&within).await?.as_ref(),
+                    Some(within) => rows &= within.as_ref(),
                     None => {
                         if let Some(cache) = cache.as_ref()
                             && let Some(deny) =
@@ -4364,15 +2944,12 @@ impl SupertableReader {
 
     /// What every unranked match walk starts from: the superfiles the
     /// query's terms can match (`None` when there are none) and the kernel
-    /// that finds the matching rows in any one of them. Superfiles whose
-    /// statistics cannot pass `filters` (a pushed-down `WHERE`) are dropped
-    /// in the same prune.
+    /// that finds the matching rows in any one of them.
     async fn match_kernel(
         &self,
         column: &str,
         query: &str,
         mode: BoolMode,
-        filters: &[Expr],
     ) -> Result<Option<(Vec<(Arc<SuperfileEntry>, Uuid)>, Arc<MatchKernel>)>, QueryError> {
         let phases = self.phase_spans();
         let select_span = trace::phase(phases, || {
@@ -4383,7 +2960,7 @@ impl SupertableReader {
             )
         });
         let (match_set, negatives, kept) = self
-            .parse_and_prune(column, query, mode, filters)
+            .parse_and_prune(column, query, mode)
             .instrument(select_span.clone())
             .await?;
         select_span.record("survivors", kept.len());
@@ -4391,20 +2968,20 @@ impl SupertableReader {
         if kept.is_empty() {
             return Ok(None);
         }
-        // Every term the kernel resolves, positive and negated, phrase
-        // members included: the index's locations for them let each
-        // superfile skip its dictionary.
-        let all_terms = located_terms(&match_set, &negatives);
-        // The match's and the filter's index lookups run side by side.
-        let (locations, row_filter) = join(
-            self.index_locations(column, &all_terms, &kept)
-                .instrument(trace::phase(phases, || {
-                    detail_span!("fts.term_index", terms = all_terms.len())
-                })),
-            RowFilter::new(self.manifest(), filters, &kept, self.op_stats.clone()),
-        )
-        .await;
-        let (locations, row_filter) = (locations?, row_filter?);
+        // Every plain term the kernel resolves, positive and negated: the
+        // index's locations for them let each superfile skip its dictionary.
+        let all_terms: Vec<&str> = match_set
+            .terms
+            .iter()
+            .chain(negatives.terms.iter())
+            .map(String::as_str)
+            .collect();
+        let locations = self
+            .index_locations(column, &all_terms, &kept)
+            .instrument(trace::phase(phases, || {
+                detail_span!("fts.term_index", terms = all_terms.len())
+            }))
+            .await?;
         let units: Vec<(Arc<SuperfileEntry>, Uuid)> = kept
             .into_iter()
             .map(|e| {
@@ -4423,9 +3000,7 @@ impl SupertableReader {
             negatives: negatives.terms,
             negative_phrases: negatives.phrases,
             locations,
-            row_filter,
             op_stats: self.op_stats.clone(),
-            budget: Arc::clone(&self.manifest().options.connection_memory_budget),
         };
         Ok(Some((units, Arc::new(kernel))))
     }
@@ -4522,7 +3097,7 @@ impl SupertableReader {
         query: &str,
         mode: BoolMode,
     ) -> Result<u64, QueryError> {
-        let (match_set, negatives, kept) = self.parse_and_prune(column, query, mode, &[]).await?;
+        let (match_set, negatives, kept) = self.parse_and_prune(column, query, mode).await?;
         if kept.is_empty() {
             return Ok(0);
         }
@@ -4538,7 +3113,12 @@ impl SupertableReader {
         let single_term = match_set.terms.len() == 1 && !match_set.has_phrases();
         let has_negatives = !negatives.is_empty();
         let phrase_involved = match_set.has_phrases() || !negatives.phrases.is_empty();
-        let all_terms = located_terms(&match_set, &negatives);
+        let all_terms: Vec<&str> = match_set
+            .terms
+            .iter()
+            .chain(negatives.terms.iter())
+            .map(String::as_str)
+            .collect();
         let locations = self.index_locations(column, &all_terms, &kept).await?;
         let column_field_id = self.manifest().field_id(column);
         let column_arc = Arc::new(column.to_owned());
@@ -4553,7 +3133,6 @@ impl SupertableReader {
         // on the first error. The per-superfile body returns this
         // superfile's match count; the totals are summed.
         let op_stats = self.op_stats.clone();
-        let budget = Arc::clone(&self.manifest().options.connection_memory_budget);
         let per_superfile = dispatch::fanout_with(
             self,
             units,
@@ -4561,7 +3140,6 @@ impl SupertableReader {
             self.open_intent(),
             move |r, entry, tombstone_cache, now, _params: ()| {
                 let op_stats = op_stats.clone();
-                let budget = Arc::clone(&budget);
                 let column_arc = Arc::clone(&column_arc);
                 let term_arc = Arc::clone(&term_arc);
                 let phrase_arc = Arc::clone(&phrase_arc);
@@ -4572,7 +3150,7 @@ impl SupertableReader {
                     // A file written before a rename labels the column as it was
                     // then, and its dictionary is keyed by that label; the id is
                     // what finds the column in either file.
-                    let column_arc = r.fts_column(column_field_id, &column_arc)?.to_owned();
+                    let column_arc = r.column_alias(column_field_id, &column_arc).to_owned();
 
                     let memo = memo_from_locations(&r, &locations, entry.superfile_id).await;
                     // Tombstone bitmap for this superfile (None = no deletes).
@@ -4594,19 +3172,10 @@ impl SupertableReader {
                     // negatives) or a tombstone. Negation *without* deletes
                     // takes the skip-based counting path below instead.
                     if tomb.is_some() {
-                        let neg_refs: Vec<&str> = neg_arc.iter().map(|s| s.as_str()).collect();
-                        let dict =
-                            walk_dict(phrase_involved, memo.as_deref(), &refs, &neg_refs, &budget);
                         let (docs, mut work) = match phrase_involved {
                             true => {
-                                r.atoms_match_ids_prefetched(
-                                    &column_arc,
-                                    &refs,
-                                    &phrase_arc,
-                                    match_mode,
-                                    memo.as_deref(),
-                                )
-                                .await?
+                                r.atoms_match_ids(&column_arc, &refs, &phrase_arc, match_mode)
+                                    .await?
                             }
                             false => {
                                 r.token_match_prefetched(
@@ -4614,12 +3183,12 @@ impl SupertableReader {
                                     &refs,
                                     match_mode,
                                     memo.as_deref(),
-                                    &dict,
                                 )
                                 .await?
                             }
                         };
                         let excluded: RoaringBitmap = if has_negatives {
+                            let neg_refs: Vec<&str> = neg_arc.iter().map(|s| s.as_str()).collect();
                             let (neg_docs, neg_work) = match neg_ph_arc.is_empty() {
                                 true => {
                                     r.token_match_prefetched(
@@ -4627,27 +3196,29 @@ impl SupertableReader {
                                         &neg_refs,
                                         BoolMode::Or,
                                         memo.as_deref(),
-                                        &dict,
                                     )
                                     .await?
                                 }
                                 false => {
-                                    r.atoms_match_ids_prefetched(
+                                    r.atoms_match_ids(
                                         &column_arc,
                                         &neg_refs,
                                         &neg_ph_arc,
                                         BoolMode::Or,
-                                        memo.as_deref(),
                                     )
                                     .await?
                                 }
                             };
                             work.merge(neg_work);
-                            row_bitmap(&neg_docs)
+                            neg_docs.into_iter().map(RowId::get).collect()
                         } else {
                             RoaringBitmap::new()
                         };
-                        work.add_to(op_stats.as_deref());
+                        if let Some(stats) = &op_stats {
+                            stats.add_fts_postings_bytes(work.postings_bytes);
+                            stats.add_planned_read_ranges(work.planned_ranges);
+                            stats.add_kernel_cpu_ns(work.kernel_cpu_ns);
+                        }
                         let n = docs
                             .iter()
                             .filter(|d| {
@@ -4665,30 +3236,21 @@ impl SupertableReader {
                         // never materialized. Covers term-only and phrase
                         // positives alike.
                         let neg_refs: Vec<&str> = neg_arc.iter().map(|s| s.as_str()).collect();
-                        r.atoms_match_count_prefetched(
+                        r.atoms_match_count(
                             &column_arc,
                             &refs,
                             &phrase_arc,
                             match_mode,
                             &neg_refs,
                             &neg_ph_arc,
-                            memo.as_deref(),
                         )
                         .await?
                     } else if single_term {
                         // A single token resolves O(1) from the stored df.
                         r.term_df(&column_arc, &term_arc[0]).await?
                     } else if phrase_involved {
-                        r.atoms_match_count_prefetched(
-                            &column_arc,
-                            &refs,
-                            &phrase_arc,
-                            match_mode,
-                            &[],
-                            &[],
-                            memo.as_deref(),
-                        )
-                        .await?
+                        r.atoms_match_count(&column_arc, &refs, &phrase_arc, match_mode, &[], &[])
+                            .await?
                     } else {
                         // Multi-token AND/OR tallies through the counting sink.
                         r.token_match_count_prefetched(
@@ -4699,7 +3261,11 @@ impl SupertableReader {
                         )
                         .await?
                     };
-                    work.add_to(op_stats.as_deref());
+                    if let Some(stats) = &op_stats {
+                        stats.add_fts_postings_bytes(work.postings_bytes);
+                        stats.add_planned_read_ranges(work.planned_ranges);
+                        stats.add_kernel_cpu_ns(work.kernel_cpu_ns);
+                    }
                     Ok(n)
                 }
             },
@@ -4714,17 +3280,12 @@ impl SupertableReader {
     /// **no scoring**. See [`crate::superfile::SuperfileReader::exact_match`]
     /// for the per-superfile two-pass (token-AND prune + raw verify).
     ///
-    /// Superfiles whose statistics cannot pass `filters` are not read, and
-    /// where the filters' indexes bound their rows, only those are verified.
-    ///
     /// `pub(crate)` async kernel; the public surface is the sync
     /// [`SupertableReader::exact_match`].
     pub(crate) async fn exact_match_async(
         &self,
         column: &str,
         value: &str,
-        filters: &[Expr],
-        order: Option<&Arc<MatchOrder>>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         let manifest = self.manifest();
         // `exact_match` prunes through the column's own term dictionary, so
@@ -4738,7 +3299,7 @@ impl SupertableReader {
         let term_strings: Vec<String> = tokenizer.tokenize(value).collect();
         // Tokens prune superfiles via the term bloom (AND); a token-less
         // value (e.g. punctuation only) can't prune, so keep all.
-        let mut leaves = if term_strings.is_empty() {
+        let leaves = if term_strings.is_empty() {
             Vec::new()
         } else {
             vec![PruneLeaf::TermPresence {
@@ -4747,11 +3308,6 @@ impl SupertableReader {
                 mode: BoolMode::And,
             }]
         };
-        leaves.extend(prune_leaves_for_filters(
-            manifest,
-            &manifest.scalar_schema(),
-            filters,
-        ));
         let phases = self.phase_spans();
         let select_span = trace::phase(phases, || {
             detail_span!(
@@ -4769,16 +3325,12 @@ impl SupertableReader {
             return Ok(Vec::new());
         }
         let token_refs: Vec<&str> = term_strings.iter().map(String::as_str).collect();
-        // The match's and the filter's index lookups run side by side.
-        let (locations, row_filter) = join(
-            self.index_locations(column, &token_refs, &kept)
-                .instrument(trace::phase(phases, || {
-                    detail_span!("fts.term_index", terms = token_refs.len())
-                })),
-            RowFilter::new(manifest, filters, &kept, self.op_stats.clone()),
-        )
-        .await;
-        let (locations, row_filter) = (locations?, row_filter?.map(Arc::new));
+        let locations = self
+            .index_locations(column, &token_refs, &kept)
+            .instrument(trace::phase(phases, || {
+                detail_span!("fts.term_index", terms = token_refs.len())
+            }))
+            .await?;
         let units: Vec<(Arc<SuperfileEntry>, ())> = kept.into_iter().map(|e| (e, ())).collect();
         let column_field_id = self.manifest().field_id(column);
         let column_arc = Arc::new(column.to_owned());
@@ -4787,18 +3339,15 @@ impl SupertableReader {
         let op_stats = self.op_stats.clone();
         let reader_pool = Arc::clone(&self.manifest().options.reader_pool);
         let budget = Arc::clone(&self.manifest().options.connection_memory_budget);
-        let walk = order.cloned();
         let body = move |r: Arc<SuperfileReader>,
                          entry: Arc<SuperfileEntry>,
                          tombstone_cache: Option<Arc<SidecarCache>>,
                          now: Instant,
                          _: ()| {
-            let walk = walk.clone();
             let column_arc = Arc::clone(&column_arc);
             let value_arc = Arc::clone(&value_arc);
             let tokens_arc = Arc::clone(&tokens_arc);
             let locations = Arc::clone(&locations);
-            let row_filter = row_filter.clone();
             let op_stats = op_stats.clone();
             let reader_pool = Arc::clone(&reader_pool);
             let budget = Arc::clone(&budget);
@@ -4806,45 +3355,28 @@ impl SupertableReader {
                 // A file written before a rename labels the column as it was
                 // then, and its dictionary is keyed by that label; the id is
                 // what finds the column in either file.
-                let column_arc = r.fts_column(column_field_id, &column_arc)?.to_owned();
+                let column_arc = r.column_alias(column_field_id, &column_arc).to_owned();
 
-                let mut candidates: Vec<u32> = if tokens_arc.is_empty() {
+                let candidates: Vec<u32> = if tokens_arc.is_empty() {
                     (0..r.n_docs() as u32).collect()
                 } else {
                     let memo = memo_from_locations(&r, &locations, entry.superfile_id).await;
                     let refs: Vec<&str> = tokens_arc.iter().map(String::as_str).collect();
                     let (docs, work) = r
-                        .exact_match_candidates(
-                            &column_arc,
-                            &refs,
-                            memo.as_deref(),
-                            &QueryDict::default(),
-                        )
+                        .token_match_prefetched(&column_arc, &refs, BoolMode::And, memo.as_deref())
                         .await?;
                     // The prune pass's posting walk. The verify pass's own
                     // decode is folded into `rows_materialized` below; its
                     // byte and range legs are deliberately unpriced — both
                     // take paths report no planned ranges by design, so the
                     // counter stays identical warm or cold.
-                    work.add_to(op_stats.as_deref());
+                    if let Some(stats) = &op_stats {
+                        stats.add_fts_postings_bytes(work.postings_bytes);
+                        stats.add_planned_read_ranges(work.planned_ranges);
+                        stats.add_kernel_cpu_ns(work.kernel_cpu_ns);
+                    }
                     docs.into_iter().map(RowId::get).collect()
                 };
-                if let Some(filter) = &row_filter
-                    && !candidates.is_empty()
-                {
-                    let hits = candidates.len() as u64;
-                    if let Some(rows) = filter.rows(&r, entry.superfile_id, hits, false).await? {
-                        candidates.retain(|d| rows.contains(*d));
-                    }
-                }
-                // Under an ORDER BY walk, a candidate whose key cannot place
-                // is dropped before its value is read: the sort key is a
-                // fixed-width column, the value a string.
-                if let Some(walk) = &walk
-                    && !candidates.is_empty()
-                {
-                    candidates = walk.prefilter(&r, candidates).await?;
-                }
                 if candidates.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -4922,8 +3454,7 @@ impl SupertableReader {
             }
         };
         let fanout_span = trace::phase(phases, || tiered_span!("fts.fanout", units = units.len()));
-        let per_unit = self
-            .match_fanout(units, body, order)
+        let per_unit = dispatch::fanout_with(self, units, true, self.open_intent(), body)
             .instrument(fanout_span)
             .await?;
         let mut hits: Vec<SuperfileHit> = per_unit.into_iter().flatten().collect();
@@ -5035,7 +3566,7 @@ impl SupertableReader {
                 .await?;
             return Ok((Vec::new(), count));
         }
-        self.bm25_scored_async(column, query, k, opts, None, None, true)
+        self.bm25_scored_async(column, query, k, opts, None, true)
             .await
     }
 
@@ -5091,26 +3622,23 @@ impl SupertableReader {
     /// hits are **unranked** (`score` is `0.0`).
     pub fn exact_match(&self, column: &str, value: &str) -> Result<Vec<SuperfileHit>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        self.block_on(self.exact_match_async(column, value, &[], None))
+        self.block_on(self.exact_match_async(column, value))
     }
 }
 
-/// One value per superfile, built by the first task to need it; the
-/// `OnceCell` coalesces concurrent tasks on the same file.
-type SuperfileCells<T> = Mutex<HashMap<Uuid, Arc<OnceCell<T>>>>;
+/// The cursors one superfile's doc-id slices share, keyed by superfile id
+/// and built by the first slice to need them; the `OnceCell` coalesces
+/// concurrent slices of a file.
+type SharedCursorSets = Arc<Mutex<HashMap<Uuid, SharedCursorCell>>>;
 
-/// The cursors one superfile's doc-id slices share.
-type SharedCursorSets = Arc<SuperfileCells<Arc<OrCursorSet>>>;
+/// One superfile's slot in [`SharedCursorSets`].
+type SharedCursorCell = Arc<OnceCell<Arc<OrCursorSet>>>;
 
-/// The candidate norms one superfile's doc-id slices share; `None` where
-/// the superfile scores with its own.
-type SharedCandidateNorms = Arc<SuperfileCells<Option<Arc<ColumnNorms>>>>;
-
-/// Superfile `suid`'s slot in `cells`, made empty by the first task to
-/// ask; the task then builds or awaits the value through it.
-fn cell_for<T>(cells: &SuperfileCells<T>, suid: Uuid) -> Arc<OnceCell<T>> {
-    let mut cells = cells.lock().expect("superfile cell map lock poisoned");
-    Arc::clone(cells.entry(suid).or_default())
+/// Superfile `suid`'s slot in `sets`, made empty by the first slice to
+/// ask; the slice then builds or awaits the set through it.
+fn cursor_cell(sets: &SharedCursorSets, suid: Uuid) -> SharedCursorCell {
+    let mut sets = sets.lock().expect("cursor-set map lock poisoned");
+    Arc::clone(sets.entry(suid).or_default())
 }
 
 /// One unit of per-superfile search work scheduled into the reader
@@ -5130,28 +3658,6 @@ struct WorkUnit {
 /// the scales we benchmark (1.25M docs/superfile after 10M × cpus/2
 /// row-shard) are well above this floor.
 const SUBRANGE_MIN_DOCS: u32 = 50_000;
-
-/// How many times a checked unit grows the rows it scores after a round in
-/// which fewer than `k` of them passed the check.
-const CHECKED_UNIT_GROWTH: usize = 4;
-
-/// The most rows a checked unit scores in one round, unless `k` is more:
-/// the growth stops here, so the collector stays bounded, and a unit still
-/// short after a round this size checks the rest of its rows at once. The
-/// same bound as one chunk of the check itself; small in tests, so they
-/// reach that check.
-#[cfg(not(test))]
-const CHECKED_UNIT_MAX_ROWS: usize = super::exec::common::EXACT_SCOPE_TAKE_ROWS;
-#[cfg(test)]
-const CHECKED_UNIT_MAX_ROWS: usize = 64;
-
-/// The rows a checked unit scores in the round after one that scored
-/// `want` and found fewer than `k` passing: [`CHECKED_UNIT_GROWTH`] times
-/// more, up to [`CHECKED_UNIT_MAX_ROWS`] or `k` if that is more.
-fn next_checked_want(want: usize, k: usize) -> usize {
-    want.saturating_mul(CHECKED_UNIT_GROWTH)
-        .min(CHECKED_UNIT_MAX_ROWS.max(k))
-}
 
 /// Unwrap FTS hits out of row space for the shared per-superfile hit
 /// shape.
@@ -5368,7 +3874,7 @@ async fn narrow_ties_by_id(
 /// single-segment engine's docid-ordered ties, independent of layout or
 /// completion order. `_id`s are resolved up front here — cheap because the
 /// shared floor caps the candidate set near k.
-pub(crate) async fn select_top_k_stable(
+async fn select_top_k_stable(
     tr: &SupertableReader,
     per_unit: Vec<Vec<SuperfileHit>>,
     k: usize,
@@ -5467,7 +3973,7 @@ impl Supertable {
     /// # let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::LargeUtf8, false)]));
     /// # let posts = db.create_table("posts", schema.clone(), IndexSpec::new().fts("body"))?;
     /// # posts.append(&RecordBatch::try_new(
-    /// #     schema, vec![Arc::new(LargeStringArray::from(vec!["the quick brown fox"]))])?, None)?;
+    /// #     schema, vec![Arc::new(LargeStringArray::from(vec!["the quick brown fox"]))])?)?;
     /// // Bare call → `_id` + `score`, no scalar decode:
     /// let hits = posts.bm25_search("body", "fox", 10, Bm25SearchOptions::new(), None)?;
     /// assert_eq!(hits[0].num_columns(), 2);
@@ -5662,7 +4168,7 @@ impl Supertable {
     /// # posts.append(&RecordBatch::try_new(
     /// #     schema,
     /// #     vec![Arc::new(LargeStringArray::from(vec!["the quick brown fox", "a lazy dog"]))],
-    /// # )?, None)?;
+    /// # )?)?;
     /// let n = posts.count("body", "fox", BoolMode::Or)?;
     /// assert_eq!(n, 1);
     /// // `+must` defines the count; bare terms are scoring-only:
@@ -5704,82 +4210,11 @@ impl Supertable {
     }
 }
 
-/// Bytes charged for one term held as a map key or a list entry: its own
-/// bytes, the `Vec` that owns them, its count, and the map slot around them.
-fn term_entry_bytes(term_len: usize) -> usize {
-    term_len + size_of::<Vec<u8>>() + size_of::<u64>() + TERM_SLOT_OVERHEAD
-}
-
-/// A hash map slot's share beyond its pair: the control byte and the empty
-/// slots its load factor keeps, rounded up.
-const TERM_SLOT_OVERHEAD: usize = 16;
-
-/// Bytes [`TermCounts`] charges the budget at once, so many small terms do
-/// not each make their own charge.
-const TERM_COUNTS_CHARGE: usize = 64 << 10;
-
-/// Each term of a column with its document count. Its bytes are charged to
-/// the connection memory budget as it grows, and released when it is
-/// dropped.
-#[derive(Debug)]
-pub(crate) struct TermCounts {
-    counts: HashMap<Vec<u8>, u64>,
-    /// Bytes the map holds by [`term_entry_bytes`]; the reservation stays at
-    /// or above it.
-    held: usize,
-    reservation: Reservation,
-}
-
-impl TermCounts {
-    /// An empty map, or `None` when the budget has no room left at all.
-    fn new(budget: &Arc<ConnectionMemoryBudget>) -> Option<Self> {
-        Some(Self {
-            counts: HashMap::new(),
-            held: 0,
-            reservation: budget.try_reserve(0).ok()?,
-        })
-    }
-
-    /// Add `n` documents to `term`. `false` when a new term does not fit the
-    /// budget; the map is then left without it.
-    fn add(&mut self, term: &[u8], n: u64) -> bool {
-        if let Some(count) = self.counts.get_mut(term) {
-            *count += n;
-            return true;
-        }
-        let bytes = term_entry_bytes(term.len());
-        let short = (self.held + bytes).saturating_sub(self.reservation.size());
-        let fits = short == 0
-            || self
-                .reservation
-                .try_grow(short.max(TERM_COUNTS_CHARGE))
-                .is_ok()
-            || self.reservation.try_grow(short).is_ok();
-        if !fits {
-            return false;
-        }
-        self.held += bytes;
-        self.counts.insert(term.to_vec(), n);
-        true
-    }
-
-    /// The count of `term`, to adjust in place.
-    pub(crate) fn get_mut(&mut self, term: &[u8]) -> Option<&mut u64> {
-        self.counts.get_mut(term)
-    }
-
-    /// The terms and their counts.
-    pub(crate) fn counts(&self) -> &HashMap<Vec<u8>, u64> {
-        &self.counts
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeSet, HashMap, HashSet},
+        collections::{HashMap, HashSet},
         future::Future,
-        iter::once,
         ops::Range,
         sync::{
             Arc,
@@ -5788,94 +4223,7 @@ mod tests {
         time::Instant,
     };
 
-    use super::{APPROXIMATE_BUDGET_NS, ApproximateCut, UNMEASURED_OPEN_COST_NS, approximate_cut};
     use crate::supertable::manifest::ScalarStats;
-
-    /// The tolerance an over-budget query takes in the cuts below.
-    const TOLERANCE: f32 = 0.05;
-
-    /// Within the budget every superfile opens; past it, first those over
-    /// the tolerance, then as many as fit, and the gap bounds what is left.
-    #[test]
-    fn an_over_budget_query_keeps_what_can_matter_most() {
-        let per_open = APPROXIMATE_BUDGET_NS / 4;
-        // Four fit: every one opens, exactly.
-        let few = [3.0, 2.5, 2.0, 1.5];
-        assert_eq!(
-            approximate_cut(&few, 1.0, per_open, TOLERANCE),
-            ApproximateCut {
-                keep: 4,
-                gap_ppm: 0
-            }
-        );
-        // Bounds at or under the threshold never count against the budget.
-        let tied = [3.0, 2.0, 1.5, 1.2, 1.0, 1.0, 0.5];
-        assert_eq!(approximate_cut(&tied, 1.0, per_open, TOLERANCE).keep, 7);
-        // Six in play: the tolerance leaves those within 5% of the
-        // threshold, and the gap is the largest of them.
-        let near = [3.0, 2.0, 1.5, 1.2, 1.04, 1.02];
-        let cut = approximate_cut(&near, 1.0, per_open, TOLERANCE);
-        assert_eq!(cut.keep, 4);
-        assert!((cut.gap_ppm as f32 - 40_000.0).abs() < 2.0, "{cut:?}");
-        // Still past it: the four best open, the gap is the fifth's bound.
-        let many = [5.0, 4.0, 3.0, 2.5, 2.0, 1.5];
-        let cut = approximate_cut(&many, 1.0, per_open, TOLERANCE);
-        assert_eq!(cut.keep, 4);
-        assert_eq!(cut.gap_ppm, 1_000_000);
-        // Unmeasured opens are priced as cold reads.
-        let wide: Vec<f32> = (0..2000).map(|i| 3.0 - i as f32 * 1e-3).collect();
-        let fit = (APPROXIMATE_BUDGET_NS / UNMEASURED_OPEN_COST_NS) as usize;
-        assert_eq!(approximate_cut(&wide, 1.0, 0, TOLERANCE).keep, fit);
-    }
-
-    /// A query that did not accept an approximate answer, or one with no
-    /// threshold to bound the gap by, opens every superfile however far
-    /// past the budget its opens run.
-    #[test]
-    fn an_exact_or_unbounded_query_is_never_cut() {
-        let per_open = APPROXIMATE_BUDGET_NS / 4;
-        let many = [5.0, 4.0, 3.0, 2.5, 2.0, 1.5];
-        let exact = ApproximateCut {
-            keep: many.len(),
-            gap_ppm: 0,
-        };
-        for tolerance in [0.0, -1.0, f32::NAN] {
-            assert_eq!(approximate_cut(&many, 1.0, per_open, tolerance), exact);
-        }
-        assert_eq!(
-            approximate_cut(&many, f32::NEG_INFINITY, per_open, TOLERANCE),
-            exact
-        );
-    }
-
-    #[test]
-    fn match_walks_keep_the_dictionary_only_when_both_read_it() {
-        // A match with a positive and a negated walk, and a memo that answers some terms.
-        //  - both walks read the dictionary: it is kept;
-        //  - no negated term, a phrase, or a memo answering either walk: nothing is kept.
-        // This test pins a kept copy only where it saves a read.
-        let budget = ConnectionMemoryBudget::with_room();
-        let memo = FetchedTermMemo::from_slots([(Box::from("known"), None)]);
-        let keeps =
-            |phrase: bool, memo: Option<&FetchedTermMemo>, positive: &[&str], negated: &[&str]| {
-                walk_dict(phrase, memo, positive, negated, &budget).keeps()
-            };
-        assert!(keeps(false, None, &["rust"], &["java"]));
-        assert!(keeps(false, Some(&memo), &["rust"], &["java"]));
-        assert!(!keeps(false, None, &["rust"], &[]), "no negated walk");
-        assert!(
-            !keeps(true, None, &["rust"], &["java"]),
-            "a phrase walk reads its own"
-        );
-        assert!(
-            !keeps(false, Some(&memo), &["known"], &["java"]),
-            "memo answers positives"
-        );
-        assert!(
-            !keeps(false, Some(&memo), &["rust"], &["known"]),
-            "memo answers negatives"
-        );
-    }
 
     /// A phrase's members are conjunctive, so a quoted phrase on its own
     /// prunes on all of them.
@@ -6110,42 +4458,6 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_floor_keeps_ties_at_a_floor_raised_after_the_tie_check() {
-        let shared = SharedTopK::new(1);
-        shared.merge(50, [1.0]);
-        let tied = shared.floor();
-        assert!(shared.tie_skippable(tied, 100));
-        assert!(
-            shared.strict_floor(tied) > tied,
-            "a tie at the checked floor loses"
-        );
-        // A unit at id 200 raises the floor before the one at 100 scores.
-        shared.merge(200, [2.0]);
-        assert_eq!(
-            shared.strict_floor(tied),
-            2.0,
-            "id 100 wins a tie at the raised floor, so a score of 2 is kept"
-        );
-    }
-
-    #[test]
-    fn a_checked_unit_grows_its_rounds_up_to_a_bounded_batch() {
-        let k = 10;
-        assert_eq!(next_checked_want(k, k), k * CHECKED_UNIT_GROWTH);
-        let mut want = k;
-        for _ in 0..64 {
-            want = next_checked_want(want, k);
-        }
-        assert_eq!(want, CHECKED_UNIT_MAX_ROWS, "the growth stops at the batch");
-        let large = CHECKED_UNIT_MAX_ROWS * 2;
-        assert_eq!(
-            next_checked_want(large, large),
-            large,
-            "a k past the batch is still asked for whole"
-        );
-    }
-
-    #[test]
     fn a_tolerance_raises_the_bar() {
         let floor = 100.0f32;
         assert!(
@@ -6203,7 +4515,7 @@ mod tests {
         );
     }
 
-    use arrow_array::{ArrayRef, Decimal128Array, LargeStringArray, RecordBatch};
+    use arrow_array::{Decimal128Array, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -6214,25 +4526,19 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        BoolMode, CHECKED_UNIT_GROWTH, CHECKED_UNIT_MAX_ROWS, FEW_NORMS_MAX_DOCS, FanOut,
-        FuzzyWeights, LocatedTerms, SharedTopK, SuperfileHit, SupertableReader, build_work_units,
-        ceilings_at_table_avgdl, fanout_for, next_checked_want, walk_dict,
+        BoolMode, FanOut, LocatedTerms, SharedTopK, SuperfileHit, SupertableReader,
+        build_work_units, ceilings_at_table_avgdl, fanout_for,
     };
     use crate::{
-        Analyzer,
         config::{CompactionSettings, OptimizeOptions},
-        memory::ConnectionMemoryBudget,
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         superfile::{
             SuperfileReader,
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             fts::{
                 bm25,
-                fuzzy_term::MAX_EXPANSIONS,
                 posting::BLOCK_LEN,
-                reader::{
-                    Bm25SearchOptions, ColumnLengthStats, FetchedTermMemo, top_k_initial_capacity,
-                },
+                reader::{Bm25SearchOptions, ColumnLengthStats, top_k_initial_capacity},
             },
             vector::layout::VectorLayout,
         },
@@ -6921,84 +5227,6 @@ mod tests {
         assert_eq!(top_k_scored(&st, "zeta", 1), every[..1]);
     }
 
-    /// The `k` of the tie tests: the strong commit's three matches fill it,
-    /// the last at the score [`STRONG_TIED`] and [`BULK_TIED`] share.
-    const TIE_K: usize = 3;
-    /// The strong commit's best `alpha` match, above every bulk match, so
-    /// that commit opens first.
-    const STRONG_BEST: &str = "alpha alpha alpha";
-    /// The strong commit's two other matches: the floor once it is merged.
-    const STRONG_TIED: &str = "alpha beta";
-    /// The bulk commit's best match: above the floor, below [`STRONG_BEST`],
-    /// so the bulk superfile still opens.
-    const BULK_BEST: &str = "alpha alpha gamma";
-    /// The bulk commit's other matches, scoring exactly [`STRONG_TIED`]'s.
-    const BULK_TIED: &str = "alpha gamma";
-
-    /// Ranks `alpha` at [`TIE_K`] over a strong commit and a bulk one with
-    /// more than [`FEW_NORMS_MAX_DOCS`] matches, in the order `bulk_first`
-    /// says, one superfile open at a time. Returns the ranked titles and
-    /// whether the bulk superfile read its whole length array.
-    fn rank_beside_a_bulk_superfile(bulk_first: bool) -> (Vec<String>, bool) {
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let strong = [STRONG_BEST, STRONG_TIED, STRONG_TIED];
-        let mut bulk = vec![BULK_TIED; FEW_NORMS_MAX_DOCS + 1];
-        bulk.push(BULK_BEST);
-        match bulk_first {
-            true => commit_each(&storage, &[&bulk, &strong]),
-            false => commit_each(&storage, &[&strong, &bulk]),
-        }
-        let st = Supertable::open(
-            eager_options(&storage)
-                .with_bound_ordered_open_window(SEQUENTIAL_OPENS)
-                .with_term_tier_entries_per_term(0),
-        )
-        .expect("open");
-        let titles = top_k_scored(&st, "alpha", TIE_K)
-            .into_iter()
-            .map(|(title, _)| title)
-            .collect();
-        let reader = st.reader().expect("reader");
-        let entry = reader
-            .manifest()
-            .get_all_superfiles()
-            .iter()
-            .find(|e| e.n_docs as usize == bulk.len())
-            .cloned()
-            .expect("the bulk superfile");
-        let superfile = reader.open_superfile(&entry).expect("open superfile");
-        assert!(
-            superfile.parquet_bytes().is_none(),
-            "the bulk superfile is read from storage"
-        );
-        let loaded = superfile.fts().expect("fts index").norms_loaded("title");
-        (titles, loaded)
-    }
-
-    /// A lone term whose `k` scores are held at the floor by lower `_id`s
-    /// scores the superfile past them from its candidates' length buckets:
-    /// its ties lose, so only its documents above the floor can enter, and
-    /// it reads no whole length array though its term has more postings
-    /// than `few_norms` covers.
-    #[test]
-    fn a_lone_term_whose_ties_lose_reads_no_length_array() {
-        let (titles, loaded) = rank_beside_a_bulk_superfile(false);
-        assert_eq!(titles, [STRONG_BEST, BULK_BEST, STRONG_TIED]);
-        assert!(!loaded, "the bulk superfile read its whole length array");
-    }
-
-    /// The same superfiles with the bulk one first: its ties win, so its
-    /// tied document takes the last place, and scoring every tie reads its
-    /// whole length array.
-    #[test]
-    fn a_lone_term_whose_ties_win_keeps_its_tied_row() {
-        let (titles, loaded) = rank_beside_a_bulk_superfile(true);
-        assert_eq!(titles, [STRONG_BEST, BULK_BEST, BULK_TIED]);
-        assert!(loaded, "the bulk superfile scores every tie from its array");
-    }
-
     /// Largest allowed gap between an engine score and the brute-force
     /// reference's.
     const MIXED_SCORE_TOLERANCE: f32 = 1e-3;
@@ -7298,117 +5526,6 @@ mod tests {
         assert_eq!(by_location(prefix), by_location(expansion));
     }
 
-    /// A fuzzy term keeps Lucene's top terms over the whole table, from the
-    /// term index where it covers the superfiles and from their dictionaries
-    /// where it does not. The corpus holds the target, more one-edit variants
-    /// than the cap, spread over three superfiles (each variant in one only),
-    /// and words further away. Every variant ties on its boost, so the kept
-    /// terms are the target and the lowest variants in byte order, whichever
-    /// superfile holds them; ranked search and unranked `token_match` both
-    /// match exactly those rows, on either path.
-    /// Idf of the fuzzy-weight test's expansions: unequal, so the blend's
-    /// choice shows.
-    const NEAR_IDF: f32 = 1.0;
-    const FAR_IDF: f32 = 3.0;
-    /// Boost of the farther expansion in the fuzzy-weight test.
-    const FAR_BOOST: f32 = 0.5;
-    /// Times the fuzzy-weight test's query names the nearer expansion itself.
-    const NEAR_NAMED: usize = 2;
-
-    /// A fuzzy term's expansions share the smallest idf among them (the
-    /// largest document count, as Lucene's blended rewrite takes it), each
-    /// times its boost; a term the query also names on its own keeps its idf
-    /// for each naming and adds the fuzzy weight once over them all.
-    #[test]
-    fn fuzzy_weights_blend_at_the_smallest_idf_and_add_the_word_once() {
-        let idf: HashMap<String, f32> = [("near", NEAR_IDF), ("far", FAR_IDF)]
-            .into_iter()
-            .map(|(t, w)| (t.to_owned(), w))
-            .collect();
-        let groups = vec![vec![
-            ("near".to_owned(), 1.0),
-            ("far".to_owned(), FAR_BOOST),
-        ]];
-        let alone = FuzzyWeights {
-            groups: groups.clone(),
-            plain: HashMap::new(),
-        }
-        .reweigh(idf.clone());
-        assert_eq!(alone["near"], NEAR_IDF);
-        assert_eq!(alone["far"], NEAR_IDF * FAR_BOOST);
-        let named = FuzzyWeights {
-            groups,
-            plain: [("near".to_owned(), NEAR_NAMED)].into_iter().collect(),
-        }
-        .reweigh(idf);
-        // The kernels score the named term NEAR_NAMED times this weight.
-        assert_eq!(
-            named["near"] * NEAR_NAMED as f32,
-            NEAR_NAMED as f32 * NEAR_IDF + NEAR_IDF
-        );
-        assert_eq!(named["far"], NEAR_IDF * FAR_BOOST);
-    }
-
-    #[test]
-    fn a_fuzzy_term_keeps_the_table_wide_top_terms_on_either_path() {
-        let target = "abcde";
-        let mut variants: Vec<String> = Vec::new();
-        for at in 0..target.len() {
-            for c in 'a'..='z' {
-                let mut chars: Vec<char> = target.chars().collect();
-                if chars[at] != c {
-                    chars[at] = c;
-                    variants.push(chars.into_iter().collect());
-                }
-            }
-        }
-        assert!(variants.len() > MAX_EXPANSIONS);
-        // Spread over the files so the lowest variants are not in one file.
-        let mut files: Vec<Vec<String>> = vec![
-            vec![target.to_owned(), "azzze".to_owned()],
-            Vec::new(),
-            Vec::new(),
-        ];
-        for (i, v) in variants.iter().rev().enumerate() {
-            files[i % 3].push(v.clone());
-        }
-        let commits: Vec<Vec<&str>> = files
-            .iter()
-            .map(|f| f.iter().map(String::as_str).collect())
-            .collect();
-        let commit_refs: Vec<&[&str]> = commits.iter().map(Vec::as_slice).collect();
-        let mut sorted = variants.clone();
-        sorted.sort();
-        let expected: BTreeSet<String> = once(target.to_owned())
-            .chain(sorted.into_iter().take(MAX_EXPANSIONS - 1))
-            .collect();
-
-        let memory = Supertable::create(options_one_superfile_per_commit()).expect("create");
-        let mut w = memory.writer().expect("writer");
-        for titles in &commit_refs {
-            w.append(&build_batch(0, titles)).expect("append");
-            w.commit().expect("commit");
-        }
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        commit_each(&storage, &commit_refs);
-        let indexed = Supertable::open(eager_options(&storage)).expect("open");
-
-        for (label, st) in [("dictionaries", &memory), ("term index", &indexed)] {
-            let ranked: BTreeSet<String> = all_scored(st, "abcde~1")
-                .into_iter()
-                .map(|(t, _)| t)
-                .collect();
-            assert_eq!(ranked, expected, "ranked, {label}");
-            let reader = st.reader().expect("reader");
-            let matched = reader
-                .token_match("title", "abcde~1", BoolMode::Or)
-                .expect("token_match");
-            assert_eq!(matched.len(), expected.len(), "unranked, {label}");
-        }
-    }
-
     /// Score slack between the ranked and the exact-count paths: the
     /// kernels add a doc's term scores in different orders.
     const SUM_ORDER_EPS: f32 = 1e-4;
@@ -7669,42 +5786,6 @@ mod tests {
                 "the deleted row is not a hit"
             );
         }
-    }
-
-    /// A delete committed while a ranked query is between its plan and its
-    /// reads, the plan having seen no deleted rows, leaves the query
-    /// answering rather than failing on the row count it did not gather.
-    #[test]
-    fn a_delete_committed_mid_query_does_not_fail_it() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let st = Supertable::create(options_one_superfile_per_commit().with_storage(storage))
-            .expect("create");
-        st.append(&build_batch(0, &["alpha one", "alpha two", "alpha three"]))
-            .expect("append");
-        let (planned, read) = st
-            .inner()
-            .arm_pause(crate::supertable::handle::PausePoint::FtsAfterPlan);
-        let query = {
-            let reader = st.reader().expect("reader");
-            std::thread::spawn(move || {
-                reader.bm25_hits("title", "alpha", K_EVERY_MATCH, Bm25SearchOptions::new())
-            })
-        };
-        planned.recv().expect("the query planned");
-        st.delete(col("title").eq(lit("alpha two")))
-            .expect("delete");
-        read.notify_one();
-        let hits = query
-            .join()
-            .expect("join the query")
-            .expect("the query answers");
-        assert_eq!(hits.len(), 2, "the live rows are the hits");
-        assert!(
-            hits.iter().all(|h| h.local_doc_id != 1),
-            "the deleted row is not a hit"
-        );
     }
 
     /// Like [`options_one_superfile_per_commit`] but with the `title`
@@ -8132,22 +6213,6 @@ mod tests {
             !msg.contains("DataFusion") && !msg.contains("Execution error"),
             "must not leak query-engine internals: {msg}"
         );
-
-        // A near miss names the column it was likely meant to be.
-        let near = r
-            .bm25_search(
-                "title",
-                "rust",
-                5,
-                Bm25SearchOptions::new().with_mode(BoolMode::Or),
-                Some(&["titel"]),
-            )
-            .expect_err("a misspelt projection column must error")
-            .to_string();
-        assert!(
-            near.contains("did you mean \"title\"?"),
-            "suggests the column: {near}"
-        );
     }
 
     #[test]
@@ -8385,59 +6450,6 @@ mod tests {
         let r = st.reader().expect("reader");
         let hits = r.bm25_search_prefix("title", "RUST", 5).expect("query");
         assert_eq!(hits.len(), 1);
-    }
-
-    /// An empty prefix finds the `''` values of a keyword column in a part
-    /// that holds no other value, with and without a term index. The empty
-    /// string is a real term there, but the part's term range reads as
-    /// empty, so the part-level prune must not drop the part for that.
-    #[test]
-    fn empty_prefix_keeps_a_part_whose_keyword_values_are_all_empty() {
-        for term_index in [true, false] {
-            let dir = TempDir::new().expect("tempdir");
-            let storage: Arc<dyn StorageProvider> =
-                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
-            let schema = Arc::new(Schema::new(vec![Field::new(
-                "tag",
-                DataType::LargeUtf8,
-                true,
-            )]));
-            // A one-byte part threshold puts each commit in a part of its
-            // own, and opening with no eager load leaves the parts unloaded,
-            // so a query chooses parts by their summaries.
-            let options = || {
-                SupertableOptions::new(
-                    Arc::clone(&schema),
-                    vec![FtsConfig::new("tag").analyzer(Analyzer::Keyword)],
-                    vec![],
-                )
-                .expect("options")
-                .with_storage(Arc::clone(&storage))
-                .with_part_size_threshold_bytes(1)
-                .with_eager_load_threshold(0)
-                .with_term_index(term_index)
-            };
-            let table = Supertable::create(options()).expect("create");
-            for values in [vec![Some("a"), None], vec![Some(""), Some(""), None]] {
-                let column: ArrayRef = Arc::new(LargeStringArray::from(values));
-                let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("batch");
-                let mut w = table.writer().expect("writer");
-                w.append(&batch).expect("append");
-                w.commit().expect("commit");
-            }
-            drop(table);
-            let table = Supertable::open(options()).expect("open");
-            let hits = table
-                .reader()
-                .expect("reader")
-                .bm25_search_prefix("tag", "", 10)
-                .expect("prefix");
-            assert_eq!(
-                hits.len(),
-                3,
-                "`a` and both `''` rows, term index {term_index}"
-            );
-        }
     }
 
     #[test]

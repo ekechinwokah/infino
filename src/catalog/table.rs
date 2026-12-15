@@ -20,9 +20,8 @@ use datafusion::prelude::Expr;
 use serde_json::Value;
 
 use crate::{
-    Bm25FieldsOptions, Bm25SearchOptions, BoolMode, FieldClause, GcError, GcReport,
-    IdempotencyToken, InfinoError, MutationStats, OptimizeError, OptimizeOptions, ReindexError,
-    ReindexOptions, TokenStatus, VectorFilter,
+    Bm25SearchOptions, BoolMode, GcError, GcReport, InfinoError, MutationStats, OptimizeError,
+    OptimizeOptions, ReindexError, ReindexOptions, VectorFilter,
     catalog::ensure_expr_within_connective_cap,
     superfile::VectorSearchOptions,
     supertable::{
@@ -31,7 +30,6 @@ use crate::{
         hydrate::hydrate_from_reader,
         reindex::{PlannedRepair, ReindexReport, StalenessReport},
         schema::{TableSchema, change::SchemaPatch},
-        writer::StagedAppend,
     },
 };
 
@@ -41,39 +39,10 @@ use crate::{
 /// the stable API (which is the inherent methods on [`Supertable`]).
 pub(crate) trait Table: Send + Sync {
     fn schema(&self) -> SchemaRef;
-    fn append(
-        &self,
-        batch: &RecordBatch,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError>;
-    fn append_named(
-        &self,
-        batch: &RecordBatch,
-        source_name: &str,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError>;
-    fn stage(&self, batch: &RecordBatch) -> Result<StagedAppend, InfinoError>;
-    fn commit_staged(
-        &self,
-        staged: &[StagedAppend],
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError>;
-    fn append_rows(
-        &self,
-        rows: &[Value],
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError>;
-    fn append_rows_named(
-        &self,
-        rows: &[Value],
-        source_name: &str,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError>;
-    fn idempotency_token_status(
-        &self,
-        token: IdempotencyToken<'_>,
-        since_ms: u64,
-    ) -> Result<TokenStatus, InfinoError>;
+    fn append(&self, batch: &RecordBatch) -> Result<(), InfinoError>;
+    fn append_named(&self, batch: &RecordBatch, source_name: &str) -> Result<(), InfinoError>;
+    fn append_rows(&self, rows: &[Value]) -> Result<(), InfinoError>;
+    fn append_rows_named(&self, rows: &[Value], source_name: &str) -> Result<(), InfinoError>;
     fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError>;
     fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError>;
     fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError>;
@@ -83,13 +52,6 @@ pub(crate) trait Table: Send + Sync {
         query: &str,
         k: usize,
         opts: Bm25SearchOptions,
-        projection: Option<&[&str]>,
-    ) -> Result<Vec<RecordBatch>, InfinoError>;
-    fn bm25_search_fields(
-        &self,
-        clauses: &[FieldClause],
-        k: usize,
-        opts: &Bm25FieldsOptions,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError>;
     fn token_match(
@@ -169,52 +131,17 @@ impl Table for SupertableHandle {
     fn schema(&self) -> SchemaRef {
         SupertableHandle::schema(self)
     }
-    fn append(
-        &self,
-        batch: &RecordBatch,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        SupertableHandle::append_idempotent(self, batch, None, idempotency_token)
+    fn append(&self, batch: &RecordBatch) -> Result<(), InfinoError> {
+        SupertableHandle::append(self, batch)
     }
-    fn append_named(
-        &self,
-        batch: &RecordBatch,
-        source_name: &str,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        SupertableHandle::append_idempotent(self, batch, Some(source_name), idempotency_token)
+    fn append_named(&self, batch: &RecordBatch, source_name: &str) -> Result<(), InfinoError> {
+        SupertableHandle::append_named(self, batch, source_name)
     }
-    fn stage(&self, batch: &RecordBatch) -> Result<StagedAppend, InfinoError> {
-        SupertableHandle::stage(self, batch)
+    fn append_rows(&self, rows: &[Value]) -> Result<(), InfinoError> {
+        SupertableHandle::append_rows(self, rows)
     }
-    fn commit_staged(
-        &self,
-        staged: &[StagedAppend],
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        SupertableHandle::commit_staged_idempotent(self, staged, idempotency_token)
-    }
-    fn append_rows(
-        &self,
-        rows: &[Value],
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        SupertableHandle::append_rows_idempotent(self, rows, None, idempotency_token)
-    }
-    fn append_rows_named(
-        &self,
-        rows: &[Value],
-        source_name: &str,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        SupertableHandle::append_rows_idempotent(self, rows, Some(source_name), idempotency_token)
-    }
-    fn idempotency_token_status(
-        &self,
-        token: IdempotencyToken<'_>,
-        since_ms: u64,
-    ) -> Result<TokenStatus, InfinoError> {
-        SupertableHandle::idempotency_token_status(self, token, since_ms)
+    fn append_rows_named(&self, rows: &[Value], source_name: &str) -> Result<(), InfinoError> {
+        SupertableHandle::append_rows_named(self, rows, source_name)
     }
     fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError> {
         SupertableHandle::update(self, predicate, batch)
@@ -234,15 +161,6 @@ impl Table for SupertableHandle {
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
         SupertableHandle::bm25_search(self, column, query, k, opts, projection)
-    }
-    fn bm25_search_fields(
-        &self,
-        clauses: &[FieldClause],
-        k: usize,
-        opts: &Bm25FieldsOptions,
-        projection: Option<&[&str]>,
-    ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::bm25_search_fields(self, clauses, k, opts, projection)
     }
     fn token_match(
         &self,
@@ -388,111 +306,8 @@ impl Supertable {
     }
 
     /// Append a batch of rows.
-    ///
-    /// With an `idempotency_token`, the commit records the token with the
-    /// rows, and a call whose token the table already records publishes
-    /// nothing and returns `Ok`: a caller that retries after an error, or
-    /// resumes after a crash, with the same token applies the rows once.
-    /// [`Self::idempotency_token_status`] tells a resuming caller whether
-    /// a token committed. A batch with no rows records none.
-    ///
-    /// A token names one exact write. A call reusing a held token with a
-    /// different number of rows is refused with
-    /// [`InfinoError::AlreadyExists`] and commits nothing.
-    ///
-    /// A table keeps a token for its retention: the token retention of the
-    /// latest commit that recorded one, seven days by default. It also
-    /// keeps at most the newest 10,000 key tokens, so under heavy keyed
-    /// traffic the cap, not the retention, bounds how long a key is kept: at
-    /// 100 keyed appends a second a key lasts about 100 seconds. A writer
-    /// that commits often should use a sequence token, which keeps one entry
-    /// per writer.
-    ///
-    /// Readers of a table that has recorded a token must be at least this
-    /// engine version: the manifest list carrying tokens is written at a
-    /// format version an older reader refuses, until every token has expired
-    /// and a later commit has rewritten the list. With `None` the table is
-    /// written exactly as without tokens.
-    ///
-    /// Refused with a token, as [`InfinoError::Unsupported`], for a hosted
-    /// table and for a table with no storage (`memory://`).
-    pub fn append(
-        &self,
-        batch: &RecordBatch,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        self.inner.append(batch, idempotency_token)
-    }
-
-    /// Whether the write carrying `token` committed, as the table records
-    /// it now.
-    ///
-    /// [`TokenStatus::Committed`] means it did; for a sequence token, that
-    /// the scope's latest committed number is at or past the one asked
-    /// about. [`TokenStatus::Absent`] means the table holds no record of it
-    /// and has dropped no token as recent as `since_ms` (milliseconds since
-    /// the Unix epoch), or holds the scope at an earlier number.
-    /// [`TokenStatus::Expired`] means retention dropped tokens at least as
-    /// recent as `since_ms`, so whether it committed is unknown: pass the
-    /// time the write was first attempted as `since_ms`, so that an expired
-    /// token is never read as absent.
-    pub fn idempotency_token_status(
-        &self,
-        token: IdempotencyToken<'_>,
-        since_ms: u64,
-    ) -> Result<TokenStatus, InfinoError> {
-        self.inner.idempotency_token_status(token, since_ms)
-    }
-
-    /// Build and write a batch's superfiles without adding them to the
-    /// table yet. [`Self::commit_staged`] publishes any number of staged batches in
-    /// one commit, so a load of many batches into one table - from one
-    /// process, or several threads of it - pays one commit between them
-    /// rather than one each, and writers loading the same table contend for
-    /// the table's commit once per call to it rather than once per batch.
-    ///
-    /// The rows are not in the table until committed: until then its
-    /// superfiles are objects the table does not list, which a
-    /// [`Self::gc`] removes once they are older than its safety gap. Commit
-    /// staged batches well within the safety gap the table is collected
-    /// with. A commit refuses a batch whose superfiles were collected, but
-    /// only on a best-effort check: one collected while the commit runs is
-    /// listed anyway, and reads of it fail.
-    ///
-    /// Commit a staged batch through the table it was staged on: another
-    /// table, or another open of this one, refuses it.
-    ///
-    /// Refused for a table with vector columns, for one with no storage
-    /// (`memory://`), and for a batch that would add a column to the
-    /// schema - append that one. Not available on a hosted table.
-    pub fn stage(&self, batch: &RecordBatch) -> Result<StagedAppend, InfinoError> {
-        self.inner.stage(batch)
-    }
-
-    /// Publish staged batches in one commit: every one's rows join the
-    /// table together, or none do. Losing the commit to a concurrent writer
-    /// is retried without rebuilding anything.
-    ///
-    /// A staged batch lands once: one committed already is passed over, and
-    /// one another call is committing at the same time fails this call with
-    /// [`InfinoError::Conflict`], to be retried. A commit that fails leaves
-    /// every batch in `staged` free to commit again, and one whose failure
-    /// came after its write landed is found published by the retry and
-    /// passed over, provided the retry comes before an optimize merges that
-    /// batch's superfiles into others. One refused with [`InfinoError::Unsupported`] cannot
-    /// land as staged - a batch in it was staged through another table or
-    /// another open of this one, had its superfiles collected, or was
-    /// staged before the table's schema moved - and those rows need staging
-    /// again.
-    ///
-    /// An `idempotency_token` is recorded with the commit as
-    /// [`Self::append`] records one.
-    pub fn commit_staged(
-        &self,
-        staged: &[StagedAppend],
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        self.inner.commit_staged(staged, idempotency_token)
+    pub fn append(&self, batch: &RecordBatch) -> Result<(), InfinoError> {
+        self.inner.append(batch)
     }
 
     /// Append a batch of rows, naming the source they came from.
@@ -514,17 +329,8 @@ impl Supertable {
     /// orphans.
     ///
     /// Hosted tables do not accept a source name yet and return an error.
-    ///
-    /// An `idempotency_token` is recorded with the commit as
-    /// [`Self::append`] records one.
-    pub fn append_named(
-        &self,
-        batch: &RecordBatch,
-        source_name: &str,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        self.inner
-            .append_named(batch, source_name, idempotency_token)
+    pub fn append_named(&self, batch: &RecordBatch, source_name: &str) -> Result<(), InfinoError> {
+        self.inner.append_named(batch, source_name)
     }
 
     /// Append rows given as JSON documents. Each document is flattened to
@@ -534,36 +340,21 @@ impl Supertable {
     /// same error an Arrow batch would get. Numbers are never parsed from
     /// strings or truncated: an integral literal fits an integer or a
     /// `Float64` column, a literal with a fraction fits only a float column.
-    ///
-    /// An `idempotency_token` is recorded with the commit as
-    /// [`Self::append`] records one.
-    pub fn append_rows(
-        &self,
-        rows: &[Value],
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        self.inner.append_rows(rows, idempotency_token)
+    pub fn append_rows(&self, rows: &[Value]) -> Result<(), InfinoError> {
+        self.inner.append_rows(rows)
     }
 
     /// [`Self::append_rows`], naming the source the rows came from as
     /// [`Self::append_named`] does.
-    pub fn append_rows_named(
-        &self,
-        rows: &[Value],
-        source_name: &str,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        self.inner
-            .append_rows_named(rows, source_name, idempotency_token)
+    pub fn append_rows_named(&self, rows: &[Value], source_name: &str) -> Result<(), InfinoError> {
+        self.inner.append_rows_named(rows, source_name)
     }
 
     /// Update rows matching `predicate` with values from `batch`.
     ///
-    /// Runs beside appends in flight on this table: it replaces the rows
-    /// committed when `predicate` is resolved. Updates and deletes on one
-    /// table handle run one at a time, so it can wait for another and block
-    /// the calling thread; from async code, call it off the runtime's
-    /// workers.
+    /// Waits for appends already in flight on this table to commit, so it
+    /// can block the calling thread; from async code, call it off the
+    /// runtime's workers.
     pub fn update(
         &self,
         predicate: Expr,
@@ -584,9 +375,8 @@ impl Supertable {
         self.inner.update_rows(predicate, rows)
     }
 
-    /// Delete rows matching `predicate`. Like [`Self::update`], it runs
-    /// beside appends in flight and can wait for another update or delete,
-    /// so it can block the calling thread.
+    /// Delete rows matching `predicate`. Like [`Self::update`], it waits for
+    /// appends already in flight, so it can block the calling thread.
     pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
         self.inner.delete(predicate)
@@ -609,30 +399,6 @@ impl Supertable {
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
         self.inner.bm25_search(column, query, k, opts, projection)
-    }
-
-    /// Ranked BM25 over several full-text columns at once, scored *best
-    /// fields*: each [`FieldClause`] scores a row by its best column (the
-    /// largest `weight × BM25` among the clause's columns, weights from
-    /// `opts`, 1 for a column it does not name), and the row's score is the
-    /// sum over the clauses it matches. `opts.mode` decides whether a row
-    /// must match any clause (`Or`) or every clause (`And`), and is also the
-    /// mode of each clause's bare terms, as in [`Self::bm25_search`].
-    ///
-    /// This is the ranking of one `dis_max` (tie breaker 0) per clause,
-    /// summed: a multi-field `query_string` or `multi_match` of type
-    /// `best_fields`. Each column keeps its own analyzer and the same
-    /// statistics [`Self::bm25_search`] scores it with, and the result is
-    /// the exact top `k`, ties by ascending `_id`. The SQL form is
-    /// `bm25_search_fields(clauses_json, k[, mode[, weights_json]])`.
-    pub fn bm25_search_fields(
-        &self,
-        clauses: &[FieldClause],
-        k: usize,
-        opts: &Bm25FieldsOptions,
-        projection: Option<&[&str]>,
-    ) -> Result<Vec<RecordBatch>, InfinoError> {
-        self.inner.bm25_search_fields(clauses, k, opts, projection)
     }
 
     /// Unranked token match over one FTS column.
@@ -671,7 +437,7 @@ impl Supertable {
     /// # let schema = Arc::new(Schema::new(vec![Field::new("size", DataType::Int64, false)]));
     /// # let logs = db.create_table("logs", schema.clone(), IndexSpec::new().range("size"))?;
     /// # logs.append(&RecordBatch::try_new(
-    /// #     schema, vec![Arc::new(Int64Array::from(vec![30, 10, 20]))])?, None)?;
+    /// #     schema, vec![Arc::new(Int64Array::from(vec![30, 10, 20]))])?)?;
     /// let largest = logs.sorted_search("size", true, 2, Some(&["size"]))?;
     /// let sizes = largest[0].column(0).as_any().downcast_ref::<Int64Array>().expect("size");
     /// assert_eq!(sizes.values(), &[30, 20]);
@@ -715,7 +481,7 @@ impl Supertable {
     /// # let schema = Arc::new(Schema::new(vec![Field::new("price", DataType::Float64, false)]));
     /// let orders = db.create_table("orders", schema.clone(), IndexSpec::new().range("price"))?;
     /// # let prices = Float64Array::from(vec![5.0, 50.0, 500.0, 5000.0]);
-    /// # orders.append(&RecordBatch::try_new(schema, vec![Arc::new(prices)])?, None)?;
+    /// # orders.append(&RecordBatch::try_new(schema, vec![Arc::new(prices)])?)?;
     /// let counts = orders.count_where(&[
     ///     lit(true),
     ///     col("price").lt(lit(100.0)),
@@ -738,23 +504,11 @@ impl Supertable {
     /// counted. Rows come in no particular order.
     ///
     /// Read from the table's statistics, with no query planned, when they
-    /// count every live row exactly: no file with deletes, every file holding
-    /// the column's value table (a file keeps its value tables while they fit
-    /// 128 KiB together), at most 1024 distinct values across the table, and
-    /// the column not in the middle of a type change. A file whose column holds only nulls
-    /// counts as its nulls.
-    ///
-    /// Else, on a column indexed by the `keyword` analyzer (see
-    /// [`FtsField::analyzer`](crate::FtsField::analyzer)), from its full-text
-    /// index, reading no row. Each term there is one whole value, so the
-    /// documents holding a term are the rows holding that value. The
-    /// statistics give the deleted rows' values, which are subtracted, and
-    /// the nulls. So this path also needs exact statistics (few enough
-    /// deleted rows and values to read), and the distinct values must fit
-    /// the connection memory budget.
-    ///
-    /// Otherwise the grouped count runs, budgeted and able to spill. An
-    /// unknown column is an error, as is a column itself named `count(*)`.
+    /// count every live row exactly: no file with deletes, at most 256
+    /// distinct values across the table and in each file, and the column not
+    /// in the middle of a type change. A file whose column holds only nulls
+    /// counts as its nulls. Otherwise the grouped count runs. An unknown
+    /// column is an error, as is a column itself named `count(*)`.
     pub fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError> {
         self.inner.value_counts(column)
     }
@@ -920,11 +674,10 @@ impl Supertable {
     ///   vector search.
     /// - Columns are matched by name, like `append`. Unlike `append`, a column the
     ///   table doesn't have is refused: hydrate doesn't grow the schema.
-    /// - Runs beside appends, updates, deletes and other loads on the table,
-    ///   as an append does. A schema change through the same handle waits for
-    ///   the load; one from another process that renames, drops or retypes a
-    ///   column fails the load with [`InfinoError::Conflict`]. A column added
-    ///   during the load reads as null in the rows it loaded.
+    /// - Takes the table's writer slot for the whole load. It first waits for
+    ///   appends already in flight to commit, turning new ones away; another
+    ///   update, delete or hydrate holding the slot fails it with
+    ///   [`InfinoError::Conflict`], as does any write while it holds it.
     /// - Not atomic: superfiles commit in waves to bound memory, so an error part
     ///   way leaves the waves already committed. Don't retry on the same table
     ///   (that adds those rows again); drop it and hydrate again.

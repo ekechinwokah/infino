@@ -208,38 +208,21 @@ persisted table these do not sit in the entry: each manifest part has a
 summaries section beside it (one content-addressed object holding every
 superfile's statistics, one Arrow batch per column type, with a
 directory from column to its rows), and an entry holds its row of that
-section. The loader writes each section into the table's metadata disk
-cache, and a handle keeps only the section's header (the part id, the
-superfile ids, the directory and the group table): a query decodes the
-columns it asks about, reading the type group a column sits in back
-from the cache file on first use, every same-typed column's rows with
-it, once per handle for as long as the part is cached. The pruner and
-the scan read and decode the groups of the columns they test or project
-as blocking tasks before they read them, and so do the plan rewrites
-that answer from value and null counts, so a query's runtime threads do
-not wait on the file. The cache file is verified against the section's
-hash when a handle opens it (a file a crash left torn is fetched from
-storage again), each group is checked against the hash it had then when
-it is read, and the file is pinned in the cache while the handle lives,
-so no other object in the cache's budget evicts it. So an open table
-costs each section's header, not its bytes, and a handle's statistics
-cost grows with the column types its queries touch. A table of
-thousands of columns costs a handle no more per superfile than a table
-of ten. Only a handle with no cache to read back from (an in-memory
-table, storage attached without a cache directory) keeps a section's
-bytes. A section that cannot be read, or that is not its part's, leaves
-the part's superfiles without statistics for that handle: every prune
-keeps them, which is correct, and the load goes on; a group whose cache
-file is gone, or no longer holds what was verified, reads the same way,
-with a warning, and is read again on the next use, so the handle
-recovers once a later load puts the file back. Such a handle never writes those statistics anew from the
-nothing it sees: a commit that would rewrite the part first reads every
-group of its section and, when one cannot be read, appends to a part of
-its own instead, and a commit or a repair that would carry the
-unreadable entries is refused, so the statistics wait in the section
-for a handle that reads it. The section's size counts with the part's
-toward the split cap, since a commit to the part rewrites both; the
-rewrite carries the old section's rows over as they are.
+section. A query decodes the columns it asks about: reading one column
+decodes the type group it sits in, every same-typed column's rows with
+it, once per handle for as long as the part is cached, so a handle's
+statistics cost grows with the column types its queries touch and stops
+at twice the section's bytes. A table of thousands of columns costs a
+handle no more per superfile than a table of ten. A
+section that cannot be read, or that is not its part's, leaves the
+part's superfiles without statistics for that handle: every prune keeps
+them, which is correct, and the load goes on. Such a handle never
+writes those statistics anew from the nothing it sees: an append goes
+to a part of its own, and a commit that would rewrite the part is
+refused, so the statistics wait in the section for a handle that reads
+it. The section's size counts with the part's toward the split cap,
+since a commit to the part rewrites both; the rewrite carries the old
+section's rows over as they are.
 
 The list's major version moves whenever a part's statistics move out
 of the list (the summaries section, major 3; the rollups object, major
@@ -249,20 +232,6 @@ index's sibling, writes the list at that major, and an engine of an
 older one refuses it rather than fold a part's rollups from its own
 appends alone. So a deployment that has committed cannot be rolled back
 past the major it wrote; an older engine reads nothing of that table.
-
-A list that records an idempotency token is written at major 5. A
-write may carry a token, an opaque key or a writer's scope with a
-rising sequence number; the commit records it in the list it publishes,
-so the pointer swap publishes the rows and the token together, and a
-write whose token the list already records publishes nothing and
-succeeds. Every later commit carries the tokens forward until they
-expire (seven days by default, and at most ten thousand keys), and
-keeps the time of the newest one dropped, so a caller asking about a
-token from before that time is told the answer is unknown rather than
-that the token was never there. A table whose writes carry no token
-never records one: its list stays at major 4, byte for byte, and older
-engines keep reading it. Once retention has dropped every token, the
-list returns to major 4.
 - **Full-text summary.** Per text column, the lexicographic range of
 its terms and the length statistics BM25 scores with. Which superfiles
 hold a given term is not recorded here: that is the table-level term
@@ -332,28 +301,10 @@ superfiles it covers, each with its smallest document id, and per
 *layer* the key range and content hash of every *slice*. A slice is a
 few megabytes covering one contiguous range of `column`-and-term keys —
 a front-coded block dictionary over a postings region — so a lookup
-binary-searches the root for the one slice that can hold the key and
-reads only what it needs of it: the slice's header and block index in
-one request, kept in memory, then the key's block, then its run, each
-checked by a crc32c of its own. A slice of an older layout, or a
-checked one of 256 KiB or less, is read whole in one request and
-checked by its content hash; a prefix scan reads one slice or a few
-adjacent ones whole. A slice already on local disk is read from there,
-by range or whole by the same rule. Lookups racing for a slice share
-one read of its block index. A piece that fails its check is never
-read as absent: the lookup reads the slice whole instead.
-
-After a slice is read by range, it is read whole in the background
-when the resident budget has free room for it, and kept in memory in
-that room; a whole copy never pushes anything else out. With a disk
-cache any slice read by range qualifies: it is read from local disk
-when it is there, otherwise downloaded and also written to local disk.
-Without a disk cache only a slice read by range a second time, while
-its block index is still in memory, qualifies. Once memory holds only
-block indexes, no slice is read whole in the background any more, so
-a hot slice stays ranged, and off local disk if it was not there.
-Root and slices are content-addressed and immutable. Slices are cached
-on local disk like manifest parts, and both are kept live by garbage
+binary-searches the root for the one slice that can hold the key,
+fetches it, and reads one block; a prefix scan touches one slice or a
+few adjacent ones. Root and slices are content-addressed and immutable,
+cached on local disk like manifest parts, and kept live by garbage
 collection for as long as a manifest names them.
 
 Every commit publishes its superfiles' postings in the same atomic
@@ -717,22 +668,9 @@ other. A reader holds an immutable manifest snapshot; a writer builds
 new superfiles and a new manifest independently.
 - **Atomic publication.** A reader sees either the manifest before a
 commit or the manifest after it, never an intermediate state.
-- **Writers.** Appends, updates and deletes run side by side, from any
-number of threads and processes. Within one process, appends build in
-parallel, beside at most one update or delete at a time per table handle,
-and publish one at a time; across processes, the compare-and-swap on the
-manifest pointer orders commits, and one that loses re-stacks its
-superfiles on the winner's manifest and swaps again without rebuilding
-them. Every lost race backs off before the next attempt; one lost to a
-writer that published since costs no retry budget.
-- **Schema and grid.** An append that adds a column runs beside other
-appends: one that adds no column lands on a schema that only gained
-nullable columns since it was built, reading those columns as null; one
-that adds columns rebuilds if another added columns first, since both
-minted ids from the same schema. A vector table's first appends each
-train a cell grid, and all but the first to publish rebuild against that
-one. Schema writes that rename, drop or retype a column take the table's
-writer exclusively and wait for the writes in flight.
+- **Writers.** Appends that keep the table's schema build in parallel and
+publish one at a time; updates, deletes and schema changes take the table's
+writer exclusively, waiting for appends in flight to finish.
 - **Separate pools.** Query fan-out and superfile builds use separate
 worker pools, so background writes do not starve foreground reads.
 
@@ -740,8 +678,7 @@ worker pools, so background writes do not starve foreground reads.
 
 - Superfiles are immutable; updates are expressed by publishing a new
 manifest over different superfiles.
-- Within one process, commits to a table publish one at a time, and the
-handle's in-memory manifest only ever moves forward; writes build in
-parallel before publishing.
+- Within one process, commits to a table publish one at a time;
+appends that keep the schema build in parallel before publishing.
 - Full-text and vector search are distinct query paths; combined
 relevance scoring is left to the caller.

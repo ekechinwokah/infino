@@ -29,7 +29,6 @@ pub mod tiers;
 pub mod superfile;
 pub mod supertable;
 
-pub mod analyzers;
 pub mod concurrent;
 pub mod diag_common;
 /// Linux-only relies on `/proc/self/io` and `posix_fadvise`
@@ -37,15 +36,12 @@ pub mod diag_common;
 pub mod disk_warm;
 pub mod filtered_vector;
 pub mod fts_diag;
-pub mod fts_fields;
 pub mod fts_merge;
 pub mod fts_quality;
-pub mod hybrid_optimize;
 pub mod null_prune;
 pub mod recall_while_ingest;
 pub mod scale;
 pub mod sql_diag;
-pub mod stats_deletes;
 pub mod supertable_update;
 pub mod tombstone_overhead;
 pub mod unified_object_store;

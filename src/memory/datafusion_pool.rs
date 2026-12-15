@@ -27,21 +27,14 @@
 //! reserving. Nothing they allocate is gated, however large; the process
 //! memory limit (see `resident`) is what bounds them.
 //!
-//! Spilling needs a disk manager. A connection with a disk cache folder spills
-//! into that folder, within a share of the disk ([`SqlSpill`]); any other uses
-//! DataFusion's default (the OS temp dir).
+//! Spilling needs a disk manager; we use DataFusion's default (OS temp dir).
 //!
 
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
-};
+use std::{fmt, sync::Arc};
 
 use datafusion::{
     error::{DataFusionError, Result as DfResult},
     execution::{
-        disk_manager::{DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManager, DiskManagerMode},
         memory_pool::{MemoryLimit, MemoryPool, MemoryReservation},
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
         session_state::SessionStateBuilder,
@@ -49,25 +42,17 @@ use datafusion::{
     physical_optimizer::optimizer::PhysicalOptimizer,
     prelude::{SessionConfig, SessionContext},
 };
-use tracing::warn;
 
 use crate::{
     memory::ConnectionMemoryBudget,
-    supertable::{
-        query::{
-            filter_in_scan::FilterIntoCachedScan,
-            id_order::IdOrderUnderTopK,
-            join_build_size::RightSizeJoinBuild,
-            limit_stage::StageLimitGathers,
-            read_ahead_rule::ReadAheadUnderLimit,
-            scan_order::ScanOrderUnderLimit,
-            sorted_root::{KeepSortedRoot, OrderUnderScalarSubquery},
-            topk_row_filter::RowFilterUnderTopK,
-            values_subquery::ValuesSubqueryRewrite,
-        },
-        reader_cache::RunScratch,
+    supertable::query::{
+        join_build_size::RightSizeJoinBuild,
+        limit_stage::StageLimitGathers,
+        read_ahead_rule::ReadAheadOff,
+        sorted_root::{KeepSortedRoot, OrderUnderScalarSubquery},
+        topk_row_filter::RowFilterUnderTopK,
+        values_subquery::ValuesSubqueryRewrite,
     },
-    utils::disk::disk_space,
 };
 
 /// A DataFusion memory pool over a [`ConnectionMemoryBudget`]: measured never
@@ -89,96 +74,6 @@ const POOL_NAME: &str = "ConnectionBudgetPool";
 /// skipping it and letting the final aggregate hash once is faster. Low-
 /// cardinality groupings, which still dedup below this fraction, keep it.
 const PARTIAL_AGG_SKIP_PROBE_RATIO: f64 = 0.5;
-
-/// Folder, under a connection's disk cache folder, that its SQL spills into.
-/// A table name cannot start with `_`, so it never names a table's cache.
-const SQL_SPILL_SUBDIR: &str = "_sql-spill";
-
-/// Share of the disk holding the cache folder that a connection's SQL may
-/// spill to, in divisor form (`total / this`). The spill is never allowed
-/// more than DataFusion's own default.
-const SQL_SPILL_DISK_SHARE_DIVISOR: u64 = 10;
-
-/// Where a connection's SQL spills when it has a disk cache folder: a folder
-/// of this process's own under it, removed when the connection closes and,
-/// after a crash, by the next connection to open the cache folder. One disk
-/// manager serves every query of the connection, so together they spill at
-/// most [`SQL_SPILL_DISK_SHARE_DIVISOR`]'s share of the disk; a query that
-/// would pass it fails with DataFusion's resources error.
-///
-/// Opened on the first query: a connection that runs no SQL makes no folder.
-pub(crate) struct SqlSpill {
-    root: PathBuf,
-    /// The most bytes the connection's queries spill together; `None` takes
-    /// the disk's share.
-    limit: Option<u64>,
-    opened: OnceLock<Option<OpenSqlSpill>>,
-}
-
-struct OpenSqlSpill {
-    /// Declared first, so its files go before the folder they are in.
-    disk_manager: Arc<DiskManager>,
-    _folder: RunScratch,
-}
-
-impl SqlSpill {
-    /// The SQL spill of a connection whose disk cache folder is `cache_dir`.
-    pub(crate) fn under(cache_dir: &Path) -> Arc<Self> {
-        Arc::new(Self {
-            root: cache_dir.join(SQL_SPILL_SUBDIR),
-            limit: None,
-            opened: OnceLock::new(),
-        })
-    }
-
-    /// [`Self::under`], spilling at most `limit` bytes.
-    #[cfg(test)]
-    fn under_with_limit(cache_dir: &Path, limit: u64) -> Arc<Self> {
-        Arc::new(Self {
-            root: cache_dir.join(SQL_SPILL_SUBDIR),
-            limit: Some(limit),
-            opened: OnceLock::new(),
-        })
-    }
-
-    /// The disk manager queries spill through. `None` when the folder could
-    /// not be made, which leaves DataFusion's default.
-    fn disk_manager(&self) -> Option<Arc<DiskManager>> {
-        self.opened
-            .get_or_init(|| match self.open() {
-                Ok(opened) => Some(opened),
-                Err(error) => {
-                    warn!(
-                        path = %self.root.display(),
-                        %error,
-                        "SQL spill folder not opened; queries spill to the OS temp directory"
-                    );
-                    None
-                }
-            })
-            .as_ref()
-            .map(|opened| Arc::clone(&opened.disk_manager))
-    }
-
-    fn open(&self) -> DfResult<OpenSqlSpill> {
-        let folder = RunScratch::open(&self.root)?;
-        let limit = self.limit.unwrap_or_else(|| {
-            disk_space(&self.root)
-                .map_or(DEFAULT_MAX_TEMP_DIRECTORY_SIZE, |(_, total)| {
-                    total / SQL_SPILL_DISK_SHARE_DIVISOR
-                })
-                .min(DEFAULT_MAX_TEMP_DIRECTORY_SIZE)
-        });
-        let disk_manager = DiskManager::builder()
-            .with_mode(DiskManagerMode::Directories(vec![folder.dir()]))
-            .with_max_temp_directory_size(limit)
-            .build()?;
-        Ok(OpenSqlSpill {
-            disk_manager: Arc::new(disk_manager),
-            _folder: folder,
-        })
-    }
-}
 
 impl fmt::Display for ConnectionBudgetPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -223,29 +118,19 @@ impl MemoryPool for ConnectionBudgetPool {
     }
 }
 
-/// A `RuntimeEnv` whose memory pool is `budget`. Spillable operators spill
-/// through `spill` when the connection has one, else through the default
-/// disk manager (OS temp).
-fn budgeted_runtime(
-    budget: &Arc<ConnectionMemoryBudget>,
-    spill: Option<&SqlSpill>,
-) -> DfResult<Arc<RuntimeEnv>> {
+/// A `RuntimeEnv` whose memory pool is `budget`. The default disk manager (OS
+/// temp) gives spillable operators somewhere to spill.
+fn budgeted_runtime(budget: &Arc<ConnectionMemoryBudget>) -> DfResult<Arc<RuntimeEnv>> {
     let pool: Arc<dyn MemoryPool> = Arc::new(ConnectionBudgetPool {
         budget: Arc::clone(budget),
     });
 
-    let mut runtime = RuntimeEnvBuilder::new().with_memory_pool(pool).build()?;
-    if let Some(disk_manager) = spill.and_then(SqlSpill::disk_manager) {
-        runtime.disk_manager = disk_manager;
-    }
-    Ok(Arc::new(runtime))
+    RuntimeEnvBuilder::new().with_memory_pool(pool).build_arc()
 }
 
-/// A `SessionContext` whose SQL allocations are gated by `budget` and whose
-/// operators spill through `spill` when the connection has one.
+/// A `SessionContext` whose SQL allocations are gated by `budget`.
 pub(crate) fn budgeted_session_context(
     budget: &Arc<ConnectionMemoryBudget>,
-    spill: Option<&SqlSpill>,
 ) -> DfResult<SessionContext> {
     let mut config = SessionConfig::new();
     // We scan string columns as `Utf8View` for fast comparisons, but a SQL
@@ -270,7 +155,7 @@ pub(crate) fn budgeted_session_context(
         .skip_partial_aggregation_probe_ratio_threshold = PARTIAL_AGG_SKIP_PROBE_RATIO;
 
     // Predicates run in a `FilterExec` above the scan, not as Parquet row
-    // filters, except under a `LIMIT` (see `RowFilterUnderTopK`).
+    // filters, except under `ORDER BY ... LIMIT` (see `RowFilterUnderTopK`).
     // Pinned off here because the scan's own flag is ORed with this option.
     config.options_mut().execution.parquet.pushdown_filters = false;
 
@@ -284,9 +169,6 @@ pub(crate) fn budgeted_session_context(
     // DataFusion's rules, with ours at both ends:
     //  - `RowFilterUnderTopK` first, so DataFusion's filter pushdown sees the
     //    marked scans and drops their `FilterExec`.
-    //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
-    //    scans of kept columns, so the filter pushdown that hands a top-k's
-    //    bound to the scan finds it already reading in id order.
     //  - `OrderUnderScalarSubquery` before DataFusion's `OutputRequirements`,
     //    which on DataFusion 54 loses the `ORDER BY` of a query under a
     //    `ScalarSubqueryExec` root.
@@ -297,35 +179,24 @@ pub(crate) fn budgeted_session_context(
     //    earlier onto the probe side. It copies build columns whose buffers
     //    are much larger than their rows, so the join is charged for the rows
     //    it keeps.
-    //  - `FilterIntoCachedScan` after DataFusion's rules, once filters sit
-    //    over the scans they read, to check a `WHERE` in a scan of kept
-    //    columns on the columns as kept.
     //  - `KeepSortedRoot` after DataFusion's rules, to remove the round-robin
     //    repartition that `EnforceDistribution` adds above a sorted result,
     //    which would return an `ORDER BY` out of order.
-    //  - `ScanOrderUnderLimit` after DataFusion's rules, once `LimitPushdown`
-    //    has set the gather's fetch, to read a scan under a `LIMIT` with no
-    //    `ORDER BY` in file order, the same rows on every run. Before
-    //    `StageLimitGathers`, which keeps that order.
     //  - `StageLimitGathers` after DataFusion's rules, once `EnforceDistribution`
     //    has split a filtered scan and `LimitPushdown` has set the gather's
     //    fetch, to start its partitions in two stages under a small `LIMIT`.
-    //  - `ReadAheadUnderLimit` last, once DataFusion has placed every limit,
-    //    to mark the scans a `LIMIT` or top-k can stop early, so their
-    //    read-ahead holds to what they read.
+    //  - `ReadAheadOff` last, once DataFusion has placed every limit, to turn
+    //    read-ahead off for scans a `LIMIT` can stop early.
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(RowFilterUnderTopK));
-    rules.insert(1, Arc::new(IdOrderUnderTopK));
-    rules.insert(2, Arc::new(OrderUnderScalarSubquery));
+    rules.insert(1, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
-    rules.push(Arc::new(FilterIntoCachedScan));
     rules.push(Arc::new(KeepSortedRoot));
-    rules.push(Arc::new(ScanOrderUnderLimit));
     rules.push(Arc::new(StageLimitGathers));
-    rules.push(Arc::new(ReadAheadUnderLimit));
+    rules.push(Arc::new(ReadAheadOff));
     let mut builder = SessionStateBuilder::new()
         .with_config(config)
-        .with_runtime_env(budgeted_runtime(budget, spill)?)
+        .with_runtime_env(budgeted_runtime(budget)?)
         .with_default_features()
         // A scalar subquery in a `VALUES` cell would be evaluated while the
         // list is planned, before the subquery has run; this plans such a
@@ -348,7 +219,7 @@ mod tests {
         execution::memory_pool::MemoryConsumer,
         physical_plan::{ExecutionPlan, collect, displayable, metrics::MetricsSet},
     };
-    use tokio::runtime::{Builder, Runtime};
+    use tokio::runtime::Runtime;
 
     use super::*;
     use crate::{memory::tests::Holder, supertable::query::join_build_size::RIGHT_SIZED_BATCHES};
@@ -358,9 +229,6 @@ mod tests {
     const BATCH_ROWS: usize = 8 * 1024;
     /// Partitions the partitioned hash join test runs on.
     const JOIN_PARTITIONS: usize = 4;
-    /// DataFusion's hash join metric for the bytes its build side charged to
-    /// the memory pool, summed over its partitions.
-    const BUILD_MEM_USED: &str = "build_mem_used";
 
     #[test]
     fn measured_pool_never_refuses() {
@@ -475,26 +343,12 @@ mod tests {
         configured_bytes: u64,
         reservation_bytes: usize,
     ) -> (usize, bool, usize) {
-        sort_through(schema, batches, configured_bytes, reservation_bytes, None)
-            .await
-            .expect("collect")
-    }
-
-    /// [`run_sorted_query`], spilling through `spill`, with the query's
-    /// error handed back.
-    async fn sort_through(
-        schema: &Arc<Schema>,
-        batches: &[RecordBatch],
-        configured_bytes: u64,
-        reservation_bytes: usize,
-        spill: Option<&SqlSpill>,
-    ) -> DfResult<(usize, bool, usize)> {
         let budget = ConnectionMemoryBudget::with_limit(configured_bytes);
 
         // Build through the production runtime + pool wiring (`budgeted_runtime`);
         // only the SessionConfig is tuned here (that's DataFusion's, not our
         // wiring) so the sort spills deterministically.
-        let runtime = budgeted_runtime(&budget, spill).expect("runtime env");
+        let runtime = budgeted_runtime(&budget).expect("runtime env");
         let mut cfg = SessionConfig::new();
         cfg.options_mut().execution.sort_spill_reservation_bytes = reservation_bytes;
         // One partition = one sorter. The default (num_cpus) gives N sorters,
@@ -508,183 +362,15 @@ mod tests {
 
         let df = ctx.sql("SELECT s FROM t ORDER BY s").await.expect("plan");
         let plan = df.create_physical_plan().await.expect("physical plan");
-        let out = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let out = collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect("collect");
         let rows: usize = out.iter().map(|b| b.num_rows()).sum();
-        Ok((
+        (
             rows,
             is_sorted(&out),
             total_metric(plan.as_ref(), &MetricsSet::spill_count),
-        ))
-    }
-
-    /// `rows` rows of one 64-byte string column `s`: an 8-digit key counting
-    /// down, so `ORDER BY` reverses them all, and filler. In batches of
-    /// [`BATCH_ROWS`], so a sort can spill between them.
-    fn descending_key_batches(rows: usize) -> (Arc<Schema>, Vec<RecordBatch>) {
-        let filler = "x".repeat(56);
-        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-        let batches = (0..rows)
-            .step_by(BATCH_ROWS)
-            .map(|start| {
-                let vals: Vec<String> = (start..(start + BATCH_ROWS).min(rows))
-                    .map(|i| format!("{:08}{filler}", rows - 1 - i))
-                    .collect();
-                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(vals))])
-                    .expect("batch")
-            })
-            .collect();
-        (schema, batches)
-    }
-
-    /// A connection with a disk cache folder spills its SQL into a folder
-    /// under it, within a share of the disk, through one disk manager. A
-    /// query that would spill past the limit fails alone, and the folder
-    /// goes with the connection.
-    #[test]
-    fn sql_spills_under_the_cache_folder_within_a_limit() {
-        const ROWS: usize = 512 * 1024;
-        const RESERVATION: usize = 20 * 1024 * 1024;
-        const TIGHT_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-        const ROOMY_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
-        /// Less than the sort spills.
-        const TINY_SPILL_LIMIT_BYTES: u64 = 1024 * 1024;
-        let cache = tempfile::tempdir().expect("cache folder");
-        let folder = cache.path().join(SQL_SPILL_SUBDIR);
-        let (schema, batches) = descending_key_batches(ROWS);
-        let runtime = Runtime::new().expect("tokio runtime");
-
-        let spill = SqlSpill::under(cache.path());
-        let disk_manager = spill.disk_manager().expect("spill folder");
-        assert!(
-            disk_manager
-                .temp_dir_paths()
-                .iter()
-                .all(|path| path.starts_with(&folder))
-        );
-        let (_, disk_bytes) = disk_space(cache.path()).expect("disk size");
-        let disk_share = disk_bytes / SQL_SPILL_DISK_SHARE_DIVISOR;
-        assert_eq!(
-            disk_manager.max_temp_directory_size(),
-            disk_share.min(DEFAULT_MAX_TEMP_DIRECTORY_SIZE)
-        );
-        assert!(Arc::ptr_eq(
-            &disk_manager,
-            &spill.disk_manager().expect("spill folder")
-        ));
-        let (rows, sorted, spills) = runtime
-            .block_on(sort_through(
-                &schema,
-                &batches,
-                TIGHT_BUDGET_BYTES,
-                RESERVATION,
-                Some(&spill),
-            ))
-            .expect("a sort that spills within the limit");
-        assert_eq!((rows, sorted), (ROWS, true));
-        assert!(spills > 0);
-        drop(disk_manager);
-        drop(spill);
-        assert_eq!(
-            std::fs::read_dir(&folder).expect("spill folder").count(),
-            0,
-            "the connection's folder goes with it"
-        );
-
-        let spill = SqlSpill::under_with_limit(cache.path(), TINY_SPILL_LIMIT_BYTES);
-        let error = runtime
-            .block_on(sort_through(
-                &schema,
-                &batches,
-                TIGHT_BUDGET_BYTES,
-                RESERVATION,
-                Some(&spill),
-            ))
-            .expect_err("a sort that spills past the limit");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
-        let (rows, sorted, spills) = runtime
-            .block_on(sort_through(
-                &schema,
-                &batches,
-                ROOMY_BUDGET_BYTES,
-                RESERVATION,
-                Some(&spill),
-            ))
-            .expect("the next query runs");
-        assert_eq!((rows, sorted, spills), (ROWS, true, 0));
-    }
-
-    /// A connection's queries share one spill limit: what one query has
-    /// spilled counts against the next, which fails alone with the
-    /// resources error, and runs once the first has let its spill go.
-    #[test]
-    fn a_connections_queries_share_the_spill_limit() {
-        const ROWS: usize = 512 * 1024;
-        const RESERVATION: usize = 20 * 1024 * 1024;
-        const TIGHT_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-        /// More than the sort spills.
-        const SPILL_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
-        let cache = tempfile::tempdir().expect("cache folder");
-        let (schema, batches) = descending_key_batches(ROWS);
-        let runtime = Runtime::new().expect("tokio runtime");
-        let spill = SqlSpill::under_with_limit(cache.path(), SPILL_LIMIT_BYTES);
-        let sort = || {
-            runtime.block_on(sort_through(
-                &schema,
-                &batches,
-                TIGHT_BUDGET_BYTES,
-                RESERVATION,
-                Some(&spill),
-            ))
-        };
-
-        // What another query of the connection holds on disk mid-sort.
-        let disk_manager = spill.disk_manager().expect("spill folder");
-        let mut held = disk_manager
-            .create_tmp_file("another query's spill")
-            .expect("spill file");
-        std::fs::write(held.path(), vec![0u8; SPILL_LIMIT_BYTES as usize]).expect("fill");
-        held.update_disk_usage().expect("count the spill");
-
-        let error = sort().expect_err("the limit is already spilled");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
-        drop(held);
-        let (rows, sorted, spills) = sort().expect("room once the other spill is gone");
-        assert_eq!((rows, sorted), (ROWS, true));
-        assert!(spills > 0);
-    }
-
-    /// A connection whose spill folder cannot be made still runs its SQL:
-    /// its queries spill to the OS temp directory, as without a disk cache.
-    #[test]
-    fn sql_still_spills_when_its_folder_cannot_be_made() {
-        const ROWS: usize = 512 * 1024;
-        const RESERVATION: usize = 20 * 1024 * 1024;
-        const TIGHT_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-        let cache = tempfile::tempdir().expect("cache folder");
-        // A file where the folder would go.
-        std::fs::write(cache.path().join(SQL_SPILL_SUBDIR), b"").expect("blocking file");
-        let (schema, batches) = descending_key_batches(ROWS);
-        let spill = SqlSpill::under(cache.path());
-        assert!(spill.disk_manager().is_none());
-
-        let (rows, sorted, spills) = Runtime::new()
-            .expect("tokio runtime")
-            .block_on(sort_through(
-                &schema,
-                &batches,
-                TIGHT_BUDGET_BYTES,
-                RESERVATION,
-                Some(&spill),
-            ))
-            .expect("the sort spills elsewhere");
-        assert_eq!((rows, sorted), (ROWS, true));
-        assert!(spills > 0);
+        )
     }
 
     #[test]
@@ -706,7 +392,19 @@ mod tests {
         //   "00524287xxx..." ... "00000000xxx..."  ->  "00000000..." ... "00524287..."
         // Filler just pads to 64 B (so ~512k rows = ~32 MiB). Many small batches
         // so the sort can spill between them, not one un-splittable input.
-        let (schema, batches) = descending_key_batches(ROWS);
+        let filler = "x".repeat(56);
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let mut batches = Vec::new();
+        // BATCH_ROWS per batch -> 512 KiB, 64 batches.
+        for start in (0..ROWS).step_by(BATCH_ROWS) {
+            let vals: Vec<String> = (start..(start + BATCH_ROWS).min(ROWS))
+                .map(|i| format!("{:08}{filler}", ROWS - 1 - i))
+                .collect();
+            batches.push(
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(vals))])
+                    .expect("batch"),
+            );
+        }
 
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
@@ -749,7 +447,7 @@ mod tests {
             let mut prev_peak = 0;
             for i in 0..3 {
                 // Fresh ctx per query, all sharing the one budget.
-                let rt = budgeted_runtime(&budget, None).expect("runtime env");
+                let rt = budgeted_runtime(&budget).expect("runtime env");
 
                 let mut cfg = SessionConfig::new();
                 cfg.options_mut().execution.target_partitions = 1;
@@ -826,8 +524,7 @@ mod tests {
                 ]
             })
             .collect();
-        let ctx =
-            budgeted_session_context(&ConnectionMemoryBudget::measured(), None).expect("session");
+        let ctx = budgeted_session_context(&ConnectionMemoryBudget::measured()).expect("session");
         ctx.sql(&format!(
             "SET datafusion.execution.target_partitions = {PARTITIONS}"
         ))
@@ -925,14 +622,13 @@ mod tests {
     /// Runs `sql` over tables `a` (`small`) and `b` (`large`) with its hash
     /// join in `mode`: one partition for `CollectLeft`, or `JOIN_PARTITIONS`
     /// partitions with every build too big to collect for `Partitioned`.
-    /// Returns the result, the plan's total `RIGHT_SIZED_BATCHES`, and the
-    /// bytes its join builds charged.
+    /// Returns the result and the plan's total `RIGHT_SIZED_BATCHES`.
     async fn run_join(
         ctx: SessionContext,
         tables: &[(&str, Arc<MemTable>)],
         mode: &str,
         sql: &str,
-    ) -> DfResult<(Vec<RecordBatch>, usize, usize)> {
+    ) -> DfResult<(Vec<RecordBatch>, usize)> {
         let partitions = if mode == "Partitioned" {
             JOIN_PARTITIONS
         } else {
@@ -958,12 +654,10 @@ mod tests {
         let shape = displayable(plan.as_ref()).indent(true).to_string();
         assert!(shape.contains(&format!("mode={mode}")), "{shape}");
         let out = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-        let sum = |name: &str| {
-            total_metric(plan.as_ref(), &|m| {
-                m.sum_by_name(name).map(|v| v.as_usize())
-            })
-        };
-        Ok((out, sum(RIGHT_SIZED_BATCHES), sum(BUILD_MEM_USED)))
+        let right_sized = total_metric(plan.as_ref(), &|m| {
+            m.sum_by_name(RIGHT_SIZED_BATCHES).map(|v| v.as_usize())
+        });
+        Ok((out, right_sized))
     }
 
     /// An aggregate's result feeding a hash join's build side fits a 64 MiB
@@ -978,15 +672,11 @@ mod tests {
     ///   build, real       ~5 MB
     ///   gate              57.6 MiB (90% of 64 MiB configured)
     ///
-    /// The second session is plain DataFusion, with none of our rules or
-    /// settings, on a budget that only measures: its build charges more than
-    /// the gate, so the budget is too small for the uncopied build. It measures
-    /// rather than refuses because a refusal makes the aggregates give memory
-    /// back, and then whether the partitioned build crosses the gate, by about
-    /// a megabyte, turns on what else is held at that instant. On DataFusion
-    /// 55, which counts a buffer shared by several batches once, the charge
-    /// falls under the gate and this half fails; revisit the rule then (see
-    /// its module docs).
+    /// The second session is plain DataFusion on the same budgeted runtime, so
+    /// it has none of our rules or settings; it shows the budget is too small
+    /// for the uncopied build. On DataFusion 55, which counts a
+    /// buffer shared by several batches once, it fits too and this half fails;
+    /// revisit the rule then (see its module docs).
     #[test]
     fn an_aggregate_feeding_a_join_build_fits_once_its_slices_are_copied() {
         const GROUPS: usize = 300_000;
@@ -1024,19 +714,12 @@ mod tests {
         let expected_count = (GROUPS * PROBE_REPEATS) as i64;
         let expected_sum = (PROBE_REPEATS * GROUPS * (GROUPS - 1) / 2) as i64;
 
-        // One thread, so batches reach the aggregates in the same order on
-        // every run. The charge sums each build batch's buffer size, and
-        // those sizes change with that order; the partitioned case clears
-        // the gate by only about a megabyte.
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
+        let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
             for mode in ["CollectLeft", "Partitioned"] {
                 let budget = ConnectionMemoryBudget::with_limit(CONFIGURED);
-                let with_rule = budgeted_session_context(&budget, None).expect("session");
-                let (out, right_sized, _) = run_join(with_rule, &tables, mode, SQL)
+                let with_rule = budgeted_session_context(&budget).expect("session");
+                let (out, right_sized) = run_join(with_rule, &tables, mode, SQL)
                     .await
                     .unwrap_or_else(|e| panic!("{mode}: fits with the rule: {e}"));
                 let column = |i: usize| out[0].column(i).as_primitive::<Int64Type>().value(0);
@@ -1044,17 +727,17 @@ mod tests {
                 assert_eq!(column(1), expected_sum, "{mode}");
                 assert!(right_sized > 0, "{mode}: the build's slices were copied");
 
-                let gate = budget.limit().expect("a bounded budget");
+                let budget = ConnectionMemoryBudget::with_limit(CONFIGURED);
                 let without_rule = SessionContext::new_with_config_rt(
                     SessionConfig::new(),
-                    budgeted_runtime(&ConnectionMemoryBudget::measured(), None).expect("runtime"),
+                    budgeted_runtime(&budget).expect("runtime"),
                 );
-                let (_, _, charged) = run_join(without_rule, &tables, mode, SQL)
+                let err = run_join(without_rule, &tables, mode, SQL)
                     .await
-                    .unwrap_or_else(|e| panic!("{mode}: a measured budget refuses nothing: {e}"));
+                    .expect_err("the same build overruns the budget without the rule");
                 assert!(
-                    charged > gate,
-                    "{mode}: without the rule the build charges {charged} B, over the {gate} B gate"
+                    matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+                    "{mode}: {err}"
                 );
             }
         });

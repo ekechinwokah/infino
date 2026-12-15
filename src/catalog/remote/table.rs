@@ -11,7 +11,7 @@
 
 #[cfg(any(test, feature = "test-helpers"))]
 use std::any::Any;
-use std::{mem, ops::ControlFlow, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
@@ -21,25 +21,20 @@ use datafusion::{
     error::DataFusionError,
     logical_expr::LogicalPlanBuilder,
     prelude::{Expr, lit},
-    sql::{
-        sqlparser::ast::{self, BinaryOperator, VisitMut, visit_expressions_mut},
-        unparser::Unparser,
-    },
+    sql::unparser::{expr_to_sql, plan_to_sql},
 };
 use serde_json::{Value, json};
 
 use super::{RemoteCatalog, read_arrow, read_json, wire};
 use crate::{
-    Bm25FieldsOptions, Bm25SearchOptions, BoolMode, FieldClause, GcError, GcReport,
-    IdempotencyToken, InfinoError, MutationStats, OptimizeError, OptimizeOptions, ReindexError,
-    ReindexOptions, StagedAppend, Supertable, TokenStatus, VectorFilter,
+    Bm25SearchOptions, BoolMode, GcError, GcReport, InfinoError, MutationStats, OptimizeError,
+    OptimizeOptions, ReindexError, ReindexOptions, Supertable, VectorFilter,
     catalog::table::Table,
     dynamic::rows_to_batch,
     superfile::VectorSearchOptions,
     supertable::{
         options::default_id_column,
         query::{
-            multi_field::{FieldsQuery, fields_statement},
             sorted::sorted_statement,
             sql::{
                 conform_value_counts, count_where_exprs, count_where_row, holds_subquery,
@@ -78,46 +73,12 @@ fn mode_str(mode: BoolMode) -> &'static str {
     }
 }
 
-/// The unparser every statement for the wire is printed with: pretty, so an
-/// expression keeps only the parentheses its operators' precedence needs.
-fn unparser() -> Unparser<'static> {
-    Unparser::default().with_pretty(true)
-}
-
-/// `node` with every chain of ANDs or of ORs printed flat. The unparser wraps
-/// each binary expression in parentheses, and its pretty pass does not reach
-/// an aggregate's `FILTER (WHERE …)`, so a flat chain of N ORs (a predicate
-/// over many columns, say) is printed nested N levels deep, and a server whose
-/// parser keeps DataFusion's default recursion limit refuses it. AND and OR are
-/// associative in SQL's three-valued logic too, so the parentheses between two
-/// of the same operator change nothing; any other keeps its own.
-fn flat_chains<V: VisitMut>(mut node: V) -> V {
-    let _ = visit_expressions_mut(&mut node, |expr| {
-        if let ast::Expr::BinaryOp { left, op, right } = expr
-            && matches!(op, BinaryOperator::And | BinaryOperator::Or)
-        {
-            for side in [left, right] {
-                if let ast::Expr::Nested(inner) = side.as_mut()
-                    && matches!(inner.as_ref(), ast::Expr::BinaryOp { op: inner_op, .. } if inner_op == op)
-                {
-                    let unwrapped =
-                        mem::replace(inner.as_mut(), ast::Expr::Value(ast::Value::Null.into()));
-                    **side = unwrapped;
-                }
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    node
-}
-
 /// Render a mutation predicate to SQL for the wire. The public API takes a
 /// DataFusion `Expr`, but the endpoint takes a SQL string (the server parses it
 /// back against the table's schema), so unparse it here.
 fn predicate_to_sql(predicate: &Expr) -> Result<String, InfinoError> {
-    unparser()
-        .expr_to_sql(predicate)
-        .map(|sql| flat_chains(sql).to_string())
+    expr_to_sql(predicate)
+        .map(|sql| sql.to_string())
         .map_err(|e| {
             InfinoError::Query(format!(
                 "cannot express this predicate over the remote transport: {e}"
@@ -127,16 +88,15 @@ fn predicate_to_sql(predicate: &Expr) -> Result<String, InfinoError> {
 
 /// `SELECT column, COUNT(*) FROM table GROUP BY column` over a hosted table,
 /// built as a plan over a table of `schema` and unparsed, so the table's and
-/// the column's names are quoted wherever SQL needs them. The unparser picks
-/// the answer's column order, so it is read by name ([`conform_value_counts`]).
+/// the column's names are quoted wherever SQL needs them.
 fn value_count_sql(table: &str, schema: &SchemaRef, column: &str) -> Result<String, InfinoError> {
     let (group, aggregate) = value_count_exprs(column);
     let source = provider_as_source(Arc::new(EmptyTable::new(Arc::clone(schema))));
     LogicalPlanBuilder::scan(TableReference::bare(table), source, None)
         .and_then(|scan| scan.aggregate(group, aggregate))
         .and_then(|grouped| grouped.build())
-        .and_then(|plan| unparser().plan_to_sql(&plan))
-        .map(|statement| flat_chains(statement).to_string())
+        .and_then(|plan| plan_to_sql(&plan))
+        .map(|statement| statement.to_string())
         .map_err(|e| {
             InfinoError::Query(format!(
                 "cannot express value_counts over the remote transport: {e}"
@@ -167,8 +127,8 @@ fn count_where_sql(
         })
         .and_then(|scan| scan.aggregate(Vec::<Expr>::new(), aggregates))
         .and_then(|counted| counted.build())
-        .and_then(|plan| unparser().plan_to_sql(&plan))
-        .map(|statement| flat_chains(statement).to_string())
+        .and_then(|plan| plan_to_sql(&plan))
+        .map(|statement| statement.to_string())
         .map_err(fail)
 }
 
@@ -212,17 +172,6 @@ fn reject_remote_overrides(opts: &VectorSearchOptions) -> Result<(), InfinoError
     Ok(())
 }
 
-/// Idempotency tokens are recorded by the engine that commits, and the
-/// hosted append and its status call carry none yet: a token is refused
-/// rather than dropped, since a retry that looked protected would apply the
-/// rows twice.
-fn refuse_token(op: &str) -> InfinoError {
-    InfinoError::Unsupported(format!(
-        "{op} with an idempotency token is not available on a hosted table yet; append without \
-         one"
-    ))
-}
-
 /// Parse an update/delete response (`{matched, n_tombstoned, n_not_found}`)
 /// into [`MutationStats`].
 fn parse_mutation_stats(op: &str, response: ureq::Response) -> Result<MutationStats, InfinoError> {
@@ -246,56 +195,18 @@ impl Table for RemoteTable {
         self.schema.clone()
     }
 
-    fn append(
-        &self,
-        batch: &RecordBatch,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        if idempotency_token.is_some() {
-            return Err(refuse_token("append"));
-        }
+    fn append(&self, batch: &RecordBatch) -> Result<(), InfinoError> {
         let body = wire::batches_to_ipc(std::slice::from_ref(batch))?;
         self.catalog
             .post_arrow("append", &[("table", self.table_name.as_str())], body)?;
         Ok(())
     }
 
-    fn idempotency_token_status(
-        &self,
-        _token: IdempotencyToken<'_>,
-        _since_ms: u64,
-    ) -> Result<TokenStatus, InfinoError> {
-        Err(refuse_token("idempotency_token_status"))
-    }
-
-    /// Staging writes superfiles to the table's storage, which the hosted
-    /// side owns: a hosted table appends.
-    fn stage(&self, _batch: &RecordBatch) -> Result<StagedAppend, InfinoError> {
-        Err(InfinoError::Unsupported(
-            "stage is not available on a hosted table; use append".into(),
-        ))
-    }
-
-    fn commit_staged(
-        &self,
-        _staged: &[StagedAppend],
-        _idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        Err(InfinoError::Unsupported(
-            "commit_staged is not available on a hosted table; use append".into(),
-        ))
-    }
-
     /// The wire carries `?table=` and nothing else per append, so a source
     /// name has nowhere to travel. Refused rather than silently dropped: a
     /// caller asking for named superfiles and getting unnamed ones would have
     /// no way to tell.
-    fn append_named(
-        &self,
-        _batch: &RecordBatch,
-        source_name: &str,
-        _idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
+    fn append_named(&self, _batch: &RecordBatch, source_name: &str) -> Result<(), InfinoError> {
         Err(InfinoError::Backend(format!(
             "append_named({source_name:?}) is not available on a hosted table: the append wire \
              carries no source name; use append"
@@ -305,25 +216,16 @@ impl Table for RemoteTable {
     /// Rows are mapped here against the Arrow schema the table was opened
     /// with, and travel as a batch; the hosted side applies its own rules
     /// to the batch.
-    fn append_rows(
-        &self,
-        rows: &[Value],
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
+    fn append_rows(&self, rows: &[Value]) -> Result<(), InfinoError> {
         let batch = rows_to_batch(rows, &TableSchema::from_user_schema(&self.schema))
             .map_err(|e| InfinoError::Schema(e).with_context("append_rows", None))?;
-        self.append(&batch, idempotency_token)
+        self.append(&batch)
     }
 
-    fn append_rows_named(
-        &self,
-        rows: &[Value],
-        source_name: &str,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
+    fn append_rows_named(&self, rows: &[Value], source_name: &str) -> Result<(), InfinoError> {
         let batch = rows_to_batch(rows, &TableSchema::from_user_schema(&self.schema))
             .map_err(|e| InfinoError::Schema(e).with_context("append_rows_named", None))?;
-        self.append_named(&batch, source_name, idempotency_token)
+        self.append_named(&batch, source_name)
     }
 
     fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError> {
@@ -377,27 +279,6 @@ impl Table for RemoteTable {
         });
         let response = self.catalog.post_json("bm25_search", body)?;
         read_arrow("bm25_search", response)
-    }
-
-    /// The wire has no multi-field call, so the search travels as SQL
-    /// ([`fields_statement`]) and the hosted side answers it with the
-    /// `bm25_search_fields` table function. The statement is built from the
-    /// checked query, so a malformed query fails as it does locally.
-    fn bm25_search_fields(
-        &self,
-        clauses: &[FieldClause],
-        k: usize,
-        opts: &Bm25FieldsOptions,
-        projection: Option<&[&str]>,
-    ) -> Result<Vec<RecordBatch>, InfinoError> {
-        let query = FieldsQuery::new(clauses, opts)?;
-        self.catalog.query_sql(&fields_statement(
-            &self.table_name,
-            &query,
-            k,
-            projection,
-            &default_id_column(),
-        ))
     }
 
     fn token_match(
@@ -634,7 +515,7 @@ impl Table for RemoteTable {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread};
+    use std::sync::Arc;
 
     use arrow_array::{RecordBatch, RecordBatchIterator};
     use arrow_schema::{ArrowError, DataType, Field, Schema};
@@ -643,7 +524,6 @@ mod tests {
         datasource::{empty::EmptyTable, provider_as_source},
         logical_expr::{LogicalPlanBuilder, in_subquery},
         prelude::{col, lit},
-        sql::parser::DFParserBuilder,
     };
 
     use super::{count_where_statements, value_count_sql};
@@ -669,83 +549,6 @@ mod tests {
         assert!(sql.contains("\"My Tag\""), "{sql}");
         assert!(sql.contains("GROUP BY"), "{sql}");
         assert!(sql.contains("\"count(*)\""), "{sql}");
-    }
-
-    /// Columns the wide OR chain covers: more than the server's parser nests.
-    const WIDE_OR_COLUMNS: usize = 64;
-    /// The parser's recursion limit on the server, DataFusion's default
-    /// (`sql_parser.recursion_limit`).
-    const SERVER_RECURSION_LIMIT: usize = 50;
-    /// The stack the wide-expression test runs on: building and printing an
-    /// expression this deep recurses once per level, which an unoptimized
-    /// build's frames overflow on a test thread's default stack.
-    const WIDE_EXPRESSION_STACK_BYTES: usize = 16 * 1024 * 1024;
-    /// The deepest the statement's parentheses may nest: the FILTER's own,
-    /// the unparser's around the predicate, and the AND group inside it.
-    const MAX_PARENTHESIS_DEPTH: i32 = 3;
-    /// A table whose name needs quoting.
-    const WIDE_TABLE: &str = "wide-docs";
-
-    /// A chain of ORs over many columns reaches the server flat, so its parser
-    /// takes it at its default recursion limit; printed with a parenthesis per
-    /// OR it was refused (`RecursionLimitExceeded`). Precedence still holds
-    /// where it must: an AND under an OR keeps its parentheses.
-    #[test]
-    fn a_wide_or_reaches_the_server_flat_enough_to_parse() {
-        thread::Builder::new()
-            .stack_size(WIDE_EXPRESSION_STACK_BYTES)
-            .spawn(wide_or_reaches_the_server_flat)
-            .expect("a test thread")
-            .join()
-            .expect("the test thread");
-    }
-
-    fn wide_or_reaches_the_server_flat() {
-        let names: Vec<String> = (0..WIDE_OR_COLUMNS)
-            .map(|i| format!("obj.field_{i}"))
-            .collect();
-        let schema = Arc::new(Schema::new(
-            names
-                .iter()
-                .map(|n| Field::new(n, DataType::Utf8, true))
-                .collect::<Vec<_>>(),
-        ));
-        let any = names
-            .iter()
-            .map(|n| col(format!("\"{n}\"")).is_not_null())
-            .reduce(|a, b| a.or(b))
-            .expect("columns");
-        let grouped = col("\"obj.field_0\"")
-            .is_not_null()
-            .and(col("\"obj.field_1\"").is_null())
-            .or(col("\"obj.field_2\"").is_null());
-        let statements =
-            count_where_statements(WIDE_TABLE, &schema, &[any, grouped]).expect("statements");
-        let sql = &statements[0].0;
-        let deepest = sql
-            .chars()
-            .scan(0i32, |depth, c| {
-                *depth += match c {
-                    '(' => 1,
-                    ')' => -1,
-                    _ => 0,
-                };
-                Some(*depth)
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            deepest <= MAX_PARENTHESIS_DEPTH,
-            "nested {deepest} deep: {sql}"
-        );
-        let column = |i: usize| format!(r#""{WIDE_TABLE}"."obj.field_{i}""#);
-        let and_kept = format!("({} IS NOT NULL AND {} IS NULL) OR", column(0), column(1));
-        assert!(sql.contains(&and_kept), "{sql}");
-        DFParserBuilder::new(sql.as_str())
-            .with_recursion_limit(SERVER_RECURSION_LIMIT)
-            .build()
-            .and_then(|mut parser| parser.parse_statements())
-            .unwrap_or_else(|e| panic!("the server's parser refuses it: {e}\n{sql}"));
     }
 
     /// A hosted `count_where` sends every predicate in one aggregate of
@@ -795,13 +598,9 @@ mod tests {
     #[test]
     fn hydrate_is_unsupported_over_remote() {
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
-        let catalog = RemoteCatalog::new(
-            "http://127.0.0.1:1".into(),
-            "db".into(),
-            Some("key".into()),
-            None,
-        )
-        .expect("catalog");
+        let catalog =
+            RemoteCatalog::new("http://127.0.0.1:1".into(), "db".into(), Some("key".into()))
+                .expect("catalog");
         let table = RemoteTable::new(Arc::new(catalog), "t".into(), Arc::clone(&schema));
         let mut empty =
             RecordBatchIterator::new(Vec::<Result<RecordBatch, ArrowError>>::new(), schema);

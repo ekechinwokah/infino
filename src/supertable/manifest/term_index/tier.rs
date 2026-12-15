@@ -319,7 +319,7 @@ pub(crate) fn encode_block(block: &[TierEntry], out: &mut Vec<u8>) {
 
 /// Append `values` at `bits` each, least significant bit first, no padding
 /// between values; the stream ends on a byte boundary.
-pub(crate) fn pack_stream(out: &mut Vec<u8>, bits: u8, values: impl ExactSizeIterator<Item = u64>) {
+fn pack_stream(out: &mut Vec<u8>, bits: u8, values: impl ExactSizeIterator<Item = u64>) {
     let start = out.len();
     out.resize(start + payload_bytes(values.len(), bits), 0);
     for (i, v) in values.enumerate() {
@@ -509,6 +509,7 @@ impl TierDirectory {
 
 impl<'a> TierChunk<'a> {
     /// Check a whole chunk: its directory's CRC and every block's.
+    #[cfg(test)]
     pub(crate) fn verify(bytes: &'a [u8], n_blocks: u32) -> Result<(), TermIndexError> {
         let chunk = Self::open(bytes, n_blocks)?;
         for i in 0..chunk.n_blocks() {

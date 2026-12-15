@@ -1,6 +1,6 @@
 [package]
 name = "infino"
-version = "0.13.7"
+version = "0.11.27"
 edition = "2024"
 # Pinned to the toolchain in rust-toolchain.toml. The vector SIMD path
 # uses AVX-512 intrinsics stabilized in 1.89 and std APIs from 1.87, so
@@ -82,14 +82,6 @@ mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # `test-helpers` across the whole dev-target graph (tests, benches,
 # AND examples), so no in-package example can build with it off.
 test-helpers = []
-# Kernel work counters (`fts::reader::take_work_counts`): blocks, tfs and
-# positions decoded per query, for explaining a timing on a bench box. Off
-# by default and deliberately not part of `test-helpers`, which bench
-# adapters enable for their test-only APIs: a timed build must not carry
-# the counters. Reaching them from outside the crate also needs
-# `test-helpers`, which makes `superfile` public: a counting build enables
-# both.
-work-counts = []
 # Exposes `infino::runtime_metrics` (`io` / `cpu` / `rss`) plus
 # `Connection::usage_snapshot` / `usage_meter` for dependents
 # (e.g. infino-platform Prometheus) without `test-helpers`.
@@ -123,7 +115,7 @@ detailed-tracing = []
 remote = ["dep:ureq"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)", "cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
 
 [dependencies]
 # Format / parquet
@@ -148,16 +140,14 @@ bytemuck = { version = "1", features = ["min_const_generics"] }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 # Exposes `mi_collect` so RSS sampling can purge retained arenas. Only
 # linked when the mimalloc feature (and thus the global allocator) is on.
-# `arena` exposes `mi_reserve_os_memory_ex`, which a test uses to check the 16 GiB arena fix.
-libmimalloc-sys = { version = "0.1", features = ["extended", "arena"], optional = true }
+libmimalloc-sys = { version = "0.1", features = ["extended"], optional = true }
 bumpalo = { version = "3", features = ["collections"] }
 rustc-hash = "2"
 # Safe `clock_gettime` wrapper, for the per-thread CPU clock the per-op
 # meter brackets with. Already in the dependency graph (tempfile, fs4),
 # so this adds a direct edge rather than new supply-chain surface, and
 # its safe API keeps the syscall out of `unsafe`.
-# `param` gives the page size the read-ahead residency check aligns to.
-rustix = { version = "1", features = ["param", "time"] }
+rustix = { version = "1", features = ["time"] }
 static_assertions = "1"
 
 # Tokenization: UAX#29 word segmentation for the Unicode-aware standard
@@ -193,9 +183,6 @@ unicode-properties = { version = "0.1", default-features = false, features = [
 ] }
 
 # Numerics
-# Mini-batch k-means with cluster revival (port of faiss e-means), used for a
-# superfile's fine centroids. Pure Rust, MIT.
-emeans = "=0.2.3"
 rand = "0.10"
 rand_distr = "0.6"
 rayon = "1"
@@ -248,9 +235,6 @@ tracing = "0.1"
 # (https://github.com/apache/datafusion/pull/22309), so the guard becomes
 # dead weight that only costs us statistics.
 datafusion = "54"
-# JSON accessors over text columns (`json_get_str`, `->`, `->>`, ...).
-# Its minor tracks DataFusion's major, so bump the two together.
-datafusion-functions-json = "0.54"
 # `macros` enables `#[tokio::test]` for the async DataFusion
 # integration tests; runtime weight on a release build is just the
 # proc-macro, so we keep it in [dependencies] rather than re-listing
@@ -308,11 +292,6 @@ futures = "0.3"
 # path consume cached bytes through the same `Bytes` view that
 # the in-memory store uses today.
 memmap2 = "0.9"
-# `mincore`, to skip read-ahead hints on pages of a cache-file mapping that are
-# already in memory; neither memmap2 nor rustix wraps it. Already in the
-# dependency graph (memmap2, tempfile, mimalloc), so this adds a direct edge
-# rather than new supply-chain surface.
-libc = "0.2"
 
 # Process RSS for `Supertable::stats()`. Cross-
 # platform (macOS / Linux / Windows). The crate is tiny and
@@ -344,13 +323,13 @@ memory-stats = { version = "1.2", features = ["always_use_statm"] }
 # so the version is pinned explicitly.
 fs4 = { version = "0.13", features = ["tokio"] }
 
-# Cached millisecond clock for the supertable's 128-bit
+# Monotonic millisecond clock for the supertable's 128-bit
 # `_id` generator (64 ms + 40 worker + 24 seq). One shared
 # ticker thread publishes the time, so a read is a load, not a
-# syscall. The clock can step backwards; ids remain increasing.
-# The generator is ours: it hands out a whole millisecond's run of sequence
+# syscall, and never steps backwards. The generator itself is
+# ours: it hands out a whole millisecond's run of sequence
 # numbers per clock read, which a per-id generator cannot.
-ferroid = { version = "3", features = ["std", "alloc"] }
+ferroid = { version = "2", features = ["std", "alloc"] }
 
 # Scratch tempdir + spill file management for the streaming
 # `VectorBuilder`. Promoted from dev-dependencies
@@ -513,8 +492,3 @@ required-features = ["test-helpers"]
 [[example]]
 name = "locomo-recall"
 path = "examples/locomo-recall/main.rs"
-
-# `libmimalloc-sys` 0.1.49 bundles mimalloc 3.3.2, which aborts a process past 120 GiB of heap. This
-# is the same crate plus mimalloc's own fix; drop it once a release bundles mimalloc 3.4.0 or later.
-[patch.crates-io]
-libmimalloc-sys = { git = "https://github.com/infino-ai/libmimalloc-sys", rev = "25a9fc5de321105cd48501374bfc6021a4ddc100" }

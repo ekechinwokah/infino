@@ -108,14 +108,6 @@ impl CacheBlocks {
 /// (see [`LazyByteSource::cache_room_ahead`]).
 pub type CacheRoom = Box<dyn Send + Sync>;
 
-/// The memory mapping under a reader's in-memory bytes, told which of its pages
-/// the reader touches next.
-pub(crate) trait RangeHint: Send + Sync + fmt::Debug {
-    /// Start reading the pages under each of `ranges` of `base`, a slice of
-    /// this mapping, in the background. A `base` from anywhere else is ignored.
-    fn will_need(&self, base: &[u8], ranges: &[Range<usize>]);
-}
-
 /// Source of byte ranges from an arbitrary backing.
 ///
 /// Async because the non-trivial impls (object-store
@@ -158,11 +150,6 @@ pub trait LazyByteSource: Send + Sync {
     fn try_get_range_sync(&self, _start: u64, _len: u64) -> Option<Bytes> {
         None
     }
-
-    /// Start reading each of `ranges` into memory in the background, for ranges
-    /// the caller reads soon. Only a source over a local file acts on it, and
-    /// only for bytes already on that file; it never downloads.
-    fn will_need(&self, _ranges: &[Range<u64>]) {}
 
     /// Whether `[start, start + len)` can be read without a download (in
     /// memory, mapped, or held by a cache). It's only a question, so a cache
@@ -220,19 +207,6 @@ pub trait LazyByteSource: Send + Sync {
     fn cache_room_ahead(&self, _bytes: u64) -> Option<CacheRoom> {
         Some(Box::new(()))
     }
-
-    /// Push the buffers this source keeps in memory to serve reads, and those
-    /// of the sources it reads through. Several sources may push slices of
-    /// one buffer; [`held_buffer_bytes`] counts each byte once. Default:
-    /// none, for a source that keeps nothing or whose bytes are the file
-    /// itself.
-    fn held_buffers(&self, _out: &mut Vec<Bytes>) {}
-
-    /// Push the lookup tables this source keeps beside its buffers, and
-    /// those of the sources it reads through, each as its address and heap
-    /// bytes, so [`held_table_bytes`] counts a table reached twice once.
-    /// Default: none.
-    fn held_tables(&self, _out: &mut Vec<(usize, usize)>) {}
 
     /// Tail-fetch path: — fetch the last `len` bytes of the
     /// backing object AND surface the total object size.
@@ -367,16 +341,6 @@ impl RangeCoalescePlan {
         &self.fetch_ranges
     }
 
-    /// For each fetch range, the original ranges it serves: each one's index
-    /// and where it sits in the fetched bytes.
-    pub(crate) fn members(&self) -> Vec<Vec<(usize, Range<usize>)>> {
-        let mut members = vec![Vec::new(); self.fetch_ranges.len()];
-        for (index, &(fetch_index, offset, len)) in self.scatter.iter().enumerate() {
-            members[fetch_index].push((index, offset..offset + len));
-        }
-        members
-    }
-
     pub(crate) fn restore(&self, fetched: &[Bytes]) -> Vec<Bytes> {
         self.scatter
             .iter()
@@ -395,21 +359,6 @@ impl fmt::Debug for Source {
 }
 
 impl Source {
-    /// [`LazyByteSource::held_buffers`] of a lazy source. An in-memory one
-    /// is the file's own bytes, so it pushes nothing.
-    pub(crate) fn held_buffers(&self, out: &mut Vec<Bytes>) {
-        if let Self::Lazy(source) = self {
-            source.held_buffers(out);
-        }
-    }
-
-    /// [`LazyByteSource::held_tables`] of a lazy source.
-    pub(crate) fn held_tables(&self, out: &mut Vec<(usize, usize)>) {
-        if let Self::Lazy(source) = self {
-            source.held_tables(out);
-        }
-    }
-
     /// Total backing size in bytes.
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -771,15 +720,6 @@ impl LazyByteSource for LazySubSource {
         self.inner.try_get_range_sync(self.offset + start, len)
     }
 
-    fn will_need(&self, ranges: &[Range<u64>]) {
-        let shifted: Vec<Range<u64>> = ranges
-            .iter()
-            .filter(|r| r.end <= self.len)
-            .map(|r| self.offset + r.start..self.offset + r.end)
-            .collect();
-        self.inner.will_need(&shifted);
-    }
-
     fn is_local(&self, start: u64, len: u64) -> bool {
         start.saturating_add(len) <= self.len && self.inner.is_local(self.offset + start, len)
     }
@@ -793,24 +733,15 @@ impl LazyByteSource for LazySubSource {
             self.inner.note_read(self.offset + start, len);
         }
     }
-
-    fn held_buffers(&self, out: &mut Vec<Bytes>) {
-        self.inner.held_buffers(out);
-    }
-
-    fn held_tables(&self, out: &mut Vec<(usize, usize)>) {
-        self.inner.held_tables(out);
-    }
 }
 
 /// Prefetched overlay: — overlay that serves pre-fetched byte ranges
 /// from memory and falls through to an underlying
 /// [`LazyByteSource`] on miss.
 ///
-/// `VectorReader::open_lazy` uses this to install the open-time
-/// range fetches it issues against the underlying source (a
-/// multi-cell blob adds two per cell), then hands the overlay
-/// to `open_with_source`. Every
+/// `VectorReader::open_lazy` uses this to install the 2–3
+/// open-time range fetches it issues against the underlying
+/// source, then hands the overlay to `open_with_source`. Every
 /// per-region read inside `open_with_source` (sub-header,
 /// codec_meta, etc.) lives inside one of the installed ranges
 /// and resolves zero-copy via [`Self::try_get_range_sync`] —
@@ -825,7 +756,10 @@ impl LazyByteSource for LazySubSource {
 pub(crate) struct PrefetchedSource {
     inner: Arc<dyn LazyByteSource>,
     /// (absolute_start, bytes). One entry per pre-fetched
-    /// range. Lookup walks the vec linearly.
+    /// range. Lookup walks the vec linearly — the open-time
+    /// path installs ≤ 3 ranges per superfile so the linear
+    /// scan is faster than a tree-keyed structure (cache-line
+    /// hot, no allocation).
     prefetched: Vec<(u64, Bytes)>,
 }
 
@@ -895,15 +829,6 @@ impl LazyByteSource for PrefetchedSource {
         self.inner.try_get_range_sync(start, len)
     }
 
-    fn will_need(&self, ranges: &[Range<u64>]) {
-        let unheld: Vec<Range<u64>> = ranges
-            .iter()
-            .filter(|r| self.lookup(r.start, r.end - r.start).is_none())
-            .cloned()
-            .collect();
-        self.inner.will_need(&unheld);
-    }
-
     fn is_local(&self, start: u64, len: u64) -> bool {
         self.lookup(start, len).is_some() || self.inner.is_local(start, len)
     }
@@ -944,123 +869,11 @@ impl LazyByteSource for PrefetchedSource {
     fn cache_room_ahead(&self, bytes: u64) -> Option<CacheRoom> {
         self.inner.cache_room_ahead(bytes)
     }
-
-    fn held_buffers(&self, out: &mut Vec<Bytes>) {
-        out.extend(self.prefetched.iter().map(|(_, bytes)| bytes.clone()));
-        self.inner.held_buffers(out);
-    }
-
-    fn held_tables(&self, out: &mut Vec<(usize, usize)>) {
-        out.push((
-            self.prefetched.as_ptr() as usize,
-            self.prefetched.capacity() * size_of::<(u64, Bytes)>(),
-        ));
-        self.inner.held_tables(out);
-    }
-}
-
-/// The strong and weak counts an `Arc` allocation carries ahead of its value.
-pub(crate) const ARC_COUNTS_BYTES: usize = 2 * size_of::<usize>();
-
-/// The bytes `buffers` cover in memory, counting a byte several of them
-/// share once: an overlay a sub-reader builds over its parent's often holds
-/// slices of the parent's buffers. A slice keeps its whole allocation alive
-/// but counts only its own length.
-pub(crate) fn held_buffer_bytes(buffers: &mut [Bytes]) -> usize {
-    buffers.sort_unstable_by_key(|bytes| bytes.as_ptr() as usize);
-    let mut held = 0;
-    let mut covered_to = 0usize;
-    for bytes in buffers.iter().filter(|bytes| !bytes.is_empty()) {
-        let start = bytes.as_ptr() as usize;
-        let end = start + bytes.len();
-        held += end.saturating_sub(start.max(covered_to));
-        covered_to = covered_to.max(end);
-    }
-    held
-}
-
-/// The heap bytes of `tables` (address, bytes), counting a table several
-/// sources reach once.
-pub(crate) fn held_table_bytes(tables: &mut Vec<(usize, usize)>) -> usize {
-    tables.sort_unstable();
-    tables.dedup();
-    tables.iter().map(|&(_, bytes)| bytes).sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Ranges in any order, overlapping, repeated and far apart.
-    ///  - each range's piece from `members` is the bytes `restore` gives it.
-    /// This test pins `members` to `restore` for every shape of plan.
-    #[test]
-    fn members_cut_each_range_where_restore_does() {
-        let file = Bytes::from((0..=255u8).cycle().take(4096).collect::<Vec<u8>>());
-        let ranges = [100..200, 0..50, 150..300, 100..200, 3000..3100, 40..60];
-        let plan = RangeCoalescePlan::new(&ranges, 64, 64);
-        let fetched: Vec<Bytes> = plan
-            .fetch_ranges()
-            .iter()
-            .map(|r| file.slice(r.clone()))
-            .collect();
-        let restored = plan.restore(&fetched);
-        let mut seen = vec![false; ranges.len()];
-        for (members, bytes) in plan.members().into_iter().zip(&fetched) {
-            for (i, piece) in members {
-                assert_eq!(bytes.slice(piece), restored[i], "range {i}");
-                seen[i] = true;
-            }
-        }
-        assert!(seen.iter().all(|&s| s), "every range is a member once");
-    }
-
-    /// Slices of one buffer count the bytes they cover between them once;
-    /// a separate buffer counts on its own.
-    #[test]
-    fn held_buffer_bytes_counts_a_shared_byte_once() {
-        let parent = Bytes::from(vec![7u8; 100]);
-        let other = Bytes::from(vec![1u8; 10]);
-        let mut buffers = vec![
-            parent.slice(20..60),
-            other.clone(),
-            parent.slice(0..40),
-            parent.slice(70..80),
-            Bytes::new(),
-        ];
-        assert_eq!(held_buffer_bytes(&mut buffers), 60 + 10 + 10);
-        let mut buffers = vec![parent.clone(), parent.slice(10..20)];
-        assert_eq!(held_buffer_bytes(&mut buffers), 100);
-    }
-
-    /// An overlay keeps what was installed in it, and pushes what the source
-    /// it reads through keeps; a sub-source pushes its parent's.
-    #[test]
-    fn an_overlay_pushes_what_it_keeps_and_its_parents() {
-        let file: Arc<dyn LazyByteSource> =
-            Arc::new(BytesLazyByteSource::new(Bytes::from(vec![0u8; 64])));
-        let mut parent = PrefetchedSource::new(file);
-        parent.install(48, Bytes::from(vec![1u8; 16]));
-        let parent: Arc<dyn LazyByteSource> = Arc::new(parent);
-        let mut child =
-            PrefetchedSource::new(Arc::new(LazySubSource::new(Arc::clone(&parent), 32, 32)));
-        child.install(0, Bytes::from(vec![2u8; 4]));
-        let mut buffers = Vec::new();
-        child.held_buffers(&mut buffers);
-        assert_eq!(buffers.len(), 2, "its own and its parent's");
-        assert_eq!(held_buffer_bytes(&mut buffers), 4 + 16);
-        let mut tables = Vec::new();
-        child.held_tables(&mut tables);
-        assert_eq!(tables.len(), 2, "its table and its parent's");
-        let both = tables.iter().map(|&(_, bytes)| bytes).sum::<usize>();
-        assert!(both > 0, "a table with an entry holds heap");
-        parent.held_tables(&mut tables);
-        assert_eq!(
-            held_table_bytes(&mut tables),
-            both,
-            "a table reached twice counts once"
-        );
-    }
 
     #[tokio::test]
     async fn bytes_lazy_source_size_and_range() {

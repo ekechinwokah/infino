@@ -49,11 +49,10 @@ export type SchemaDescriptor = Record<string, string | { vector: number }>;
 /** Accepted shapes for `Table.append`. */
 export type AppendData = RowRecord[] | arrow.Table | arrow.RecordBatch | Buffer | Uint8Array;
 
-/** A column's index in the schema document: full-text, vector, or range. */
+/** A column's index in the schema document: full-text or vector. */
 export type ColumnIndex =
   | { kind: "fts"; analyzer: string; stopwords?: string; stemmer?: string; positions: boolean; stored: boolean; k1: number; b: number }
-  | { kind: "vector"; metric: Metric; rot_seed: string; rerank_codec: string }
-  | { kind: "range" };
+  | { kind: "vector"; metric: Metric; rot_seed: string; rerank_codec: string };
 /** One field of the schema document. `type` is the document's type vocabulary (`"i64"`, `"large_utf8"`, …); a vector column carries `dim`. */
 export interface SchemaField {
   id: number;
@@ -91,86 +90,12 @@ export interface SchemaPatch {
 }
 
 /**
- * What a preview operation of Infino Cloud answers with: the parsed JSON body
- * of the service's answer for that route, unchanged, under the field names
- * the service uses. A field the service left out is absent (not `null`), and
- * since the routes are in preview an answer may carry fields that are not
- * described anywhere in this package. The fields known today are those of
- * the matching response type in the Rust crate's `infino::hosted` module.
- *
- * Numbers are JavaScript numbers: the answer is read with `JSON.parse`, so an
- * integer above `Number.MAX_SAFE_INTEGER` (2^53 - 1) is rounded. The service
- * sends 64-bit integers in the millisecond timestamps (`*_ms`), the byte,
- * row, vector and token counts (`storage_bytes`, `logical_bytes`,
- * `bytes_read`, `rows`, `rows_committed`, `rows_total`, `vectors`,
- * `write_millitokens`, `inference_tokens`, `model_tokens`, a sync file's
- * `size`), which stay exact at any realistic size, and in the `hashes` of a
- * table card's `sketches`, which use the full 64 bits and are rounded. Use
- * the Python binding, which reads integers exactly, when those values matter.
- */
-export type HostedAnswer = Record<string, any>;
-
-/** Options of {@link Connection.find}, under the service's field names. */
-export interface FindOptions {
-  projection?: string[];
-  group_by?: string;
-  line_base?: string;
-  ignore_case?: boolean;
-  limit?: number;
-  rerank?: { question: string; k?: number };
-}
-
-/** Options of {@link Connection.tableCard}. */
-export interface TableCardOptions {
-  tier?: string;
-  question?: string;
-  whole?: number;
-  families?: number;
-  pattern?: string;
-  limit?: number;
-}
-
-/** Options of {@link Connection.promptCards}. */
-export interface PromptCardsOptions {
-  tier?: string;
-  question?: string;
-  overview?: boolean;
-}
-
-/** Options of {@link Connection.subAgent}, under the service's field names. */
-export interface SubAgentOptions {
-  table?: string;
-  tables?: string[];
-  projection?: string[];
-  k?: number;
-  answer?: boolean;
-  context?: string;
-  facts?: { row: RowRecord; table?: string }[];
-  include_transcript?: boolean;
-  max_turns?: number;
-  max_wall_secs?: number;
-  playbook?: string;
-}
-
-/**
- * What {@link Connection.load} takes: a load in the service's shape. Only
- * `source` is required; the other fields are passed through as given.
- */
-export interface LoadRequest {
-  source: { kind: string; bucket?: string; prefix?: string; region?: string; [field: string]: unknown };
-  table?: string;
-  format?: string;
-  [field: string]: unknown;
-}
-
-/**
  * Storage and cache config the `connect` URI can't carry. All optional.
  *
- * Which options apply depends on the backend: `apiKey`, `requestTimeoutMs` and
- * `allowHttp` are for a hosted (Infino Cloud) connection, while the
- * storage/cache options — `storageOptions`, `cacheDir`, `cacheBudgetBytes`,
- * `coldFetchMode`, `validate` — apply to **local connections only**; Infino
- * Cloud manages storage, so it ignores them.
+ * Which options apply depends on the backend: `apiKey` is for a hosted
+ * (Infino Cloud) connection, while the storage/cache options — `storageOptions`,
+ * `cacheDir`, `cacheBudgetBytes`, `coldFetchMode`, `validate` — apply to **local
+ * connections only**; Infino Cloud manages storage, so it ignores them.
  * `connectionMemoryBudgetBytes` applies to both.
  */
 export interface ConnectOptions {
@@ -206,62 +131,6 @@ export interface ConnectOptions {
    * `INFINO_API_KEY` environment variable when omitted.
    */
   apiKey?: string;
-  /**
-   * Deadline for each request on a hosted connection, in milliseconds, from
-   * connecting to the last byte of the answer. Past it the call throws an
-   * Error whose message starts with `Unavailable:`. Default 620000, a little
-   * past the longest a hosted request can run (600 s). A write that times out
-   * may still commit, so check before reissuing it. Ignored by local backends.
-   */
-  requestTimeoutMs?: number;
-  /**
-   * Allow a hosted target over plaintext `http://` to any host, such as
-   * `http://search.internal:8080/<db>` on a private network. Default
-   * `false`: `http://` is only accepted for loopback (`localhost`, `127.x`,
-   * `[::1]`). When set, the API key and data are sent unencrypted, so only
-   * use it on a network you trust.
-   */
-  allowHttp?: boolean;
-}
-
-/**
- * Makes a retried write commit once: a string key, or `{ scope, seq }` for
- * the `seq`th commit of the writer `scope` (a non-negative integer).
- */
-export type IdempotencyToken = string | { scope: string; seq: number };
-
-/** Options for `append` / `appendNamed`. */
-export interface AppendOptions {
-  /**
-   * When the table already holds this token, the call returns without
-   * appending again. Empty input records nothing. Refused for a table with
-   * no storage (`memory://`).
-   */
-  idempotencyToken?: IdempotencyToken;
-}
-
-/** Whether the write that carried a token committed. */
-export type IdempotencyTokenStatus =
-  | {
-      status: "committed";
-      /** The manifest the token was recorded in. */
-      manifestId: number;
-      /** When it committed, in milliseconds since the Unix epoch. */
-      committedMs: number;
-      /** For a `{ scope, seq }` token, the scope's latest committed number, at or past the one asked about. */
-      seq?: number;
-    }
-  /** The table never held the token, held it before `sinceMs`, or holds the scope at an earlier number. */
-  | { status: "absent" }
-  /** Retention may have dropped it after `sinceMs`: whether it committed is unknown. */
-  | { status: "expired" };
-
-function nativeToken(token: IdempotencyToken): { key?: string; scope?: string; seq?: number } {
-  if (typeof token === "string") return { key: token };
-  if (!Number.isSafeInteger(token.seq) || token.seq < 0) {
-    throw new RangeError(`idempotencyToken: seq must be a non-negative integer up to 2^53 - 1, got ${token.seq}`);
-  }
-  return { scope: token.scope, seq: token.seq };
 }
 
 /** Row counts returned by `update` / `delete`. */
@@ -380,31 +249,10 @@ export interface Bm25SearchOptions {
   /** BM25 `k1` for this search only, overriding the column's declared value.
    * Pass `k1` and `b` together or neither. Results stay exact; only pruning
    * power is traded. A pair you mean to keep belongs on the column
-   * (`IndexSpec.fts`). Not yet applied over a hosted (https://)
-   * connection, which scores with the column's declared values. */
+   * (`IndexSpec.fts`). */
   k1?: number;
   /** BM25 `b` for this search only; see {@link Bm25SearchOptions.k1}. */
   b?: number;
-  arrow?: boolean;
-}
-/** One clause of `bm25SearchFields`: a query text and the full-text columns
- * it searches. The text is read as `bm25Search` reads a query, tokenized by
- * each column's own analyzer. */
-export interface FieldClause {
-  query: string;
-  fields: string[];
-}
-/** Options for `bm25SearchFields`. */
-export interface Bm25FieldsOptions {
-  /** `"or"` (default): a row matching any clause is a hit; `"and"`: it must
-   * match every clause. Also the mode of each clause's bare terms. */
-  mode?: BoolMode;
-  /** What each named column's scores are multiplied by before a clause takes
-   * its best column; 1 for a column not named. Each must be finite and > 0;
-   * a weight on a column no clause searches has no effect. */
-  weights?: Record<string, number>;
-  /** Columns to return, e.g. `["_id", "body"]`; omit for `_id` + `score` only. */
-  projection?: string[];
   arrow?: boolean;
 }
 /** Text-predicate filter for `vectorSearch` (a pushdown pre-filter, not a
@@ -698,15 +546,11 @@ export class Table {
   /**
    * Append rows. Accepts an array of objects, an apache-arrow
    * Table/RecordBatch, or raw Arrow IPC bytes. Durable on return; one
-   * append == one commit. With `opts.idempotencyToken`, an append the table
-   * already holds returns without appending again.
+   * append == one commit.
    */
-  append(data: AppendData, opts: AppendOptions = {}): void {
+  append(data: AppendData): void {
     const input = writeInput(data);
-    const token = opts.idempotencyToken === undefined ? undefined : nativeToken(opts.idempotencyToken);
-    guard(this.remote, () =>
-      "rows" in input ? this.inner.appendRows(input.rows, token) : this.inner.append(input.ipc, token),
-    );
+    guard(this.remote, () => ("rows" in input ? this.inner.appendRows(input.rows) : this.inner.append(input.ipc)));
   }
 
   /**
@@ -714,39 +558,14 @@ export class Table {
    * this commit writes are keyed `data/<stem>-<uuid>.sf.parquet`, with the
    * stem the key-safe form of `sourceName` (lowercase `[a-z0-9_]`), so a
    * bucket listing shows where each came from. The table behaves exactly as
-   * after `append`, `opts` included; the name is a label on the object key.
-   * Not available on a hosted table.
+   * after `append`; the name is a label on the object key. Not available on
+   * a hosted table.
    */
-  appendNamed(data: AppendData, sourceName: string, opts: AppendOptions = {}): void {
+  appendNamed(data: AppendData, sourceName: string): void {
     const input = writeInput(data);
-    const token = opts.idempotencyToken === undefined ? undefined : nativeToken(opts.idempotencyToken);
     guard(this.remote, () =>
-      "rows" in input
-        ? this.inner.appendRowsNamed(input.rows, sourceName, token)
-        : this.inner.appendNamed(input.ipc, sourceName, token),
+      "rows" in input ? this.inner.appendRowsNamed(input.rows, sourceName) : this.inner.appendNamed(input.ipc, sourceName),
     );
-  }
-
-  /**
-   * Whether the write that carried `token` committed, as the table holds it
-   * now. Pass as `sinceMs` a time, in milliseconds since the Unix epoch,
-   * before the write was first tried.
-   */
-  idempotencyTokenStatus(token: IdempotencyToken, sinceMs: number): IdempotencyTokenStatus {
-    const out = guard(this.remote, () => this.inner.idempotencyTokenStatus(nativeToken(token), sinceMs));
-    switch (out.status) {
-      case "committed":
-        return {
-          status: "committed",
-          manifestId: out.manifestId as number,
-          committedMs: out.committedMs as number,
-          ...(out.seq == null ? {} : { seq: out.seq }),
-        };
-      case "absent":
-        return { status: "absent" };
-      default:
-        return { status: "expired" };
-    }
   }
 
   /** Ranked BM25 search; rows as records (or an Arrow `Table`). `score` is a
@@ -758,20 +577,6 @@ export class Table {
     rejectRemovedOptions("bm25Search", opts, REMOVED_SEARCH_OPTIONS);
     const buf = guard(this.remote, () =>
       this.inner.bm25Search(column, query, k, opts.mode, opts.projection, opts.k1, opts.b),
-    );
-    return decode(buf, opts.arrow);
-  }
-
-  /** Ranked BM25 over several full-text columns, scored *best fields*: each
-   * clause scores a row by its best column (the largest `weight × BM25` among
-   * its `fields`), and a row's score is the sum over the clauses it matches,
-   * as a multi-field `query_string` or `multi_match` of type `best_fields`
-   * ranks. Rows best first, ties by ascending `_id`. */
-  bm25SearchFields(clauses: FieldClause[], k: number, opts: Bm25FieldsOptions & { arrow: true }): arrow.Table;
-  bm25SearchFields(clauses: FieldClause[], k: number, opts?: Bm25FieldsOptions): RowRecord[];
-  bm25SearchFields(clauses: FieldClause[], k: number, opts: Bm25FieldsOptions = {}): RowRecord[] | arrow.Table {
-    const buf = guard(this.remote, () =>
-      this.inner.bm25SearchFields(clauses, k, opts.mode, opts.weights, opts.projection),
     );
     return decode(buf, opts.arrow);
   }
@@ -956,7 +761,8 @@ export class Connection {
    * by `id` when it carries one and by `name` otherwise; an unmatched field
    * is added, a different type changes the column, `dropped: true` retires
    * it, and a field not mentioned is untouched. `expectedSchemaId` is a
-   * compare-and-set against the current `schema_id`.
+   * compare-and-set against the current `schema_id`. Not yet available on a
+   * hosted (`https://`) connection; it raises an error there.
    */
   schema(name: string, patch?: SchemaPatch, expectedSchemaId?: number): TableSchema {
     const text = guard(this.remote, () =>
@@ -979,141 +785,6 @@ export class Connection {
   querySql(sql: string, opts?: QueryOptions): RowRecord[];
   querySql(sql: string, opts: QueryOptions = {}): RowRecord[] | arrow.Table {
     return decode(guard(this.remote, () => this.inner.querySql(sql)), opts.arrow);
-  }
-
-  // --- Preview operations of Infino Cloud ---
-  //
-  // Experimental: the signatures may change. Each is available on an Infino
-  // Cloud connection only and throws `Unsupported` on a local one. The agent
-  // operations (`find` to `graphFacts`) need the agent APIs enabled on the
-  // account; until then the service answers 403 and the error carries
-  // `status: 403`. Each returns the service's answer as it was sent (see
-  // `HostedAnswer`): unknown fields kept, absent fields absent.
-
-  /**
-   * Find every line of a full-text-indexed column that holds `literal`, with
-   * the columns that place it. **Experimental:** the signature may change.
-   * Infino Cloud only; needs the agent APIs enabled (403 otherwise).
-   */
-  find(table: string, field: string, literal: string, options: FindOptions = {}): HostedAnswer {
-    return this.hosted(() => this.inner.find(table, field, literal, JSON.stringify(options)));
-  }
-
-  /**
-   * Ask whether `rows`, which `statement` returned, answer `question`.
-   * **Experimental:** the signature may change. Infino Cloud only; needs the
-   * agent APIs enabled (403 otherwise).
-   */
-  validate(table: string, field: string, statement: string, rows: RowRecord[], question?: string): HostedAnswer {
-    return this.hosted(() => this.inner.validate(table, field, statement, JSON.stringify(rows), question));
-  }
-
-  /**
-   * Every join among `tables` (two to eight), each as a predicate ready for
-   * `ON`. **Experimental:** the signature may change. Infino Cloud only;
-   * needs the agent APIs enabled (403 otherwise).
-   */
-  joinKeys(tables: string[]): HostedAnswer {
-    return this.hosted(() => this.inner.joinKeys(tables));
-  }
-
-  /**
-   * One table's card: its schema with index roles, per-column statistics and
-   * sample rows. A table with no card yet throws with `status: 404`.
-   * **Experimental:** the signature may change. Infino Cloud only; needs the
-   * agent APIs enabled (403 otherwise).
-   */
-  tableCard(table: string, options: TableCardOptions = {}): HostedAnswer {
-    return this.hosted(() => this.inner.tableCard(table, JSON.stringify(options)));
-  }
-
-  /**
-   * Several tables' cards rendered as one text, ready to place in a prompt.
-   * **Experimental:** the signature may change. Infino Cloud only; needs the
-   * agent APIs enabled (403 otherwise).
-   */
-  promptCards(tables: string[], options: PromptCardsOptions = {}): HostedAnswer {
-    return this.hosted(() => this.inner.promptCards(tables, JSON.stringify(options)));
-  }
-
-  /**
-   * Hand `question` to the service's retrieval sub-agent and get the facts
-   * back. Each call runs a model loop billed to the account. The call is
-   * synchronous: it blocks the thread until the service answers, which can
-   * take as long as the connection's request timeout.
-   * **Experimental:** the signature may change. Infino Cloud only; needs the
-   * agent APIs enabled (403 otherwise).
-   */
-  subAgent(question: string, options: SubAgentOptions = {}): HostedAnswer {
-    return this.hosted(() => this.inner.subAgent(question, JSON.stringify(options)));
-  }
-
-  /**
-   * Expand `rows` of `table` to the rows of every other table they point at.
-   * Returns results only where the service has a graph for the database.
-   * **Experimental:** the signature may change. Infino Cloud only; needs the
-   * agent APIs enabled (403 otherwise).
-   */
-  graphExpand(table: string, rows: RowRecord[], query?: string, statement?: string): HostedAnswer {
-    return this.hosted(() => this.inner.graphExpand(table, JSON.stringify(rows), query, statement));
-  }
-
-  /**
-   * Run one SQL statement over `facts`, the facts the service's knowledge
-   * graph holds. Returns rows only where the service has a graph for the
-   * database. **Experimental:** the signature may change. Infino Cloud only;
-   * needs the agent APIs enabled (403 otherwise).
-   */
-  graphFacts(sql: string): HostedAnswer {
-    return this.hosted(() => this.inner.graphFacts(sql));
-  }
-
-  /**
-   * Start a load: the service reads the files at `request.source` and writes
-   * their rows into a table. Follow it with {@link Connection.loadStatus}.
-   * The call is synchronous: it blocks the thread until the service has
-   * accepted or refused the load, which can take as long as the connection's
-   * request timeout.
-   * **Experimental:** the signature may change. Infino Cloud only.
-   */
-  load(request: LoadRequest): HostedAnswer {
-    return this.hosted(() => this.inner.load(JSON.stringify(request)));
-  }
-
-  /** Where `table`'s load stands. **Experimental:** the signature may change. Infino Cloud only. */
-  loadStatus(table: string): HostedAnswer {
-    return this.hosted(() => this.inner.loadStatus(table));
-  }
-
-  /** Where the plan of a load that named no table stands. **Experimental:** the signature may change. Infino Cloud only. */
-  loadPlanStatus(plan: string): HostedAnswer {
-    return this.hosted(() => this.inner.loadPlanStatus(plan));
-  }
-
-  /**
-   * Cancel `table`'s load when it is running (returns the service's answer),
-   * or clear its record when it has ended (the service answers with no body:
-   * returns `null`). **Experimental:** the
-   * signature may change. Infino Cloud only.
-   */
-  cancelLoad(table: string): HostedAnswer | null {
-    return this.hosted(() => this.inner.cancelLoad(table));
-  }
-
-  /**
-   * Bring a table loaded with `sync` back in line with its source now. With
-   * `dryRun`, report the files that changed and apply nothing. The call is
-   * synchronous: it blocks the thread until the service answers, which can
-   * take as long as the connection's request timeout.
-   * **Experimental:** the signature may change. Infino Cloud only.
-   */
-  sync(table: string, dryRun = false): HostedAnswer {
-    return this.hosted(() => this.inner.sync(table, dryRun));
-  }
-
-  /** Run a native preview call and parse the JSON text it answers with. */
-  private hosted(call: () => string): any {
-    return JSON.parse(guard(this.remote, call));
   }
 }
 

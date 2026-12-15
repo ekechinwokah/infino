@@ -32,29 +32,15 @@
 //! ## What this does NOT cache
 //!
 //! Superfile *byte content* is cached one layer over, by
-//! [`DiskCacheStore`]. Each keeps to a limit of its own, and a metadata
-//! cache opened beside a table's disk cache also charges what it holds to
-//! that cache's budget ([`MetadataDiskCache::new`]), so the one
-//! budget covers everything the table keeps on the disk.
-//!
-//! ## Objects read in place
-//!
-//! A summaries section is not read whole: a handle keeps the section's
-//! file here and reads its groups back from it piecewise, for as long as
-//! the handle lives. Such an object is pinned ([`MetadataDiskCache::pin`])
-//! while a handle reads from it, so eviction passes over it whatever else
-//! fills the budget, and each piece is checked against a hash taken when
-//! the whole object was verified ([`MetadataDiskCache::read_range_verified`]).
+//! [`DiskCacheStore`](crate::supertable::reader_cache::DiskCacheStore).
+//! The two caches are independent and use separate byte budgets.
 
 use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::{self, Read, Seek, SeekFrom, Write},
-    mem,
+    fs,
     path::PathBuf,
     process,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -64,10 +50,7 @@ use bytes::Bytes;
 use dashmap::{DashMap, Entry};
 use tokio::task::spawn_blocking;
 
-use crate::{
-    supertable::{manifest::part::ContentHash, reader_cache::DiskCacheStore},
-    utils::trace::record,
-};
+use crate::{supertable::manifest::part::ContentHash, utils::trace::record};
 
 /// File-name prefix for a cached manifest part. The blake3 hex of the
 /// part's compressed bytes follows; the `.avro.zst` suffix mirrors the
@@ -82,25 +65,6 @@ const CACHE_TMP_SUFFIX: &str = ".tmp";
 /// Directory, beside a user table's cache, of its hidden vector index's
 /// cache.
 pub(crate) const HIDDEN_INDEX_CACHE_SUBDIR: &str = "hidden-index-metadata";
-/// How much of a cached object [`MetadataDiskCache::verify`] reads at a time.
-const VERIFY_CHUNK_BYTES: usize = 1 << 20;
-/// Headroom over an object a cache holds whole ([`MetadataDiskCache::keep_whole`]),
-/// in divisor form (`bytes + bytes / this`), for the smaller objects that
-/// share the cache with it (term-index slices, routing siblings).
-const KEPT_WHOLE_HEADROOM_DIVISOR: u64 = 10;
-
-/// An object a table's metadata cache keeps whole, whatever its configured
-/// budget: a load reads all of it, so a budget smaller than it would evict
-/// each piece before the next load read it back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeptWhole {
-    /// Every part, summaries section and rollup of the table's manifest.
-    Manifest,
-    /// A hidden vector index's state blob.
-    VectorStateBlob,
-    /// A hidden vector index's centroid section.
-    CentroidSection,
-}
 
 /// What a `get` found on disk for an indexed hash.
 enum CachedRead {
@@ -119,12 +83,6 @@ struct CacheEntry {
     /// Microseconds-since-construction of the last access. Monotonic
     /// per [`MetadataDiskCache`] instance; drives LRU eviction.
     last_access_us: AtomicU64,
-}
-
-/// The objects one manifest list names ([`MetadataDiskCache::note_listed`]).
-struct Listed {
-    manifest_id: u64,
-    hashes: HashSet<ContentHash>,
 }
 
 /// Snapshot of the metadata cache's load. Surfaced via
@@ -146,36 +104,13 @@ pub struct MetadataCacheStats {
 /// blocking task. A `get` verifies the bytes (blake3) in that same task.
 pub struct MetadataDiskCache {
     cache_root: PathBuf,
-    /// The budget the cache was opened with: working room for the objects
-    /// fetched a piece at a time (the term index's slices), on top of what
-    /// it holds whole.
-    configured_bytes: u64,
-    /// Room for the manifest kept whole ([`KeptWhole::Manifest`]), set to
-    /// its latest size, so the budget follows it as it grows and shrinks.
-    manifest_whole: AtomicU64,
-    /// Room for [`KeptWhole::VectorStateBlob`], likewise.
-    state_blob_whole: AtomicU64,
-    /// Room for [`KeptWhole::CentroidSection`], likewise.
-    centroid_section_whole: AtomicU64,
+    budget_bytes: AtomicU64,
     started_at: Instant,
     /// Accounting index: content hash → size + last-access. The bytes
     /// are on disk under [`Self::cache_path`]; this map exists only so
     /// eviction can pick victims without stat-ing the directory.
     entries: DashMap<ContentHash, CacheEntry>,
-    /// How many live [`CachePin`]s hold each object: an object a handle
-    /// reads in place, which eviction passes over. Kept apart from
-    /// `entries`, so a pin outlives its entry being removed and put again.
-    pins: DashMap<ContentHash, usize>,
-    /// The newest manifest list a loader over this cache was built from.
-    listed: Mutex<Option<Listed>>,
-    /// Objects an older list named and the newest does not. No load of the
-    /// newest list reads them, so the next put removes them first.
-    unlisted: Mutex<HashSet<ContentHash>>,
     current_bytes: AtomicU64,
-    /// The table's disk cache, whose budget what this cache holds is charged
-    /// to: growing evicts cache files there, least recently used first.
-    /// `None` for a cache with no disk cache beside it.
-    table_cache: Option<Arc<DiskCacheStore>>,
     n_hits: AtomicU64,
     n_misses: AtomicU64,
     n_evictions: AtomicU64,
@@ -194,55 +129,27 @@ impl MetadataDiskCache {
     /// pre-existing `part-<hex>.avro.zst` files and seeds the
     /// accounting index from them, so a freshly-opened process reuses
     /// the parts a prior run cached (restart survival).
-    ///
-    /// With `table_cache`, the disk cache of the same table, what this
-    /// cache holds is charged to that cache's budget, and what is on disk
-    /// already is charged at once. `None` for a cache with no disk cache
-    /// beside it.
-    pub fn new(
-        cache_root: PathBuf,
-        budget_bytes: u64,
-        table_cache: Option<Arc<DiskCacheStore>>,
-    ) -> io::Result<Arc<Self>> {
+    pub fn new(cache_root: PathBuf, budget_bytes: u64) -> std::io::Result<Arc<Self>> {
         fs::create_dir_all(&cache_root)?;
         let cache = Self {
             cache_root,
-            configured_bytes: budget_bytes,
-            manifest_whole: AtomicU64::new(0),
-            state_blob_whole: AtomicU64::new(0),
-            centroid_section_whole: AtomicU64::new(0),
+            budget_bytes: AtomicU64::new(budget_bytes),
             started_at: Instant::now(),
             entries: DashMap::new(),
-            pins: DashMap::new(),
-            listed: Mutex::new(None),
-            unlisted: Mutex::default(),
             current_bytes: AtomicU64::new(0),
-            table_cache,
             n_hits: AtomicU64::new(0),
             n_misses: AtomicU64::new(0),
             n_evictions: AtomicU64::new(0),
         };
         cache.scan_existing();
-        if let Some(table_cache) = &cache.table_cache {
-            table_cache.adopt_metadata(cache.current_bytes.load(Ordering::Acquire));
-        }
         Ok(Arc::new(cache))
     }
 
     /// The cache for this table's hidden vector index: its own directory,
-    /// [`HIDDEN_INDEX_CACHE_SUBDIR`], beside this one, opened with the same
-    /// configured budget and charged to the same disk cache. What this table
-    /// holds is not carried over; the hidden index holds its own objects.
-    pub(crate) fn for_hidden_index(&self) -> io::Result<Arc<Self>> {
-        // A table that lost the race to create its hidden index opens this
-        // folder a second time while the first cache over it is still
-        // alive. Both then charge the files in it until the first drops.
+    /// [`HIDDEN_INDEX_CACHE_SUBDIR`], beside this one, with the same budget.
+    pub(crate) fn for_hidden_index(&self) -> std::io::Result<Arc<Self>> {
         let parent = self.cache_root.parent().unwrap_or(&self.cache_root);
-        Self::new(
-            parent.join(HIDDEN_INDEX_CACHE_SUBDIR),
-            self.configured_bytes,
-            self.table_cache.clone(),
-        )
+        Self::new(parent.join(HIDDEN_INDEX_CACHE_SUBDIR), self.budget_bytes())
     }
 
     /// Walk the cache directory and register every well-formed cache
@@ -361,91 +268,40 @@ impl MetadataDiskCache {
     /// runs (a cancelled query) therefore leaves the cache as if it had
     /// waited: the part lands indexed and charged, never as a file the
     /// budget and eviction cannot see.
-    ///
-    /// Returns whether the bytes are in the cache afterwards, so a caller
-    /// that can read them back from here ([`Self::read_range`]) knows it
-    /// may let go of its own copy.
-    pub async fn put(self: &Arc<Self>, hash: ContentHash, bytes: Bytes) -> bool {
+    pub async fn put(self: &Arc<Self>, hash: ContentHash, bytes: Bytes) {
         if self.entries.contains_key(&hash) {
-            return true;
+            return;
         }
         let size = bytes.len() as u64;
         // A single part larger than the whole budget can never fit;
         // don't bother evicting everything for a doomed insert.
         if size > self.budget_bytes() {
-            return false;
+            return;
         }
-        // One task for the whole insert, so a caller dropped midway (a
-        // cancelled query) leaves the cache as if it had waited. A join
-        // error is a panic or a runtime shutting down. The cache is
-        // best-effort either way, so the caller carries on.
+        if !self.reserve(size) {
+            return;
+        }
         let cache = Arc::clone(self);
-        tokio::spawn(async move { cache.insert(hash, bytes).await })
-            .await
-            .unwrap_or(false)
-    }
-
-    /// Reserve room for `bytes`, charge the table's disk budget, and write
-    /// them under `hash`. Returns whether they are indexed afterwards.
-    async fn insert(self: Arc<Self>, hash: ContentHash, bytes: Bytes) -> bool {
-        let size = bytes.len() as u64;
-        // This cache's own room first. Reserving can evict many files at
-        // once (the budget drops when the table's manifest shrinks), so it
-        // runs as a blocking task, and what it evicts is given back to the
-        // table's disk budget before that is charged: a cache that is full
-        // swaps old metadata for new and costs the table's cache files
-        // nothing.
-        // What no manifest list names any more goes first.
-        let cache = Arc::clone(&self);
-        if !spawn_blocking(move || {
-            cache.remove_unlisted();
-            cache.reserve(size)
-        })
-        .await
-        .unwrap_or(false)
-        {
-            return false;
-        }
-        // The table's disk budget has to hold it too, which evicts cache
-        // files to make room. When it cannot, the object is not cached, as
-        // when this cache's own budget is full.
-        if let Some(table_cache) = &self.table_cache
-            && table_cache.charge_metadata(size).await.is_err()
-        {
-            // Reserved here and never charged there.
-            self.current_bytes.fetch_sub(size, Ordering::Release);
-            return false;
-        }
-        spawn_blocking(move || self.write_reserved(hash, &bytes))
-            .await
-            .unwrap_or(false)
-    }
-
-    /// Take `bytes` that left the disk, or were reserved and not written,
-    /// off this cache's count and off the table's disk budget.
-    fn give_back(&self, bytes: u64) {
-        self.current_bytes.fetch_sub(bytes, Ordering::Release);
-        if let Some(table_cache) = &self.table_cache {
-            table_cache.release_metadata(bytes);
-        }
+        // A join error is a panic or a runtime shutting down. The cache is
+        // best-effort either way, so the caller carries on.
+        let _ = spawn_blocking(move || cache.write_reserved(hash, &bytes)).await;
     }
 
     /// Write `bytes` under `hash` and index it, with `bytes.len()` already
     /// reserved. The reservation is given back when the write fails, or when
-    /// a concurrent put of the same hash indexed it first. Returns whether
-    /// the bytes are indexed afterwards.
-    fn write_reserved(&self, hash: ContentHash, bytes: &[u8]) -> bool {
+    /// a concurrent put of the same hash indexed it first.
+    fn write_reserved(&self, hash: ContentHash, bytes: &[u8]) {
         let size = bytes.len() as u64;
         let final_path = self.cache_path(&hash);
         let tmp_path = self.tmp_path(&hash);
-        if write_synced(&tmp_path, bytes)
+        if fs::write(&tmp_path, bytes)
             .and_then(|()| fs::rename(&tmp_path, &final_path))
             .is_err()
         {
             // Roll back the reservation; leave no partial tmp behind.
-            self.give_back(size);
+            self.current_bytes.fetch_sub(size, Ordering::Release);
             let _ = fs::remove_file(&tmp_path);
-            return false;
+            return;
         }
 
         // Commit into the accounting index. If a concurrent put raced us to
@@ -459,215 +315,8 @@ impl MetadataDiskCache {
                 });
             }
             Entry::Occupied(_) => {
-                self.give_back(size);
+                self.current_bytes.fetch_sub(size, Ordering::Release);
             }
-        }
-        true
-    }
-
-    /// Pin the object cached under `hash` for as long as the returned pin
-    /// lives: eviction passes over it, whatever else fills the budget, so a
-    /// handle that reads the object in place ([`Self::read_range_verified`])
-    /// does not find it gone midway. `None` when the object is not cached.
-    ///
-    /// A pinned object still counts against the budget, so pins that fill it
-    /// make later puts fail rather than evict them; a caller whose put fails
-    /// keeps its own copy. [`Self::remove`] and a corrupt read still take a
-    /// pinned object out: the first is an explicit erase, and a corrupt file
-    /// is of no use to its readers.
-    pub(crate) fn pin(self: &Arc<Self>, hash: ContentHash) -> Option<CachePin> {
-        // The pin is counted before the entry is looked up, and eviction
-        // checks it under the entry's lock (see `evict_unpinned`), so an
-        // object is either pinned before eviction looks or gone when the
-        // lookup runs, never evicted pinned.
-        *self.pins.entry(hash).or_insert(0) += 1;
-        let pin = CachePin {
-            cache: Arc::clone(self),
-            hash,
-        };
-        self.entries.contains_key(&hash).then_some(pin)
-    }
-
-    /// Release one pin of `hash`.
-    fn unpin(&self, hash: &ContentHash) {
-        if let Entry::Occupied(mut pins) = self.pins.entry(*hash) {
-            *pins.get_mut() -= 1;
-            if *pins.get() == 0 {
-                pins.remove();
-            }
-        }
-    }
-
-    /// Whether a pin holds `hash`.
-    fn is_pinned(&self, hash: &ContentHash) -> bool {
-        self.pins.contains_key(hash)
-    }
-
-    /// The size of the object cached under `hash`, when it is indexed.
-    pub(crate) fn size_of(&self, hash: &ContentHash) -> Option<u64> {
-        self.entries.get(hash).map(|entry| entry.size_bytes)
-    }
-
-    /// Read `len` bytes at `offset` of the object cached under `hash`,
-    /// without verifying them. What a reader of an object's head uses
-    /// before it [verifies](Self::verify) the object and learns the
-    /// hashes of the pieces it will read with
-    /// [`Self::read_range_verified`].
-    ///
-    /// Blocking: it reads the file on the calling thread.
-    ///
-    /// An object that is not indexed, or whose file is gone, is an error of
-    /// kind `NotFound`, and a gone file leaves the index as a `get` of it
-    /// would. A range past the object's end is `UnexpectedEof`.
-    pub(crate) fn read_range(
-        &self,
-        hash: &ContentHash,
-        offset: u64,
-        len: usize,
-    ) -> io::Result<Vec<u8>> {
-        let out = self.read_at(hash, offset, len)?;
-        self.touch(hash);
-        self.n_hits.fetch_add(1, Ordering::AcqRel);
-        Ok(out)
-    }
-
-    /// [`Self::read_range`], checked against `expected`, the hash of the
-    /// range taken when the whole object was verified ([`Self::verify`]).
-    /// For an object a reader keeps open for a handle's life and reads
-    /// piecewise, the summaries sections beside the manifest parts, so the
-    /// handle holds the pieces it has read, not the object, and still never
-    /// takes a piece the object did not hold.
-    ///
-    /// Blocking: it reads and hashes the range on the calling thread. A
-    /// caller on the runtime wraps it in a blocking task; the section
-    /// readers call it where they decode, which is already CPU on that
-    /// thread.
-    ///
-    /// A range that does not hash to `expected` is an error of kind
-    /// `InvalidData`, and the file is removed, as a `get` removes a corrupt
-    /// one: whatever reads the object next fetches it again. Otherwise as
-    /// [`Self::read_range`].
-    pub(crate) fn read_range_verified(
-        &self,
-        hash: &ContentHash,
-        offset: u64,
-        len: usize,
-        expected: &ContentHash,
-    ) -> io::Result<Vec<u8>> {
-        let out = self.read_at(hash, offset, len)?;
-        if ContentHash::of(&out) != *expected {
-            self.remove(hash);
-            self.n_misses.fetch_add(1, Ordering::AcqRel);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a range of a cached object does not hash to what it held when verified",
-            ));
-        }
-        self.touch(hash);
-        self.n_hits.fetch_add(1, Ordering::AcqRel);
-        Ok(out)
-    }
-
-    /// Read the object cached under `hash` end to end, check that it hashes
-    /// to `hash`, and return the hash of each of `ranges` (`(offset, len)`)
-    /// within it, for [`Self::read_range_verified`] to check the ranges
-    /// against later. The object is streamed, never held whole.
-    ///
-    /// Blocking: it reads and hashes the file on the calling thread.
-    ///
-    /// An object that does not hash to `hash`, such as a file a crash left
-    /// torn, is an error of kind `InvalidData`, and the file is removed, as
-    /// a `get` removes one. An object not indexed, or whose file is gone,
-    /// is `NotFound`. A range past the object's end is `UnexpectedEof`.
-    pub(crate) fn verify(
-        &self,
-        hash: &ContentHash,
-        ranges: &[(usize, usize)],
-    ) -> io::Result<Vec<ContentHash>> {
-        let mut file = self.open_indexed(hash)?;
-        let mut whole = blake3::Hasher::new();
-        let mut pieces: Vec<blake3::Hasher> =
-            ranges.iter().map(|_| blake3::Hasher::new()).collect();
-        let mut buffer = vec![0u8; VERIFY_CHUNK_BYTES];
-        let mut at = 0usize;
-        loop {
-            let n = match file.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            let chunk = &buffer[..n];
-            whole.update(chunk);
-            for ((offset, len), piece) in ranges.iter().zip(&mut pieces) {
-                let start = (*offset).max(at);
-                let end = offset.saturating_add(*len).min(at + n);
-                if start < end {
-                    piece.update(&chunk[start - at..end - at]);
-                }
-            }
-            at += n;
-        }
-        if ContentHash(*whole.finalize().as_bytes()) != *hash {
-            self.remove(hash);
-            self.n_misses.fetch_add(1, Ordering::AcqRel);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a cached object does not hash to its key",
-            ));
-        }
-        if ranges
-            .iter()
-            .any(|(offset, len)| offset.saturating_add(*len) > at)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "a range reaches past the cached object",
-            ));
-        }
-        self.touch(hash);
-        Ok(pieces
-            .into_iter()
-            .map(|piece| ContentHash(*piece.finalize().as_bytes()))
-            .collect())
-    }
-
-    /// Read `len` bytes at `offset` of the object cached under `hash`.
-    fn read_at(&self, hash: &ContentHash, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let mut file = self.open_indexed(hash)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut out = vec![0u8; len];
-        file.read_exact(&mut out)?;
-        Ok(out)
-    }
-
-    /// Open the file of the object cached under `hash`. `NotFound` when the
-    /// object is not indexed, or its file is gone, which drops the entry as
-    /// a `get` of it would.
-    fn open_indexed(&self, hash: &ContentHash) -> io::Result<File> {
-        if !self.entries.contains_key(hash) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "object is not in the metadata cache",
-            ));
-        }
-        match File::open(self.cache_path(hash)) {
-            Ok(file) => Ok(file),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // File vanished out from under the index (manual delete,
-                // external eviction). Drop the stale entry.
-                self.drop_entry(hash);
-                self.n_misses.fetch_add(1, Ordering::AcqRel);
-                Err(e)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Mark `hash` as just used, for LRU eviction.
-    fn touch(&self, hash: &ContentHash) {
-        if let Some(entry) = self.entries.get(hash) {
-            entry.last_access_us.store(self.now_us(), Ordering::Release);
         }
     }
 
@@ -710,21 +359,32 @@ impl MetadataDiskCache {
         )
     )]
     fn evict_at_least(&self, bytes_needed: u64) -> bool {
-        let mut candidates: Vec<(ContentHash, u64)> = self
+        let mut candidates: Vec<(ContentHash, u64, u64)> = self
             .entries
             .iter()
-            .filter(|e| !self.is_pinned(e.key()))
-            .map(|e| (*e.key(), e.value().last_access_us.load(Ordering::Acquire)))
+            .map(|e| {
+                (
+                    *e.key(),
+                    e.value().size_bytes,
+                    e.value().last_access_us.load(Ordering::Acquire),
+                )
+            })
             .collect();
         // Oldest-access first.
-        candidates.sort_by_key(|(_, last)| *last);
+        candidates.sort_by_key(|(_, _, last)| *last);
 
         let mut freed = 0u64;
-        for (hash, _) in candidates {
+        for (hash, size, _) in candidates {
             if freed >= bytes_needed {
                 break;
             }
-            if let Some(size) = self.evict_unpinned(&hash) {
+            // Atomic gate: only the caller that wins the remove runs
+            // the unlink + decrement, so concurrent evictions of the
+            // same victim can't double-count.
+            if self.entries.remove(&hash).is_some() {
+                let _ = fs::remove_file(self.cache_path(&hash));
+                self.current_bytes.fetch_sub(size, Ordering::Release);
+                self.n_evictions.fetch_add(1, Ordering::AcqRel);
                 freed = freed.saturating_add(size);
             }
         }
@@ -732,72 +392,17 @@ impl MetadataDiskCache {
         freed >= bytes_needed
     }
 
-    /// Evict `hash` unless a pin holds it, and return its size when it went.
-    /// Only the caller that wins the remove unlinks the file and gives back
-    /// its bytes, so concurrent evictions never count one twice. The pin is
-    /// checked under the entry's lock, which `pin` takes after counting its
-    /// pin, so a pin taken since the caller listed `hash` is seen. Blocking:
-    /// it unlinks the file.
-    fn evict_unpinned(&self, hash: &ContentHash) -> Option<u64> {
-        let (_, entry) = self
-            .entries
-            .remove_if(hash, |hash, _| !self.is_pinned(hash))?;
-        let _ = fs::remove_file(self.cache_path(hash));
-        self.give_back(entry.size_bytes);
-        self.n_evictions.fetch_add(1, Ordering::AcqRel);
-        Some(entry.size_bytes)
-    }
-
-    /// Note the objects manifest list `manifest_id` names that a reader
-    /// fetches again when they are gone: its parts, their routing siblings
-    /// and rollups. A list at least as
-    /// new as the last one noted retires what that one named, this one does
-    /// not and the cache holds, for the next put to remove first. One with the
-    /// same id replaces a list whose commit lost its race. An older list
-    /// changes nothing.
-    pub(crate) fn note_listed(&self, manifest_id: u64, hashes: HashSet<ContentHash>) {
-        let mut listed = self.listed.lock().expect("listed objects poisoned");
-        if listed
-            .as_ref()
-            .is_some_and(|last| last.manifest_id > manifest_id)
-        {
-            return;
-        }
-        let mut unlisted = self.unlisted.lock().expect("unlisted objects poisoned");
-        unlisted.retain(|hash| !hashes.contains(hash));
-        if let Some(last) = listed.take() {
-            unlisted.extend(
-                last.hashes
-                    .difference(&hashes)
-                    .filter(|hash| self.entries.contains_key(hash)),
-            );
-        }
-        *listed = Some(Listed {
-            manifest_id,
-            hashes,
-        });
-    }
-
-    /// Evict the objects no list names any more. One a pin holds stays, for eviction by size:
-    /// handles pin only summaries sections, which no list offers to retire. The unlinks run
-    /// without the lock, so a loader noting its list never waits on them. Blocking: it unlinks
-    /// their files.
-    fn remove_unlisted(&self) {
-        let retired = mem::take(&mut *self.unlisted.lock().expect("unlisted objects poisoned"));
-        for hash in &retired {
-            self.evict_unpinned(hash);
-        }
-    }
-
     /// Remove the entry for `hash` and its file. Blocking: it unlinks the file.
     pub(crate) fn remove(&self, hash: &ContentHash) {
         if let Some((_, entry)) = self.entries.remove(hash) {
             let _ = fs::remove_file(self.cache_path(hash));
-            self.give_back(entry.size_bytes);
+            self.current_bytes
+                .fetch_sub(entry.size_bytes, Ordering::Release);
         }
     }
 
     /// Whether `hash` is in the cache.
+    #[cfg(test)]
     pub(crate) fn contains(&self, hash: &ContentHash) -> bool {
         self.entries.contains_key(hash)
     }
@@ -806,37 +411,19 @@ impl MetadataDiskCache {
     /// reserved bytes. The on-disk file is left to the caller.
     fn drop_entry(&self, hash: &ContentHash) {
         if let Some((_, entry)) = self.entries.remove(hash) {
-            self.give_back(entry.size_bytes);
+            self.current_bytes
+                .fetch_sub(entry.size_bytes, Ordering::Release);
         }
     }
 
-    /// The current byte budget: what the held objects need ([`Self::keep_whole`])
-    /// plus the configured budget, which stays free for objects fetched a
-    /// piece at a time however large the held ones are.
+    /// The current byte budget.
     pub fn budget_bytes(&self) -> u64 {
-        [
-            &self.manifest_whole,
-            &self.state_blob_whole,
-            &self.centroid_section_whole,
-        ]
-        .iter()
-        .map(|room| room.load(Ordering::Acquire))
-        .fold(self.configured_bytes, u64::saturating_add)
+        self.budget_bytes.load(Ordering::Acquire)
     }
 
-    /// Keep `what`, now `bytes` long, whole: the budget covers it plus
-    /// headroom. Replaces what was held for `what` before, so when the
-    /// object shrinks the budget shrinks with it, and the next write evicts
-    /// what is no longer read: the parts no list names first
-    /// ([`Self::note_listed`]), then by last use.
-    pub(crate) fn keep_whole(&self, what: KeptWhole, bytes: u64) {
-        let with_headroom = bytes.saturating_add(bytes / KEPT_WHOLE_HEADROOM_DIVISOR);
-        let room = match what {
-            KeptWhole::Manifest => &self.manifest_whole,
-            KeptWhole::VectorStateBlob => &self.state_blob_whole,
-            KeptWhole::CentroidSection => &self.centroid_section_whole,
-        };
-        room.store(with_headroom, Ordering::Release);
+    /// Raise the budget to `floor_bytes` when it is lower. Never lowers it.
+    pub fn raise_budget(&self, floor_bytes: u64) {
+        self.budget_bytes.fetch_max(floor_bytes, Ordering::AcqRel);
     }
 
     /// Snapshot of the cache's load. Cheap: reads atomics + a
@@ -871,16 +458,6 @@ impl MetadataDiskCache {
     }
 }
 
-impl Drop for MetadataDiskCache {
-    /// The files stay on disk for the next open, which charges them again;
-    /// this cache's charge on the table's disk budget ends with it.
-    fn drop(&mut self) {
-        if let Some(table_cache) = &self.table_cache {
-            table_cache.release_metadata(self.current_bytes.load(Ordering::Acquire));
-        }
-    }
-}
-
 impl std::fmt::Debug for MetadataDiskCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetadataDiskCache")
@@ -890,49 +467,6 @@ impl std::fmt::Debug for MetadataDiskCache {
             .field("n_entries", &self.entries.len())
             .finish()
     }
-}
-
-/// A pin of one cached object ([`MetadataDiskCache::pin`]): while it lives,
-/// eviction passes over the object.
-pub(crate) struct CachePin {
-    cache: Arc<MetadataDiskCache>,
-    hash: ContentHash,
-}
-
-impl CachePin {
-    /// The cache holding the object.
-    pub(crate) fn cache(&self) -> &MetadataDiskCache {
-        &self.cache
-    }
-
-    /// The object's content hash.
-    pub(crate) fn hash(&self) -> &ContentHash {
-        &self.hash
-    }
-}
-
-impl Drop for CachePin {
-    fn drop(&mut self) {
-        self.cache.unpin(&self.hash);
-    }
-}
-
-impl std::fmt::Debug for CachePin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachePin")
-            .field("hash", &self.hash.to_hex())
-            .finish()
-    }
-}
-
-/// Write `bytes` to a new file at `path` and flush them to disk before
-/// returning, so a rename that publishes the file never publishes it
-/// ahead of its data: a crash leaves the old name or the whole file,
-/// never a torn one under the final name.
-fn write_synced(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 /// Build the on-disk file name for a cached part: `part-<hex>.avro.zst`.
@@ -976,7 +510,7 @@ mod tests {
     async fn put_then_get_roundtrips() {
         let root = tmp_root("roundtrip");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
 
         let bytes = b"compressed-part-bytes".to_vec();
         let h = hash_of(&bytes);
@@ -995,7 +529,7 @@ mod tests {
     async fn miss_on_unknown_hash() {
         let root = tmp_root("miss");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
         let h = hash_of(b"never-inserted");
         assert!(cache.get(&h).await.is_none());
         assert_eq!(cache.stats().n_misses, 1);
@@ -1003,72 +537,22 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_follows_what_the_cache_keeps_whole() {
-        let root = tmp_root("kept-whole-budget");
+    fn raise_budget_never_lowers_it() {
+        let root = tmp_root("raise-budget");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 100, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 100).expect("cache");
+        cache.raise_budget(50);
         assert_eq!(cache.budget_bytes(), 100);
-        // What is held comes on top of the configured budget, each hold with
-        // a tenth of headroom.
-        cache.keep_whole(KeptWhole::Manifest, 1_000);
-        assert_eq!(cache.budget_bytes(), 1_200);
-        cache.keep_whole(KeptWhole::CentroidSection, 2_000);
-        assert_eq!(cache.budget_bytes(), 3_400);
-        // A smaller manifest lowers the budget again.
-        cache.keep_whole(KeptWhole::Manifest, 0);
-        assert_eq!(cache.budget_bytes(), 2_300);
-        cache.keep_whole(KeptWhole::CentroidSection, 0);
-        assert_eq!(cache.budget_bytes(), 100);
+        cache.raise_budget(500);
+        assert_eq!(cache.budget_bytes(), 500);
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn a_smaller_manifest_evicts_what_no_load_reads_any_more() {
-        let root = tmp_root("kept-whole-shrinks");
-        let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 0, None).expect("cache");
-        let part = |tag: u8| Bytes::from(vec![tag; 100]);
-        // An old manifest of four 100-byte parts.
-        cache.keep_whole(KeptWhole::Manifest, 400);
-        for tag in [1, 2, 3, 4] {
-            assert!(cache.put(hash_of(&part(tag)), part(tag)).await);
-        }
-        // Its successor is smaller: parts 3 and 4 survive and part 5 is new.
-        cache.keep_whole(KeptWhole::Manifest, 300);
-        assert!(cache.get(&hash_of(&part(3))).await.is_some());
-        assert!(cache.get(&hash_of(&part(4))).await.is_some());
-        assert!(cache.put(hash_of(&part(5)), part(5)).await);
-        // Parts 1 and 2, which no load reads any more, made room.
-        for tag in [1, 2] {
-            assert!(!cache.contains(&hash_of(&part(tag))), "part {tag} evicted");
-        }
-        for tag in [3, 4, 5] {
-            assert!(cache.contains(&hash_of(&part(tag))), "part {tag} kept");
-        }
-        assert!(cache.stats().current_bytes <= cache.budget_bytes());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_hidden_index_cache_starts_from_the_configured_budget() {
-        let parent = tmp_root("hidden-budget");
-        let _ = fs::remove_dir_all(&parent);
-        let user = MetadataDiskCache::new(parent.join("manifest-parts"), 100, None).expect("cache");
-        user.keep_whole(KeptWhole::Manifest, 10_000);
-        let hidden = user.for_hidden_index().expect("hidden cache");
-        assert_eq!(
-            hidden.budget_bytes(),
-            100,
-            "the user manifest is not the hidden index's"
-        );
-        let _ = fs::remove_dir_all(&parent);
     }
 
     #[tokio::test]
     async fn a_hidden_index_cache_keeps_its_own_entries() {
         let parent = tmp_root("hidden-index");
         let _ = fs::remove_dir_all(&parent);
-        let cache = MetadataDiskCache::new(parent.join("parts"), 1 << 20, None).expect("cache");
+        let cache = MetadataDiskCache::new(parent.join("parts"), 1 << 20).expect("cache");
         let hidden = cache.for_hidden_index().expect("hidden index cache");
         assert_eq!(hidden.budget_bytes(), cache.budget_bytes());
 
@@ -1089,7 +573,7 @@ mod tests {
     async fn put_is_idempotent() {
         let root = tmp_root("idempotent");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
         let bytes = b"abc".to_vec();
         let h = hash_of(&bytes);
         cache.put(h, Bytes::copy_from_slice(&bytes)).await;
@@ -1103,7 +587,7 @@ mod tests {
     async fn oversized_part_is_not_cached() {
         let root = tmp_root("oversized");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 4, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 4).expect("cache");
         let bytes = b"way too big for a 4 byte budget".to_vec();
         let h = hash_of(&bytes);
         cache.put(h, Bytes::copy_from_slice(&bytes)).await;
@@ -1117,7 +601,7 @@ mod tests {
         let root = tmp_root("lru");
         let _ = fs::remove_dir_all(&root);
         // Budget fits two 10-byte parts but not three.
-        let cache = MetadataDiskCache::new(root.clone(), 25, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 25).expect("cache");
         let a = vec![1u8; 10];
         let b = vec![2u8; 10];
         let c = vec![3u8; 10];
@@ -1139,7 +623,7 @@ mod tests {
     async fn a_removed_entry_leaves_the_disk_and_the_budget() {
         let root = tmp_root("remove");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
         let bytes = b"superseded-bytes".to_vec();
         let h = hash_of(&bytes);
         cache.put(h, Bytes::copy_from_slice(&bytes)).await;
@@ -1159,7 +643,7 @@ mod tests {
     async fn corrupt_file_is_treated_as_miss() {
         let root = tmp_root("corrupt");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
         let bytes = b"genuine-bytes".to_vec();
         let h = hash_of(&bytes);
         cache.put(h, Bytes::copy_from_slice(&bytes)).await;
@@ -1182,11 +666,11 @@ mod tests {
         let bytes = b"survives-restart".to_vec();
         let h = hash_of(&bytes);
         {
-            let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+            let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
             cache.put(h, Bytes::copy_from_slice(&bytes)).await;
         }
         // New cache over the same root: index rebuilt from disk.
-        let reopened = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("reopen");
+        let reopened = MetadataDiskCache::new(root.clone(), 1 << 20).expect("reopen");
         assert_eq!(reopened.stats().n_entries, 1);
         assert_eq!(reopened.stats().current_bytes, bytes.len() as u64);
         assert_eq!(reopened.get(&h).await.expect("hit after restart"), bytes);
@@ -1213,8 +697,8 @@ mod tests {
     fn writes_of_one_part_use_distinct_temp_files() {
         let root = tmp_root("distinct-tmp");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
-        let other = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("other cache");
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
+        let other = MetadataDiskCache::new(root.clone(), 1 << 20).expect("other cache");
         let h = hash_of(b"part");
         assert_ne!(cache.tmp_path(&h), cache.tmp_path(&h));
         assert_ne!(cache.tmp_path(&h), other.tmp_path(&h));
@@ -1234,7 +718,7 @@ mod tests {
     async fn a_put_dropped_midway_still_lands_indexed_and_charged() {
         let root = tmp_root("dropped-put");
         let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20).expect("cache");
         let bytes = b"compressed-part-bytes".to_vec();
         let h = hash_of(&bytes);
 
@@ -1258,114 +742,6 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().ends_with(CACHE_TMP_SUFFIX));
         assert!(!leftover_tmp, "no temp file is left behind");
         assert_eq!(cache.get(&h).await.expect("hit"), bytes);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Put `bytes` into `cache` and return their hash.
-    async fn put_object(cache: &Arc<MetadataDiskCache>, bytes: &'static [u8]) -> ContentHash {
-        let hash = hash_of(bytes);
-        assert!(cache.put(hash, Bytes::from_static(bytes)).await);
-        hash
-    }
-
-    /// An object an older list named and the newest does not goes at the next
-    /// put, and only then. One no list ever named (a term-index slice) stays.
-    #[tokio::test]
-    async fn an_object_no_list_names_goes_at_the_next_put() {
-        let root = tmp_root("unlisted");
-        let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
-        let replaced = put_object(&cache, b"part replaced by a commit").await;
-        let kept = put_object(&cache, b"part both lists name").await;
-        let slice = put_object(&cache, b"term index slice").await;
-
-        cache.note_listed(1, HashSet::from([replaced, kept]));
-        cache.note_listed(2, HashSet::from([kept]));
-        assert!(
-            cache.contains(&replaced),
-            "removed by a put, not by the list"
-        );
-
-        let added = put_object(&cache, b"part the commit wrote").await;
-        assert!(!cache.contains(&replaced));
-        assert!(!cache.cache_path(&replaced).exists());
-        for hash in [kept, slice, added] {
-            assert!(cache.contains(&hash));
-        }
-        let stats = cache.stats();
-        assert_eq!(stats.n_evictions, 1);
-        assert_eq!(
-            stats.current_bytes,
-            [kept, slice, added]
-                .iter()
-                .filter_map(|hash| cache.size_of(hash))
-                .sum::<u64>()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// A pinned object no list names stays while the pin lives. No list offers the objects
-    /// handles pin today (summaries sections) to retire, so this guards the sweep should one be.
-    #[tokio::test]
-    async fn a_pinned_object_no_list_names_stays_while_pinned() {
-        let root = tmp_root("unlisted-pinned");
-        let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
-        let part = put_object(&cache, b"part a handle has pinned").await;
-        cache.note_listed(1, HashSet::from([part]));
-        let pin = cache.pin(part).expect("cached");
-        cache.note_listed(2, HashSet::new());
-
-        put_object(&cache, b"first part after").await;
-        assert!(cache.contains(&part), "pinned");
-        drop(pin);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// A list older than the last one noted retires nothing, and a newer list
-    /// that names an object again keeps it.
-    #[tokio::test]
-    async fn only_a_newer_list_retires_and_a_list_naming_it_again_keeps_it() {
-        let root = tmp_root("unlisted-order");
-        let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
-        let part = put_object(&cache, b"part").await;
-
-        cache.note_listed(2, HashSet::from([part]));
-        cache.note_listed(1, HashSet::new());
-        put_object(&cache, b"after an older list").await;
-        assert!(cache.contains(&part), "an older list is behind");
-
-        cache.note_listed(3, HashSet::new());
-        cache.note_listed(4, HashSet::from([part]));
-        put_object(&cache, b"after it is named again").await;
-        assert!(cache.contains(&part), "named again");
-
-        // A commit noted its list and lost the race; the list that won, at
-        // the same id, still names the part.
-        cache.note_listed(5, HashSet::new());
-        cache.note_listed(5, HashSet::from([part]));
-        put_object(&cache, b"after the list that won").await;
-        assert!(cache.contains(&part), "the list that won names it");
-
-        cache.note_listed(6, HashSet::new());
-        put_object(&cache, b"after a list without it").await;
-        assert!(!cache.contains(&part), "a newer list retires");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Only what the cache holds is retired, so a process that notes every
-    /// commit and puts nothing (a writer) keeps no list of what it never
-    /// cached.
-    #[tokio::test]
-    async fn only_cached_objects_are_retired() {
-        let root = tmp_root("unlisted-uncached");
-        let _ = fs::remove_dir_all(&root);
-        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
-        for commit in 0..3u8 {
-            cache.note_listed(u64::from(commit), HashSet::from([hash_of(&[commit])]));
-        }
-        assert!(cache.unlisted.lock().expect("unlisted").is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

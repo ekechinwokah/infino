@@ -208,31 +208,6 @@ impl KeyKind {
     }
 }
 
-/// Whether keys built from values of type `a` mean the same as keys of
-/// type `b`, the type `a`'s values are now read as: the same kind, no
-/// narrower and, for dates and timestamps, the same unit. A wider integer
-/// or float keeps its values, so its keys too; a narrower one rounds or
-/// nulls some (`1.00000001` read as `Float32` is `1.0`), and a day count
-/// read as nanoseconds is another value. A time zone does not change a
-/// timestamp's stored value.
-pub(crate) fn same_keys(a: &DataType, b: &DataType) -> bool {
-    let is_time = |t: &DataType| {
-        matches!(
-            t,
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
-        )
-    };
-    match (a, b) {
-        (DataType::Timestamp(x, _), DataType::Timestamp(y, _)) => x == y,
-        _ if is_time(a) || is_time(b) => a == b,
-        _ => {
-            KeyKind::of(a).is_some()
-                && KeyKind::of(a) == KeyKind::of(b)
-                && a.primitive_width() <= b.primitive_width()
-        }
-    }
-}
-
 /// The key of a signed value.
 pub(crate) fn signed_key(v: i64) -> u64 {
     (v as u64) ^ SIGN_BIT
@@ -405,7 +380,7 @@ fn encode_directory(columns: &[ColumnEntry], blocks: &[BlockEntry]) -> Vec<u8> {
 
 /// Feed `array`'s non-null values to `sink` as `(key, row)`, row `i` of the
 /// array being `first_row + i`.
-pub(crate) fn push_keys(
+fn push_keys(
     array: &dyn Array,
     kind: KeyKind,
     first_row: u32,
@@ -662,11 +637,6 @@ struct BlockDir {
 }
 
 impl RangeDirectory {
-    /// Heap bytes the parsed directory holds.
-    pub(crate) fn held_bytes(&self) -> usize {
-        self.columns.len() * size_of::<ColumnDir>() + self.blocks.len() * size_of::<BlockDir>()
-    }
-
     /// Parse the directory from `bytes`, which must start at the region's
     /// first byte and hold at least the directory; `region_len` is the
     /// whole region's length, the bound every block must fit in.
@@ -916,58 +886,6 @@ impl RangeColumn<'_> {
         Ok(n)
     }
 
-    /// [`Self::count`] of each of `ranges` (`lo..=hi` pairs), with each block
-    /// of `boundary` checked and its keys decoded once, however many ranges
-    /// cut it: a histogram's adjacent buckets share their cut blocks. A cut
-    /// block's keys are in order, so a range's share of them is found by
-    /// two binary searches, and no row id is decoded.
-    pub(crate) fn counts(
-        &self,
-        ranges: &[(u64, u64)],
-        boundary: &[(usize, &[u8])],
-    ) -> Result<Vec<u64>, String> {
-        let mut keys = boundary
-            .iter()
-            .map(|&(b, bytes)| Ok((b, self.block_keys(b, bytes)?)))
-            .collect::<Result<Vec<(usize, Vec<u64>)>, String>>()?;
-        keys.sort_unstable_by_key(|(b, _)| *b);
-        ranges
-            .iter()
-            .map(|&(lo, hi)| {
-                let mut n = 0u64;
-                for b in self.blocks_in(lo, hi) {
-                    if self.covered(b, lo, hi) {
-                        n += u64::from(self.directory.blocks[b].n);
-                        continue;
-                    }
-                    let at = keys
-                        .binary_search_by_key(&b, |(at, _)| *at)
-                        .map_err(|_| "range index: a boundary block was not fetched")?;
-                    let block = &keys[at].1;
-                    let inside =
-                        block.partition_point(|&k| k <= hi) - block.partition_point(|&k| k < lo);
-                    n += inside as u64;
-                }
-                Ok(n)
-            })
-            .collect()
-    }
-
-    /// The keys of block `b` (its `bytes`), in key order, its CRC checked.
-    fn block_keys(&self, b: usize, bytes: &[u8]) -> Result<Vec<u64>, String> {
-        let block = &self.directory.blocks[b];
-        if crc32c(bytes) != block.crc {
-            return Err("range index: block CRC mismatch".into());
-        }
-        let n = usize::from(block.n);
-        let mut keys = Vec::with_capacity(n);
-        for_each_lane(bytes, 0, n, block.key_width, |delta| {
-            keys.push(block.first_key + delta);
-        })
-        .ok_or_else(|| "range index: block shorter than its payload".to_string())?;
-        Ok(keys)
-    }
-
     /// Every row holding a value in `lo..=hi`, from `span`, the bytes of
     /// [`Self::span_of`]`(`[`Self::blocks_in`]`(lo, hi))`.
     pub(crate) fn rows(&self, lo: u64, hi: u64, span: &[u8]) -> Result<RoaringBitmap, String> {
@@ -1067,29 +985,22 @@ impl RangeColumn<'_> {
     }
 }
 
-#[cfg(kani)]
-mod proofs;
-
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
 
     use arrow::compute::kernels::cmp::{eq, gt};
     use arrow_array::{
         BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
         LargeStringArray, UInt16Array,
     };
-    use arrow_schema::{Field, Schema, TimeUnit};
-    use async_trait::async_trait;
+    use arrow_schema::{Field, Schema};
     use bytes::Bytes;
 
     use super::*;
     use crate::{
         superfile::{
-            BytesLazyByteSource, LazyByteSource, LazyByteSourceError, SuperfileReader,
+            BytesLazyByteSource, LazyByteSource, SuperfileReader,
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
         },
         supertable::schema::{FieldId, with_field_id},
@@ -1155,27 +1066,6 @@ mod tests {
             "the estimate is off by at most the two cut blocks"
         );
         (rows, count)
-    }
-
-    /// Keys carry over a change only when they still count the same unit.
-    #[test]
-    fn keys_carry_over_a_widening_but_not_a_narrowing_or_a_change_of_unit() {
-        let ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        let ns_utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
-        let ms = DataType::Timestamp(TimeUnit::Millisecond, None);
-        assert!(same_keys(&DataType::Int32, &DataType::Int64));
-        assert!(same_keys(&DataType::UInt8, &DataType::UInt64));
-        assert!(same_keys(&DataType::Float32, &DataType::Float64));
-        assert!(!same_keys(&DataType::Float64, &DataType::Float32));
-        assert!(!same_keys(&DataType::Int64, &DataType::Int32));
-        assert!(same_keys(&DataType::Date32, &DataType::Date32));
-        assert!(same_keys(&ns, &ns_utc));
-        assert!(!same_keys(&DataType::Date32, &ns));
-        assert!(!same_keys(&DataType::Date32, &DataType::Date64));
-        assert!(!same_keys(&ms, &ns));
-        assert!(!same_keys(&DataType::Int64, &ns));
-        assert!(!same_keys(&DataType::Int64, &DataType::Float64));
-        assert!(!same_keys(&DataType::LargeUtf8, &DataType::LargeUtf8));
     }
 
     /// A one-row superfile's region, with two indexed columns, parses and
@@ -1318,43 +1208,6 @@ mod tests {
             let want = oracle(&values, |v: f64| lo <= v && v <= hi);
             assert_eq!(rows, want, "rows of [{lo}, {hi}]");
             assert_eq!(count, want.len(), "count of [{lo}, {hi}]");
-        }
-
-        // Every range at once, as a histogram's buckets are counted: each
-        // cut block read once for all of them, adjacent buckets sharing
-        // theirs, beside an empty range and a single value.
-        /// Width of one bucket of the many-range count.
-        const BUCKET: f64 = 100.0;
-        /// Buckets of the many-range count, from -1000 up.
-        const BUCKETS: usize = 20;
-        let mut ranges: Vec<(f64, f64)> = (0..BUCKETS)
-            .map(|i| {
-                let lo = -1000.0 + i as f64 * BUCKET;
-                (lo, lo + BUCKET - 0.25)
-            })
-            .collect();
-        ranges.extend([(10.0, 5.0), (500.25, 500.25), (-5000.0, 5000.0)]);
-        let keyed: Vec<(u64, u64)> = ranges
-            .iter()
-            .map(|&(lo, hi)| (float_key(lo), float_key(hi)))
-            .collect();
-        let mut cut: Vec<usize> = keyed
-            .iter()
-            .flat_map(|&(lo, hi)| column.boundary_blocks(lo, hi))
-            .collect();
-        cut.sort_unstable();
-        cut.dedup();
-        let boundary: Vec<(usize, &[u8])> = cut
-            .into_iter()
-            .map(|b| {
-                let at = column.block_span(b);
-                (b, &region[at.start as usize..at.end as usize])
-            })
-            .collect();
-        let counts = column.counts(&keyed, &boundary).expect("counts");
-        for (&(lo, hi), count) in ranges.iter().zip(counts) {
-            let want = oracle(&values, |v: f64| lo <= v && v <= hi).len();
-            assert_eq!(count, want, "count of [{lo}, {hi}] among many");
         }
     }
 
@@ -1531,13 +1384,13 @@ mod tests {
             let (lo_key, hi_key) = (float_key(lo), float_key(hi));
             let want = oracle(&price, |v: f64| lo <= v && v <= hi);
             let rows = reader
-                .range_rows(id("price"), &DataType::Float64, lo_key, hi_key, None)
+                .range_rows(id("price"), KeyKind::Float, lo_key, hi_key, None)
                 .await
                 .expect("rows")
                 .expect("price is indexed");
             assert_eq!(rows, want, "{what}: price rows in [{lo}, {hi}]");
             let count = reader
-                .range_count(id("price"), &DataType::Float64, lo_key, hi_key)
+                .range_count(id("price"), KeyKind::Float, lo_key, hi_key)
                 .await
                 .expect("count")
                 .expect("price is indexed");
@@ -1546,7 +1399,7 @@ mod tests {
         let rows = reader
             .range_rows(
                 id("qty"),
-                &DataType::Int32,
+                KeyKind::Signed,
                 signed_key(-3),
                 signed_key(3),
                 None,
@@ -1561,206 +1414,13 @@ mod tests {
         );
         // A column the region does not hold, or one keyed another way, is
         // left to a scan.
-        for (column, data_type) in [("title", DataType::LargeUtf8), ("price", DataType::Int64)] {
+        for (column, kind) in [("title", KeyKind::Signed), ("price", KeyKind::Signed)] {
             let none = reader
-                .range_rows(id(column), &data_type, 0, u64::MAX, None)
+                .range_rows(id(column), kind, 0, u64::MAX, None)
                 .await
                 .expect("rows");
-            assert!(none.is_none(), "{what}: {column} as {data_type:?}");
+            assert!(none.is_none(), "{what}: {column} as {kind:?}");
         }
-    }
-
-    /// [`BytesLazyByteSource`] counting the reads it serves.
-    struct CountingSource {
-        inner: BytesLazyByteSource,
-        reads: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl LazyByteSource for CountingSource {
-        fn size(&self) -> u64 {
-            self.inner.size()
-        }
-
-        async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.range(start, len).await
-        }
-
-        fn try_get_range_sync(&self, start: u64, len: u64) -> Option<Bytes> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.try_get_range_sync(start, len)
-        }
-    }
-
-    /// Blocks of the batched-ends fixture's `seq` column.
-    const ENDS_BLOCKS: usize = 40;
-    /// Every this-many rows is kept by the sparse walk; the rest are skipped.
-    const ENDS_KEPT_EVERY: u32 = 500;
-    /// Rows the walks ask for.
-    const ENDS_K: usize = 10;
-    /// Rows the few-kept walks leave unskipped, fewer than [`ENDS_K`].
-    const ENDS_FEW_KEPT: u32 = 5;
-
-    /// A sparse walk over many blocks reads them in runs, not one at a time, and keeps what a
-    /// block-by-block walk keeps.
-    #[tokio::test]
-    async fn range_ends_reads_its_blocks_in_runs() {
-        // A superfile of ENDS_BLOCKS blocks of `seq` (the row number), opened lazily over a
-        // source counting its reads; walks for ENDS_K rows.
-        //  - skipping every row but each ENDS_KEPT_EVERY-th, both directions: the oracle's rows,
-        //    in two reads (the directory and one run);
-        //  - skipping nothing: the oracle's rows, in one read of one block;
-        //  - keeping only the first ENDS_FEW_KEPT rows, ascending, or the last, descending:
-        //    those rows, in one read, rather than doubling runs to the interval's far end.
-        // This test pins the runs' sizing and their answer.
-        let rows = (ENDS_BLOCKS * BLOCK_VALUES) as i64;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("_id", DataType::Decimal128(38, 0), false),
-            Field::new("seq", DataType::Int64, false),
-            Field::new("title", DataType::LargeUtf8, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(
-                    Decimal128Array::from_iter_values((0..rows).map(i128::from))
-                        .with_precision_and_scale(38, 0)
-                        .expect("decimal"),
-                ),
-                Arc::new(Int64Array::from_iter_values(0..rows)),
-                Arc::new(LargeStringArray::from_iter_values(
-                    (0..rows).map(|i| format!("row {i}")),
-                )),
-            ],
-        )
-        .expect("batch");
-        let opts = BuilderOptions::new(
-            Arc::clone(&schema),
-            "_id",
-            vec![FtsConfig::new("title")],
-            vec![],
-        )
-        .with_range_columns(vec!["seq".into()]);
-        let mut builder = SuperfileBuilder::new(opts.clone()).expect("builder");
-        builder.add_batch(&batch, &[]).expect("batch");
-        let bytes = Bytes::from(builder.finish().expect("finish"));
-        let seq = opts.field_id_of_column("seq").expect("field id");
-        let source = Arc::new(CountingSource {
-            inner: BytesLazyByteSource::new(bytes),
-            reads: AtomicUsize::new(0),
-        });
-        let reader = SuperfileReader::open_lazy(Arc::clone(&source) as Arc<dyn LazyByteSource>)
-            .await
-            .expect("lazy open");
-        let n = rows as u32;
-        let sparse: RoaringBitmap = (0..n).filter(|r| r % ENDS_KEPT_EVERY != 0).collect();
-        let few_low: RoaringBitmap = (ENDS_FEW_KEPT..n).collect();
-        let few_high: RoaringBitmap = (0..n - ENDS_FEW_KEPT).collect();
-        for (skip, descending, reads) in [
-            (&sparse, true, 2),
-            (&sparse, false, 1),
-            (&RoaringBitmap::new(), true, 1),
-            (&few_low, false, 1),
-            (&few_high, true, 1),
-        ] {
-            source.reads.store(0, Ordering::SeqCst);
-            let ends = reader
-                .range_ends(
-                    seq,
-                    &DataType::Int64,
-                    (0, u64::MAX),
-                    ENDS_K,
-                    descending,
-                    skip,
-                )
-                .await
-                .expect("ends")
-                .expect("seq is indexed");
-            let mut kept: Vec<u32> = (0..n).filter(|r| !skip.contains(*r)).collect();
-            if descending {
-                kept.reverse();
-            }
-            let want: Vec<(u64, u32)> = kept[..ENDS_K.min(kept.len())]
-                .iter()
-                .map(|&r| (signed_key(i64::from(r)), r))
-                .collect();
-            assert_eq!(ends.pairs, want, "descending {descending}");
-            assert_eq!(
-                source.reads.load(Ordering::SeqCst),
-                reads,
-                "descending {descending}, {} skipped",
-                skip.len()
-            );
-        }
-    }
-
-    /// An interval the footer's statistics show holds every row of the file
-    /// is answered with every row, and nothing read.
-    #[tokio::test]
-    async fn an_interval_holding_every_row_reads_no_range_index() {
-        // The fixture, opened lazily over a source counting its reads.
-        //  - `qty` over its lowest to highest value: every row, by `range_rows`, `range_count`
-        //    and `range_estimate`, with no read;
-        //  - `qty` leaving out its lowest value: the oracle's rows, read from the index;
-        //  - `price`, a float with NULLs, over every value: the oracle's rows, read from the
-        //    index, as its statistics are not judged.
-        // This test pins the statistics' answer and where it does not apply.
-        let (opts, bytes) = fixture_superfile();
-        let id = |column: &str| opts.field_id_of_column(column).expect("field id");
-        let source = Arc::new(CountingSource {
-            inner: BytesLazyByteSource::new(bytes),
-            reads: AtomicUsize::new(0),
-        });
-        let reader = SuperfileReader::open_lazy(Arc::clone(&source) as Arc<dyn LazyByteSource>)
-            .await
-            .expect("lazy open");
-        let (price, qty) = fixture_values();
-        let (lowest, highest) = (
-            *qty.iter().min().expect("rows"),
-            *qty.iter().max().expect("rows"),
-        );
-        let every_row: RoaringBitmap = (0..SUPERFILE_ROWS as u32).collect();
-        let (lo, hi) = (
-            signed_key(i64::from(lowest)),
-            signed_key(i64::from(highest)),
-        );
-        source.reads.store(0, Ordering::SeqCst);
-        let rows = reader
-            .range_rows(id("qty"), &DataType::Int32, lo, hi, None)
-            .await
-            .expect("rows");
-        let count = reader
-            .range_count(id("qty"), &DataType::Int32, lo, hi)
-            .await
-            .expect("count");
-        let estimate = reader
-            .range_estimate(id("qty"), &DataType::Int32, lo, hi)
-            .await
-            .expect("estimate");
-        assert_eq!(rows, Some(every_row));
-        assert_eq!(count, Some(SUPERFILE_ROWS as u64));
-        assert_eq!(estimate, Some(SUPERFILE_ROWS as u64));
-        assert_eq!(source.reads.load(Ordering::SeqCst), 0, "nothing read");
-
-        let qty: Vec<Option<i32>> = qty.into_iter().map(Some).collect();
-        let narrower = signed_key(i64::from(lowest) + 1);
-        let rows = reader
-            .range_rows(id("qty"), &DataType::Int32, narrower, hi, None)
-            .await
-            .expect("rows")
-            .expect("qty is indexed");
-        assert_eq!(rows, oracle(&qty, |v: i32| v > lowest));
-        assert!(source.reads.load(Ordering::SeqCst) > 0, "the index is read");
-
-        source.reads.store(0, Ordering::SeqCst);
-        let rows = reader
-            .range_rows(id("price"), &DataType::Float64, 0, u64::MAX, None)
-            .await
-            .expect("rows")
-            .expect("price is indexed");
-        assert_eq!(rows, oracle(&price, |_: f64| true));
-        assert!(source.reads.load(Ordering::SeqCst) > 0, "the index is read");
     }
 
     #[tokio::test]
@@ -1825,7 +1485,7 @@ mod tests {
         let carried = SuperfileReader::open(Bytes::from(out)).expect("open carried");
         assert_ranges(&carried, &opts, "carried under the new schema").await;
         let added = carried
-            .range_rows(added_id, &DataType::Int64, 0, u64::MAX, None)
+            .range_rows(added_id, KeyKind::Signed, 0, u64::MAX, None)
             .await
             .expect("rows");
         assert!(added.is_none(), "a column the body lacks is not indexed");
@@ -1856,7 +1516,7 @@ mod tests {
             SuperfileReader::open(Bytes::from(builder.finish().expect("finish"))).expect("open");
         let price = opts.field_id_of_column("price").expect("field id");
         let rows = reader
-            .range_rows(price, &DataType::Float64, 0, u64::MAX, None)
+            .range_rows(price, KeyKind::Float, 0, u64::MAX, None)
             .await
             .expect("rows");
         assert!(rows.is_none());
@@ -1960,7 +1620,7 @@ mod tests {
                     // sizing nothing by `k`.
                     for k in [1, 5, 10, 40, TIE_ROWS, usize::MAX] {
                         let ends = reader
-                            .range_ends(field, &DataType::Int64, all, k, descending, &skip)
+                            .range_ends(field, KeyKind::Signed, all, k, descending, &skip)
                             .await
                             .expect("ends")
                             .expect("level is indexed");

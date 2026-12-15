@@ -11,14 +11,9 @@
 //! reads a handful of columns of them. So they live here, grouped by
 //! Arrow type into a few record batches whose rows are (column,
 //! superfile) pairs, with a directory from column to its rows. A handle
-//! keeps the section's header and decodes a type group the first time a
-//! query asks for a column in it, reading the group's bytes back from the
-//! table's metadata disk cache, where the loader wrote the section; only
-//! a section with no cache to read from keeps its bytes. So an open table
-//! costs each section's header, not its bytes, which at thousands of
-//! columns over thousands of superfiles are most of the manifest's
-//! weight. A bound read out of a group is a slice of the group's arrays,
-//! never a buffer of its own.
+//! keeps the section's bytes and decodes a type group the first time a
+//! query asks for a column in it; a bound read out of a group is a slice
+//! of the group's arrays, never a buffer of its own.
 //!
 //! Layout, little-endian:
 //!
@@ -53,25 +48,21 @@ use std::{
     collections::HashMap,
     fmt,
     io::Cursor,
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU8, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
 use arrow::{
-    array::make_comparator,
     buffer::{NullBuffer, OffsetBuffer},
-    compute::{SortOptions, concat},
+    compute::concat,
     ipc::{reader::StreamReader, writer::StreamWriter},
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, ListArray, RecordBatch, StructArray, UInt32Array, UInt64Array,
-    cast::AsArray, new_null_array, types::UInt64Type,
+    new_null_array,
 };
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
-use datafusion::{logical_expr::type_coercion::binary::comparison_coercion, scalar::ScalarValue};
+use datafusion::scalar::ScalarValue;
 use thiserror::Error;
 use tracing::warn;
 use uuid::Uuid;
@@ -79,10 +70,9 @@ use uuid::Uuid;
 use crate::supertable::{
     manifest::{
         SuperfileEntry, column_hll,
-        disk_cache::{CachePin, MetadataDiskCache},
         encoding::stats_ipc_options,
-        hll::{HLL_REGISTERS, HllSketch},
-        list::{ScalarStatsAgg, ScalarValueCounts, held_rows, value_order},
+        hll::HllSketch,
+        list::{ScalarStatsAgg, ScalarValueCounts},
         part::{ContentHash, PartId},
     },
     schema::FieldId,
@@ -160,12 +150,6 @@ pub enum SummariesError {
     Malformed(String),
     #[error("summaries section arrow: {0}")]
     Arrow(String),
-    /// A group's bytes could not be read back from the metadata disk cache
-    /// the section was parsed through: the file is gone, shorter than the
-    /// group table says, or the range does not hash to what it held when
-    /// the section was verified.
-    #[error("summaries section bytes could not be read back from the metadata cache: {0}")]
-    CacheRead(String),
 }
 
 impl SummariesError {
@@ -194,37 +178,12 @@ struct Group {
     sum: Option<ArrayRef>,
     hll: Option<BinaryArray>,
     value_counts: Option<ListArray>,
-    /// The sketches of the group's larger value tables, by row, each taken
-    /// the first time it is asked for (see [`ColumnRow::values_sketch`]).
-    values_sketches: Mutex<HashMap<usize, HllSketch>>,
-    /// Whether each row's value table can be searched (see [`table_searchable`]), checked the first
-    /// time an `=` or `IN` reads it: a byte per row, none when the group keeps no tables.
-    searchable: Box<[AtomicU8]>,
 }
-
-/// A row's table not yet checked, in [`Group::searchable`].
-const TABLE_UNCHECKED: u8 = 0;
-/// A row's table checked and searchable.
-const TABLE_SEARCHABLE: u8 = 1;
-/// A row's table checked and not searchable: it settles no literal.
-const TABLE_UNSEARCHABLE: u8 = 2;
-
-/// [`Group::searchable`] for a group of `rows`, every table unchecked.
-fn unchecked_tables(value_counts: Option<&ListArray>, rows: usize) -> Box<[AtomicU8]> {
-    let rows = if value_counts.is_some() { rows } else { 0 };
-    (0..rows).map(|_| AtomicU8::new(TABLE_UNCHECKED)).collect()
-}
-
-/// The fewest entries a value table holds for its sketch to be kept once
-/// taken: its counts alone then take more than the sketch, so the kept
-/// sketches never take more than the tables they stand for. A smaller
-/// table is sketched each time; it hashes fewer values than this.
-const SKETCH_KEPT_ENTRIES: usize = HLL_REGISTERS / size_of::<u64>() + 1;
 
 /// One column's statistics for one superfile, read in place from the
 /// decoded group: each accessor reads the one array it needs. The value
 /// table alone is built on request, since building it converts every
-/// value; an `=` or `IN` reads it to skip a file ([`ColumnStats::literal_count`]).
+/// value, and the pruner and the planner's statistics never need it.
 #[derive(Clone, Copy)]
 pub struct ColumnRow<'a> {
     group: &'a Group,
@@ -286,39 +245,14 @@ impl ColumnRow<'_> {
     /// sketch hashes them, when the superfile carries a table: the
     /// distinct estimate of a column counted exactly, taken from the
     /// table's value array without converting a value.
-    ///
-    /// The planner asks for it on every statement that reads the column's
-    /// statistics, once per superfile, so the sketch of a table of
-    /// [`SKETCH_KEPT_ENTRIES`] or more is taken once and kept with the
-    /// group: hashing a table of hundreds of values on every statement
-    /// costs more than reading a stored sketch.
     pub fn values_sketch(&self) -> Option<HllSketch> {
         let list = self.group.value_counts.as_ref()?;
         if !list.is_valid(self.index) {
             return None;
         }
-        let kept = list.value_length(self.index) as usize >= SKETCH_KEPT_ENTRIES;
-        if kept && let Some(sketch) = self.kept_values_sketches().get(&self.index) {
-            return Some(sketch.clone());
-        }
         let item = list.value(self.index);
         let item = item.as_any().downcast_ref::<StructArray>()?;
-        let sketch = column_hll(&[Arc::clone(item.column(0))])?;
-        if kept {
-            self.kept_values_sketches()
-                .insert(self.index, sketch.clone());
-        }
-        Some(sketch)
-    }
-
-    /// The group's kept table sketches. A sketch is only ever added, the
-    /// same one whoever takes it, so one left by a panicking reader is
-    /// still good.
-    fn kept_values_sketches(&self) -> std::sync::MutexGuard<'_, HashMap<usize, HllSketch>> {
-        self.group
-            .values_sketches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        column_hll(&[Arc::clone(item.column(0))])
     }
 
     /// The exact value table as it sits in the section: one list item, a
@@ -340,49 +274,6 @@ impl ColumnRow<'_> {
             .and_then(|item| value_counts_of(&item))
     }
 
-    /// The rows the value table counts for `literals`, searched where it sits in the section (see
-    /// [`ColumnStats::literal_count`]).
-    fn literal_count(&self, literals: &ExactLiterals) -> Option<u64> {
-        let list = self.group.value_counts.as_ref()?;
-        if !list.is_valid(self.index) {
-            return None;
-        }
-        let [values, counts] = list.values().as_struct_opt()?.columns() else {
-            return None;
-        };
-        let counts = counts.as_primitive_opt::<UInt64Type>()?;
-        if values.data_type() != &literals.column_type {
-            return None;
-        }
-        let start = list.value_offsets()[self.index] as usize;
-        let len = list.value_length(self.index) as usize;
-        // Two readers may both check an unchecked table; they store the same answer.
-        let checked = self.group.searchable.get(self.index)?;
-        let searchable = match checked.load(Ordering::Relaxed) {
-            TABLE_UNCHECKED => {
-                let searchable = table_searchable(values, counts, start, len);
-                let state = if searchable {
-                    TABLE_SEARCHABLE
-                } else {
-                    TABLE_UNSEARCHABLE
-                };
-                checked.store(state, Ordering::Relaxed);
-                searchable
-            }
-            state => state == TABLE_SEARCHABLE,
-        };
-        if !searchable {
-            return None;
-        }
-        let order = make_comparator(values, &literals.array, SortOptions::default()).ok()?;
-        held_rows(
-            len,
-            literals.values.len(),
-            |entry, value| order(start + entry, value),
-            |entry| counts.value(start + entry),
-        )
-    }
-
     /// Every statistic, in the decoded shape.
     pub fn stats(&self) -> ScalarStatsAgg {
         ScalarStatsAgg {
@@ -396,93 +287,12 @@ impl ColumnRow<'_> {
     }
 }
 
-/// Whether the value table at `start..start + len` of a section's `values` and `counts` can be
-/// searched: not empty, its values distinct, sorted and not null, its counts neither null nor zero.
-/// A file's own table always is; one that is not, from a foreign or damaged section, skips nothing.
-fn table_searchable(values: &ArrayRef, counts: &UInt64Array, start: usize, len: usize) -> bool {
-    let Ok(order) = make_comparator(values, values, SortOptions::default()) else {
-        return false;
-    };
-    let rows = start..start + len;
-    len > 0
-        && rows
-            .clone()
-            .all(|at| values.is_valid(at) && counts.is_valid(at) && counts.value(at) != 0)
-        && rows.skip(1).all(|at| order(at - 1, at).is_lt())
-}
-
-/// `=` and `IN` literals cast once to a column's type, sorted and distinct: built per statement,
-/// read per file by [`ColumnStats::literal_count`].
-pub(crate) struct ExactLiterals {
-    /// The literals in [`value_order`], distinct, for a decoded table's search
-    /// ([`ScalarValueCounts::rows_holding`]).
-    values: Vec<ScalarValue>,
-    /// The same literals as an array of the column's type, for a section's table, searched where it
-    /// sits ([`ColumnRow::literal_count`]).
-    array: ArrayRef,
-    column_type: DataType,
-}
-
-impl ExactLiterals {
-    /// `None` for a float column (`=` on floats is not value identity: `-0.0` and `0.0`, `NaN`),
-    /// when SQL would compare a literal by casting the column (a number against a string column),
-    /// when no literal is left after dropping nulls, which `=` never matches, or when arrow orders
-    /// the literals otherwise than [`value_order`].
-    pub(crate) fn new(literals: &[ScalarValue], column_type: &DataType) -> Option<Self> {
-        if column_type.is_floating() {
-            return None;
-        }
-        let mut values = Vec::with_capacity(literals.len());
-        for literal in literals {
-            if !compares_as_column(column_type, &literal.data_type()) {
-                return None;
-            }
-            let cast = literal.cast_to(column_type).ok()?;
-            if !cast.is_null() {
-                values.push(cast);
-            }
-        }
-        if values.is_empty() {
-            return None;
-        }
-        values.sort_by(value_order);
-        values.dedup();
-        let array = ScalarValue::iter_to_array(values.iter().cloned()).ok()?;
-        // A section's table is searched in arrow's order, so the literals must sort the same way.
-        let order = make_comparator(&array, &array, SortOptions::default()).ok()?;
-        if !(1..array.len()).all(|at| order(at - 1, at).is_lt()) {
-            return None;
-        }
-        Some(Self {
-            values,
-            array,
-            column_type: column_type.clone(),
-        })
-    }
-
-    /// How many distinct values are asked for.
-    pub(crate) fn distinct_count(&self) -> usize {
-        self.values.len()
-    }
-}
-
-/// Whether SQL compares `literal_type` with a `column_type` column as the column's own value.
-/// String literals arrive as `Utf8View`, and every string type compares by its bytes.
-fn compares_as_column(column_type: &DataType, literal_type: &DataType) -> bool {
-    match comparison_coercion(column_type, literal_type) {
-        Some(common) if &common == column_type => true,
-        Some(common) => common.is_string() && column_type.is_string(),
-        None => false,
-    }
-}
-
 /// One column's statistics for one superfile, wherever they live, read
 /// one statistic at a time. Decoded statistics are borrowed; a section's
 /// are read from the decoded group's arrays. Only [`Self::value_counts`]
 /// builds anything, so the pruner, the planner's statistics and the
 /// rollup fold, which read bounds, counts, sums and sketches, cost one
-/// array read each per superfile and column. An `=` or `IN` searches a
-/// section's value table where it sits ([`Self::literal_count`]).
+/// array read each per superfile and column.
 #[derive(Clone, Copy)]
 pub enum ColumnStats<'a> {
     Inline(&'a ScalarStatsAgg),
@@ -563,7 +373,7 @@ impl ColumnStats<'_> {
     }
 
     /// Whether the superfile carries an exact value table for the column.
-    pub(crate) fn has_value_table(&self) -> bool {
+    fn has_value_table(&self) -> bool {
         match self {
             Self::Inline(agg) => agg.value_counts.is_some(),
             Self::Section(row) => row.value_table_array().is_some(),
@@ -572,8 +382,8 @@ impl ColumnStats<'_> {
 
     /// The exact value table as a struct array of values and counts, for
     /// the encoder: a section's row is carried over as it is, a decoded
-    /// table is built into one. `None` when the superfile carries no table,
-    /// or its values are not of `data_type`.
+    /// table is built into one. `None` when the superfile carries no
+    /// table, or the table's values are not of `data_type`.
     fn value_table_array(&self, data_type: &DataType) -> Option<ArrayRef> {
         let item = match self {
             Self::Inline(agg) => {
@@ -604,26 +414,6 @@ impl ColumnStats<'_> {
         match self {
             Self::Inline(agg) => agg.value_counts.clone(),
             Self::Section(row) => row.value_counts(),
-        }
-    }
-
-    /// The rows the exact value table counts for `literals`; `None` when the file has no table, its
-    /// table is in another type, a stored table is malformed (empty, out of order, a null or zero
-    /// count), or the counts sum past u64. An in-memory table is checked once, when it is built; a
-    /// stored one the first time it is read.
-    pub(crate) fn literal_count(&self, literals: &ExactLiterals) -> Option<u64> {
-        match self {
-            Self::Inline(agg) => agg.value_counts.as_ref()?.rows_holding(&literals.values),
-            Self::Section(row) => row.literal_count(literals),
-        }
-    }
-
-    /// How many values the exact value table holds, read without building
-    /// it; `None` when the superfile carries no table.
-    pub(crate) fn value_table_len(&self) -> Option<usize> {
-        match self {
-            Self::Inline(agg) => agg.value_counts.as_ref().map(|t| t.entries().len()),
-            Self::Section(row) => row.value_table_array().map(|table| table.len()),
         }
     }
 
@@ -670,123 +460,24 @@ fn value_counts_of(item: &ArrayRef) -> Option<ScalarValueCounts> {
     ScalarValueCounts::from_entries(entries)
 }
 
-/// Where a section's group bytes are read from.
-enum GroupSource {
-    /// The whole section, resident: a section parsed from bytes with no
-    /// cache to read them back from (an in-memory table, storage attached
-    /// without a cache directory, a section just encoded by a commit).
-    Resident(Bytes),
-    /// The section's file in the table's metadata disk cache, under its
-    /// content hash: each group is read from it on first use, and the
-    /// handle holds no section bytes. The pin keeps eviction off the file
-    /// while the section lives; each group's bytes are checked against
-    /// their hash, taken when the whole section was verified, so a file
-    /// that changed under the handle reads as unreadable, never as other
-    /// statistics.
-    Cached {
-        pin: CachePin,
-        /// Each group's hash, in group order.
-        group_hashes: Vec<ContentHash>,
-    },
-}
-
-impl GroupSource {
-    /// The bytes of group `index`, at `offset..offset + length`.
-    fn read(&self, index: usize, offset: usize, length: usize) -> Result<Bytes, SummariesError> {
-        match self {
-            Self::Resident(bytes) => Ok(bytes.slice(offset..offset + length)),
-            Self::Cached { pin, group_hashes } => {
-                let expected = group_hashes.get(index).ok_or_else(|| {
-                    SummariesError::Malformed(format!("no hash for group {index}"))
-                })?;
-                pin.cache()
-                    .read_range_verified(pin.hash(), offset as u64, length, expected)
-                    .map(Bytes::from)
-                    .map_err(|error| SummariesError::CacheRead(error.to_string()))
-            }
-        }
-    }
-
-    /// The section bytes this source holds resident.
-    fn resident_bytes(&self) -> usize {
-        match self {
-            Self::Resident(bytes) => bytes.len(),
-            Self::Cached { .. } => 0,
-        }
-    }
-}
-
-/// A section's header and tables, parsed: everything but the groups.
-struct Head {
-    /// The part the section was written for; `None` on a version 1
-    /// section, from before the id was carried.
-    part_id: Option<PartId>,
-    superfile_ids: Vec<Uuid>,
-    /// Sorted by field id, then group.
-    directory: Vec<DirectoryEntry>,
-    /// Each group's `(offset, length)` in the section.
-    groups: Vec<(usize, usize)>,
-}
-
-/// The fixed-width start of a section: its version's part id and the
-/// three counts that size the tables.
-struct FixedHeader {
-    part_id: Option<PartId>,
-    n_superfiles: usize,
-    n_entries: usize,
-    n_groups: usize,
-}
-
-impl FixedHeader {
-    /// Where the tables end and the groups begin. Saturates, so counts no
-    /// section could hold read as tables past any section's end.
-    fn tables_end(&self, version_header_bytes: usize) -> usize {
-        version_header_bytes
-            .saturating_add(self.n_superfiles.saturating_mul(ID_BYTES))
-            .saturating_add(self.n_entries.saturating_mul(DIRECTORY_ENTRY_BYTES))
-            .saturating_add(self.n_groups.saturating_mul(GROUP_ENTRY_BYTES))
-    }
-}
-
-/// The read state of one group.
-#[derive(Default)]
-struct GroupCell {
-    /// The group, decoded and checked, or why it does not decode: set once
-    /// the group's bytes are read, and kept, since the same bytes decode
-    /// the same way. A read that fails sets nothing (see `read_failed`).
-    decoded: OnceLock<Result<Group, SummariesError>>,
-    /// Held while the group is read, so concurrent first readers read it
-    /// once.
-    reading: Mutex<()>,
-    /// Whether the last read of the group's bytes failed. Such a failure
-    /// is not kept in `decoded`: the cache file may be back by the next
-    /// read, which tries again.
-    read_failed: AtomicBool,
-}
-
-/// A section, parsed to its directory; groups decode on first use, from
-/// resident bytes or from the metadata disk cache (see [`GroupSource`]).
+/// A section, parsed to its directory; groups decode on first use.
 pub struct SummariesSection {
-    source: GroupSource,
-    /// The section's length on the wire, which a group range is checked
-    /// against.
-    len: usize,
+    bytes: Bytes,
     /// The part the section was written for; `None` on a version 1
     /// section, from before the id was carried.
     part_id: Option<PartId>,
     superfile_ids: Vec<Uuid>,
     /// Sorted by field id, then group.
     directory: Vec<DirectoryEntry>,
-    /// Each group's `(offset, length)` in the section.
+    /// Each group's `(offset, length)` in `bytes`.
     groups: Vec<(usize, usize)>,
-    cells: Vec<GroupCell>,
+    decoded: Vec<OnceLock<Result<Group, SummariesError>>>,
 }
 
 impl fmt::Debug for SummariesSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SummariesSection")
-            .field("len", &self.len)
-            .field("resident_bytes", &self.source.resident_bytes())
+            .field("bytes", &self.bytes.len())
             .field("part_id", &self.part_id)
             .field("superfiles", &self.superfile_ids.len())
             .field("directory_entries", &self.directory.len())
@@ -901,113 +592,80 @@ impl SummariesSection {
         Ok(out)
     }
 
-    /// Parse a section held whole: its header, ids, directory and group
-    /// table now, the groups from its bytes on first use.
+    /// Parse a section's header, ids, directory and group table. The
+    /// groups decode on first use.
     pub fn parse(bytes: Bytes) -> Result<Self, SummariesError> {
-        let len = bytes.len();
-        let head = parse_head(&bytes, len)?;
-        Ok(Self::new(GroupSource::Resident(bytes), len, head))
-    }
-
-    /// Open the section cached under `hash` in `cache`, holding its header
-    /// and tables: the file is verified against `hash` end to end, streamed
-    /// and never held whole, and each group's hash is kept, against which
-    /// the group is checked when it is read from the file on first use. The
-    /// section pins the file, so eviction leaves it while the section lives.
-    ///
-    /// `Ok(None)` when the cache does not hold the section, or holds a file
-    /// that is not it (one a crash left torn, which is removed), or cannot
-    /// read the file: the caller fetches the section from storage. An error
-    /// only for a file that is the section and does not parse.
-    ///
-    /// Blocking: it reads the cache file on the calling thread.
-    pub fn open_cached(
-        cache: &Arc<MetadataDiskCache>,
-        hash: ContentHash,
-    ) -> Result<Option<Self>, SummariesError> {
-        let Some(pin) = cache.pin(hash) else {
-            return Ok(None);
+        let mut reader = Reader {
+            bytes: &bytes,
+            at: 0,
         };
-        let Some(len) = cache.size_of(&hash) else {
-            return Ok(None);
-        };
-        let len = len as usize;
-        let head = match read_cached_head(cache, &hash, len) {
-            Ok(Some(head)) => head,
-            Ok(None) => return Ok(None),
-            // A head that does not parse is the section's own defect only
-            // when the file is the section; a file that is not is removed
-            // by the check, and the section is fetched again.
-            Err(error) => {
-                return match cache.verify(&hash, &[]) {
-                    Ok(_) => Err(error),
-                    Err(_) => Ok(None),
-                };
-            }
-        };
-        let (tables_bytes, tables_hash, head) = head;
-        let mut ranges = Vec::with_capacity(head.groups.len() + 1);
-        ranges.push((0, tables_bytes));
-        ranges.extend_from_slice(&head.groups);
-        let mut hashes = match cache.verify(&hash, &ranges) {
-            Ok(hashes) => hashes,
-            Err(error) => {
-                warn!(%error, hash = %hash.to_hex(), "cached summaries section could not be verified; reading it from storage");
-                return Ok(None);
-            }
-        };
-        // The tables parsed are the ones verified.
-        if hashes.remove(0) != tables_hash {
-            return Ok(None);
+        if reader.take(MAGIC.len(), "magic")? != MAGIC {
+            return Err(SummariesError::BadMagic);
         }
-        Ok(Some(Self::new(
-            GroupSource::Cached {
-                pin,
-                group_hashes: hashes,
-            },
-            len,
-            head,
-        )))
-    }
-
-    /// Let go of the resident bytes of a section the loader has just
-    /// written to the cache that `pin` holds it in: the groups read from
-    /// the cache file from here on, as [`Self::open_cached`]'s do, each
-    /// checked against its hash, taken here from the bytes, which were
-    /// verified before they were parsed. The section's groups are not yet
-    /// decoded when the loader calls this, so nothing read from the bytes
-    /// is lost.
-    ///
-    /// Blocking: it hashes the section on the calling thread.
-    pub(crate) fn read_groups_from(&mut self, pin: CachePin) {
-        let GroupSource::Resident(bytes) = &self.source else {
-            return;
+        let version = reader.u32("version")?;
+        if version > VERSION {
+            return Err(SummariesError::Version(version));
+        }
+        let part_id = if version == VERSION_WITHOUT_PART_ID {
+            None
+        } else {
+            let id = reader.take(ID_BYTES, "part id")?;
+            Some(PartId(Uuid::from_slice(id).map_err(|e| {
+                SummariesError::Malformed(format!("part id: {e}"))
+            })?))
         };
-        let group_hashes = self
-            .groups
-            .iter()
-            .map(|(offset, length)| ContentHash::of(&bytes[*offset..*offset + *length]))
-            .collect();
-        self.source = GroupSource::Cached { pin, group_hashes };
-    }
-
-    fn new(source: GroupSource, len: usize, head: Head) -> Self {
-        let Head {
+        let n_superfiles = reader.u32("superfile count")? as usize;
+        let n_entries = reader.u32("directory size")? as usize;
+        let n_groups = reader.u32("group count")? as usize;
+        let mut superfile_ids = Vec::with_capacity(n_superfiles);
+        for _ in 0..n_superfiles {
+            let id = reader.take(ID_BYTES, "superfile id")?;
+            superfile_ids.push(
+                Uuid::from_slice(id)
+                    .map_err(|e| SummariesError::Malformed(format!("superfile id: {e}")))?,
+            );
+        }
+        let mut directory = Vec::with_capacity(n_entries);
+        for _ in 0..n_entries {
+            let entry = DirectoryEntry {
+                field: FieldId(reader.u32("directory field")?),
+                group: reader.u32("directory group")?,
+                row_start: reader.u32("directory row start")?,
+                row_count: reader.u32("directory row count")?,
+            };
+            if entry.group as usize >= n_groups {
+                return Err(SummariesError::Malformed(format!(
+                    "directory names group {} of {n_groups}",
+                    entry.group
+                )));
+            }
+            directory.push(entry);
+        }
+        let mut groups = Vec::with_capacity(n_groups);
+        for _ in 0..n_groups {
+            let offset = reader.u64("group offset")? as usize;
+            let length = reader.u64("group length")? as usize;
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| SummariesError::Malformed("group range overflows".to_string()))?;
+            if end > bytes.len() {
+                return Err(SummariesError::Truncated {
+                    what: "group payload",
+                    needed: end,
+                    had: bytes.len(),
+                });
+            }
+            groups.push((offset, length));
+        }
+        let decoded = (0..n_groups).map(|_| OnceLock::new()).collect();
+        Ok(Self {
+            bytes,
             part_id,
             superfile_ids,
             directory,
             groups,
-        } = head;
-        let cells = (0..groups.len()).map(|_| GroupCell::default()).collect();
-        Self {
-            source,
-            len,
-            part_id,
-            superfile_ids,
-            directory,
-            groups,
-            cells,
-        }
+            decoded,
+        })
     }
 
     /// The part this section was written for; `None` on a version 1
@@ -1107,84 +765,17 @@ impl SummariesSection {
         })
     }
 
-    /// Read and decode, now, every group that holds a row of one of
-    /// `columns`, so the readers that follow find them decoded. Blocking:
-    /// the loader's caller runs it off the runtime
-    /// ([`load_section_groups`](super::load_section_groups)). A group that
-    /// cannot be read reads as it would on first use.
-    pub(crate) fn decode_groups_of(&self, columns: &[FieldId]) {
-        for index in self.groups_of(columns) {
-            let _ = self.group(index);
-        }
-    }
-
-    /// Whether every group that holds a row of one of `columns` has been
-    /// read, decoded or not: what a query asks before it hands a section to
-    /// [`Self::decode_groups_of`], so a warm handle starts no task. A group
-    /// whose read failed has not been read, and the next load tries it
-    /// again. Cheap: it reads nothing.
-    pub(crate) fn groups_of_read(&self, columns: &[FieldId]) -> bool {
-        self.groups_of(columns).all(|index| {
-            self.cells
-                .get(index)
-                .is_none_or(|cell| cell.decoded.get().is_some())
-        })
-    }
-
-    /// The groups that hold a row of one of `columns`, a group once per
-    /// column that names it.
-    fn groups_of<'a>(&'a self, columns: &'a [FieldId]) -> impl Iterator<Item = usize> + 'a {
-        columns.iter().flat_map(move |column| {
-            let first = self
-                .directory
-                .partition_point(|entry| entry.field < *column);
-            self.directory[first..]
-                .iter()
-                .take_while(move |entry| entry.field == *column)
-                .map(|entry| entry.group as usize)
-        })
-    }
-
-    /// Whether every group decodes, reading each that has not been read:
-    /// what a writer asks before it re-encodes the section's rows into a
-    /// new section, or carries an entry's statistics into a rewritten
-    /// superfile, since a group that cannot be read would be written as no
-    /// statistics, for good. False when any group cannot be read or does
-    /// not decode. A group whose read failed before is read again, so a
-    /// section whose cache file is back reads whole again.
-    pub(crate) fn all_groups_readable(&self) -> bool {
-        (0..self.groups.len()).all(|index| self.group(index).is_some())
-    }
-
-    /// Whether a group does not decode, or its last read failed. Cheap: it
-    /// reads nothing, so a handle can ask per superfile.
-    pub(crate) fn has_unreadable_group(&self) -> bool {
-        self.cells.iter().any(|cell| {
-            cell.read_failed.load(Ordering::Acquire)
-                || cell.decoded.get().is_some_and(|group| group.is_err())
-        })
-    }
-
-    /// Whether the section holds its bytes rather than reading them back
-    /// from the cache.
-    #[cfg(test)]
-    pub(crate) fn holds_bytes(&self) -> bool {
-        matches!(self.source, GroupSource::Resident(_))
-    }
-
-    /// Bytes resident for this section: its bytes when it holds them, and
-    /// each decoded group once, since the IPC reader copies a group's body
-    /// into its arrays. (The arrays themselves report that shared body
-    /// once per array, so they are not what is summed here.) A section
-    /// read through the cache costs its header and the groups decoded so
-    /// far.
+    /// Bytes resident for this section: its bytes, and each decoded group
+    /// once more, since the IPC reader copies a group's body into its
+    /// arrays. (The arrays themselves report that shared body once per
+    /// array, so they are not what is summed here.)
     pub fn resident_bytes(&self) -> usize {
-        self.source.resident_bytes()
+        self.bytes.len()
             + self
-                .cells
+                .decoded
                 .iter()
                 .zip(&self.groups)
-                .filter(|(cell, _)| cell.decoded.get().is_some_and(|group| group.is_ok()))
+                .filter(|(cell, _)| cell.get().is_some_and(|group| group.is_ok()))
                 .map(|(_, (_, length))| *length)
                 .sum::<usize>()
     }
@@ -1192,196 +783,37 @@ impl SummariesSection {
     /// Group `index`, decoded on first use and checked against the
     /// directory: a run that reaches past the group's rows makes the whole
     /// group read as no statistics, since the directory and the group
-    /// disagree and neither can be trusted. That is kept, and logged once.
-    ///
-    /// A group whose bytes cannot be read back from the cache (the file is
-    /// gone, or does not hold what it held when verified) reads as no
-    /// statistics too, but is not kept: the next read tries again, so a
-    /// handle recovers once the file is back. Logged once per run of
-    /// failures.
+    /// disagree and neither can be trusted.
     fn group(&self, index: usize) -> Option<&Group> {
-        let cell = self.cells.get(index)?;
-        if let Some(decoded) = cell.decoded.get() {
-            return decoded.as_ref().ok();
-        }
-        let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(decoded) = cell.decoded.get() {
-            return decoded.as_ref().ok();
-        }
-        let (offset, length) = self.groups[index];
-        let bytes = match self.source.read(index, offset, length) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                if !cell.read_failed.swap(true, Ordering::AcqRel) {
-                    warn!(%error, group = index, "summaries section group could not be read");
-                }
-                return None;
+        let cell = self.decoded.get(index)?;
+        let decoded = cell.get_or_init(|| {
+            let (offset, length) = self.groups[index];
+            let group = decode_group(&self.bytes[offset..offset + length])?;
+            let rows = group.superfile.len();
+            let run_past_the_group = self
+                .directory
+                .iter()
+                .filter(|entry| entry.group as usize == index)
+                .any(|entry| {
+                    (entry.row_start as usize)
+                        .checked_add(entry.row_count as usize)
+                        .is_none_or(|end| end > rows)
+                });
+            if run_past_the_group {
+                return Err(SummariesError::Malformed(format!(
+                    "a directory run reaches past group {index}'s {rows} rows"
+                )));
             }
-        };
-        cell.read_failed.store(false, Ordering::Release);
-        let decoded = self.decode_checked(index, &bytes);
-        if let Err(error) = &decoded {
-            warn!(%error, group = index, "summaries section group does not decode");
-        }
-        cell.decoded.get_or_init(|| decoded).as_ref().ok()
-    }
-
-    /// Decode group `index` from `bytes` and check it against the
-    /// directory (see [`Self::group`]).
-    fn decode_checked(&self, index: usize, bytes: &[u8]) -> Result<Group, SummariesError> {
-        let group = decode_group(bytes)?;
-        let rows = group.superfile.len();
-        let run_past_the_group = self
-            .directory
-            .iter()
-            .filter(|entry| entry.group as usize == index)
-            .any(|entry| {
-                (entry.row_start as usize)
-                    .checked_add(entry.row_count as usize)
-                    .is_none_or(|end| end > rows)
-            });
-        if run_past_the_group {
-            return Err(SummariesError::Malformed(format!(
-                "a directory run reaches past group {index}'s {rows} rows"
-            )));
-        }
-        Ok(group)
-    }
-}
-
-/// Read the head of the section cached under `hash`, `len` bytes long:
-/// `(tables_bytes, hash of those bytes, head)`, where `tables_bytes` is
-/// how many leading bytes hold the header and tables. `Ok(None)` when the
-/// file cannot be read. Not verified: [`SummariesSection::open_cached`]
-/// checks what this read against the whole file's hash.
-fn read_cached_head(
-    cache: &MetadataDiskCache,
-    hash: &ContentHash,
-    len: usize,
-) -> Result<Option<(usize, ContentHash, Head)>, SummariesError> {
-    let Ok(prefix) = cache.read_range(hash, 0, HEADER_BYTES.min(len)) else {
-        return Ok(None);
-    };
-    let tables_end = head_length(&prefix)?;
-    if tables_end > len {
-        return Err(SummariesError::Truncated {
-            what: "tables",
-            needed: tables_end,
-            had: len,
+            Ok(group)
         });
-    }
-    let Ok(tables) = cache.read_range(hash, 0, tables_end) else {
-        return Ok(None);
-    };
-    let head = parse_head(&tables, len)?;
-    Ok(Some((tables_end, ContentHash::of(&tables), head)))
-}
-
-/// Parse the fixed-width start of a section from `reader`: the magic, the
-/// version, the part id when the version carries one, and the counts.
-fn parse_fixed_header(reader: &mut Reader<'_>) -> Result<FixedHeader, SummariesError> {
-    if reader.take(MAGIC.len(), "magic")? != MAGIC {
-        return Err(SummariesError::BadMagic);
-    }
-    let version = reader.u32("version")?;
-    if version > VERSION {
-        return Err(SummariesError::Version(version));
-    }
-    let part_id = if version == VERSION_WITHOUT_PART_ID {
-        None
-    } else {
-        let id = reader.take(ID_BYTES, "part id")?;
-        Some(PartId(Uuid::from_slice(id).map_err(|e| {
-            SummariesError::Malformed(format!("part id: {e}"))
-        })?))
-    };
-    Ok(FixedHeader {
-        part_id,
-        n_superfiles: reader.u32("superfile count")? as usize,
-        n_entries: reader.u32("directory size")? as usize,
-        n_groups: reader.u32("group count")? as usize,
-    })
-}
-
-/// How many bytes of a section, whose first bytes are `prefix`, hold its
-/// header and tables: what a reader of the header alone must read.
-fn head_length(prefix: &[u8]) -> Result<usize, SummariesError> {
-    let mut reader = Reader {
-        bytes: prefix,
-        at: 0,
-    };
-    let fixed = parse_fixed_header(&mut reader)?;
-    Ok(fixed.tables_end(reader.at))
-}
-
-/// Parse a section's header, ids, directory and group table from `bytes`,
-/// its first bytes, checking each group's range against `len`, the
-/// section's whole length.
-fn parse_head(bytes: &[u8], len: usize) -> Result<Head, SummariesError> {
-    let mut reader = Reader { bytes, at: 0 };
-    let fixed = parse_fixed_header(&mut reader)?;
-    // The counts size the allocations below, so they are checked against
-    // the bytes first: a malformed count must not reserve gigabytes.
-    let tables_end = fixed.tables_end(reader.at);
-    if tables_end > bytes.len() {
-        return Err(SummariesError::Truncated {
-            what: "tables",
-            needed: tables_end,
-            had: bytes.len(),
-        });
-    }
-    let FixedHeader {
-        part_id,
-        n_superfiles,
-        n_entries,
-        n_groups,
-    } = fixed;
-    let mut superfile_ids = Vec::with_capacity(n_superfiles);
-    for _ in 0..n_superfiles {
-        let id = reader.take(ID_BYTES, "superfile id")?;
-        superfile_ids.push(
-            Uuid::from_slice(id)
-                .map_err(|e| SummariesError::Malformed(format!("superfile id: {e}")))?,
-        );
-    }
-    let mut directory = Vec::with_capacity(n_entries);
-    for _ in 0..n_entries {
-        let entry = DirectoryEntry {
-            field: FieldId(reader.u32("directory field")?),
-            group: reader.u32("directory group")?,
-            row_start: reader.u32("directory row start")?,
-            row_count: reader.u32("directory row count")?,
-        };
-        if entry.group as usize >= n_groups {
-            return Err(SummariesError::Malformed(format!(
-                "directory names group {} of {n_groups}",
-                entry.group
-            )));
+        match decoded {
+            Ok(group) => Some(group),
+            Err(error) => {
+                warn!(%error, group = index, "summaries section group does not decode");
+                None
+            }
         }
-        directory.push(entry);
     }
-    let mut groups = Vec::with_capacity(n_groups);
-    for _ in 0..n_groups {
-        let offset = reader.u64("group offset")? as usize;
-        let length = reader.u64("group length")? as usize;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| SummariesError::Malformed("group range overflows".to_string()))?;
-        if end > len {
-            return Err(SummariesError::Truncated {
-                what: "group payload",
-                needed: end,
-                had: len,
-            });
-        }
-        groups.push((offset, length));
-    }
-    Ok(Head {
-        part_id,
-        superfile_ids,
-        directory,
-        groups,
-    })
 }
 
 /// A cursor over the fixed-width head of a section.
@@ -1632,7 +1064,6 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
         ),
         None => None,
     };
-    let searchable = unchecked_tables(value_counts.as_ref(), superfile.len());
     Ok(Group {
         superfile,
         min: required(MIN_FIELD)?,
@@ -1641,8 +1072,6 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
         sum: column_by_name(SUM_FIELD),
         hll,
         value_counts,
-        values_sketches: Mutex::default(),
-        searchable,
     })
 }
 
@@ -1667,18 +1096,9 @@ pub fn rows_from_entries(entries: &[Arc<SuperfileEntry>]) -> Vec<SummaryRow<'_>>
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, iter::repeat_n};
-
-    use arrow_array::{
-        BooleanArray, Decimal128Array, Float64Array, Int64Array, LargeStringArray, StringArray,
-        UInt16Array,
-    };
-    use tempfile::TempDir;
+    use arrow_array::{BooleanArray, Float64Array, Int64Array, StringArray};
 
     use super::*;
-
-    /// Room for every test section in a metadata cache.
-    const TEST_CACHE_BUDGET_BYTES: u64 = 1 << 20;
 
     /// Build the statistics of one column from an array, as the writer
     /// does.
@@ -2064,704 +1484,5 @@ mod tests {
         reversed.0.reverse();
         let again = SummariesSection::encode(part(), &ids, reversed.rows()).expect("encode");
         assert_eq!(once, again, "row order does not change the bytes");
-    }
-
-    /// A metadata cache in a directory of its own, holding `bytes` under
-    /// their hash.
-    async fn cache_holding(bytes: &[u8]) -> (TempDir, Arc<MetadataDiskCache>, ContentHash) {
-        let dir = TempDir::new().expect("tempdir");
-        let cache = MetadataDiskCache::new(dir.path().join("cache"), TEST_CACHE_BUDGET_BYTES, None)
-            .expect("cache");
-        let hash = ContentHash::of(bytes);
-        assert!(cache.put(hash, Bytes::copy_from_slice(bytes)).await);
-        (dir, cache, hash)
-    }
-
-    /// Delete every file of the cache under `dir` from outside it, as an
-    /// operator clearing disk would.
-    fn delete_cache_files(dir: &TempDir) {
-        for entry in fs::read_dir(dir.path().join("cache")).expect("cache dir") {
-            fs::remove_file(entry.expect("entry").path()).expect("remove");
-        }
-    }
-
-    /// A section opened from the cache holds no bytes and answers every
-    /// statistic a section parsed whole does; its resident size is the
-    /// groups it has decoded, not the section.
-    #[tokio::test]
-    async fn a_section_opened_from_the_cache_reads_as_one_parsed_whole() {
-        let (ids, owned) = two_superfiles();
-        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
-        let (_dir, cache, hash) = cache_holding(&bytes).await;
-        let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
-        let cached = SummariesSection::open_cached(&cache, hash)
-            .expect("open")
-            .expect("the cache holds the section");
-
-        assert!(whole.holds_bytes());
-        assert!(!cached.holds_bytes());
-        assert_eq!(cached.part_id(), whole.part_id());
-        assert_eq!(cached.superfile_ids(), whole.superfile_ids());
-        assert_eq!(cached.resident_bytes(), 0, "the header alone");
-        assert_eq!(whole.resident_bytes(), bytes.len());
-
-        let amount = cached.stat(0, AMOUNT).expect("amount");
-        assert_eq!(Some(amount), whole.stat(0, AMOUNT));
-        let (_, int_group_length) = cached.groups[cached
-            .directory
-            .iter()
-            .find(|entry| entry.field == AMOUNT)
-            .expect("amount is in the directory")
-            .group as usize];
-        assert_eq!(
-            cached.resident_bytes(),
-            int_group_length,
-            "one group decoded"
-        );
-        assert!(cached.resident_bytes() < bytes.len());
-
-        for (column, superfile, stats) in &owned.0 {
-            assert_eq!(cached.stat(*superfile, *column).as_ref(), Some(stats));
-        }
-        assert_eq!(cached.row_map(1), whole.row_map(1));
-        assert!(cached.stat(0, ONLY_SECOND).is_none());
-        assert!(cached.all_groups_readable());
-        assert!(!cached.has_unreadable_group());
-        assert_eq!(
-            cached.resident_bytes(),
-            whole.resident_bytes() - bytes.len()
-        );
-    }
-
-    /// A section the cache does not hold opens as none, so the loader
-    /// fetches it; one it holds short of its tables is refused.
-    #[tokio::test]
-    async fn a_section_the_cache_does_not_hold_whole_is_none_or_refused() {
-        let (ids, owned) = two_superfiles();
-        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
-        let (_dir, cache, _) = cache_holding(&bytes).await;
-        let other = ContentHash::of(b"another object");
-        assert!(
-            SummariesSection::open_cached(&cache, other)
-                .expect("no error")
-                .is_none()
-        );
-
-        let short = &bytes[..HEADER_BYTES + ids.len() * ID_BYTES];
-        let short_hash = ContentHash::of(short);
-        assert!(cache.put(short_hash, Bytes::copy_from_slice(short)).await);
-        assert!(matches!(
-            SummariesSection::open_cached(&cache, short_hash),
-            Err(SummariesError::Truncated { what: "tables", .. })
-        ));
-    }
-
-    /// A cache file gone before a group is read makes that group read as
-    /// no statistics and marks the section as not readable whole; a group
-    /// read before stays. The failure is not kept: once the file is back,
-    /// as a later load of the section puts it, the group reads, and the
-    /// section is readable whole again. A section parsed whole that then
-    /// reads from the cache behaves as one opened from it.
-    #[tokio::test]
-    async fn a_group_whose_cache_file_is_gone_reads_as_no_statistics_until_it_is_back() {
-        let (ids, owned) = two_superfiles();
-        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
-        let (dir, cache, hash) = cache_holding(&bytes).await;
-        let mut section = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
-        section.read_groups_from(cache.pin(hash).expect("cached"));
-        assert!(!section.holds_bytes());
-        let amount = section
-            .stat(0, AMOUNT)
-            .expect("read while the file is there");
-
-        delete_cache_files(&dir);
-        assert!(
-            section.stat(0, KIND).is_none(),
-            "its group was not yet read"
-        );
-        assert!(section.has_unreadable_group());
-        assert!(!section.all_groups_readable());
-        assert_eq!(
-            section.stat(0, AMOUNT),
-            Some(amount),
-            "a decoded group stays"
-        );
-        assert!(section.stat(1, KIND).is_none(), "still gone");
-        assert!(
-            section.row_has_statistics(0),
-            "the superfile still has the statistics of the groups read"
-        );
-        assert!(
-            SummariesSection::open_cached(&cache, hash)
-                .expect("no error")
-                .is_none(),
-            "a later open finds the cache without the section"
-        );
-
-        assert!(cache.put(hash, Bytes::from(bytes.clone())).await);
-        assert_eq!(
-            section.stat(1, KIND).as_ref(),
-            Some(
-                &owned
-                    .0
-                    .iter()
-                    .find(|(c, s, _)| *c == KIND && *s == 1)
-                    .expect("kind")
-                    .2
-            ),
-            "the group is read again once the file is back"
-        );
-        assert!(section.all_groups_readable(), "every group read again");
-        assert!(!section.has_unreadable_group());
-    }
-
-    /// Two encodings of one layout with other values, the same length:
-    /// what a cache file that no longer holds what was verified, a crash's
-    /// torn write or a corrupted block, can hold, and still decode.
-    fn section_and_impostor() -> (Vec<u8>, Vec<u8>) {
-        let ids = ids(2);
-        let section = |first: i64, second: i64| {
-            let owned = Owned(vec![
-                (
-                    AMOUNT,
-                    0,
-                    stats_of(Arc::new(Int64Array::from(vec![first, 9]))),
-                ),
-                (
-                    AMOUNT,
-                    1,
-                    stats_of(Arc::new(Int64Array::from(vec![second, 20]))),
-                ),
-            ]);
-            SummariesSection::encode(part(), &ids, owned.rows()).expect("encode")
-        };
-        let real = section(3, 10);
-        let impostor = section(4, 11);
-        assert_ne!(real, impostor);
-        assert_eq!(real.len(), impostor.len(), "the same layout");
-        (real, impostor)
-    }
-
-    /// The one file of the cache under `dir`.
-    fn the_cache_file(dir: &TempDir) -> std::path::PathBuf {
-        let mut files: Vec<_> = fs::read_dir(dir.path().join("cache"))
-            .expect("cache dir")
-            .map(|entry| entry.expect("entry").path())
-            .collect();
-        assert_eq!(files.len(), 1);
-        files.remove(0)
-    }
-
-    /// A cache file overwritten under a section a handle has open, with
-    /// bytes that decode to the same rows and other values, reads as no
-    /// statistics, never as the other values, and the file leaves the
-    /// cache, so the next load fetches the section again.
-    #[tokio::test]
-    async fn a_cache_file_that_changed_under_a_section_reads_as_unreadable_not_as_other_values() {
-        let (real, impostor) = section_and_impostor();
-        let (dir, cache, hash) = cache_holding(&real).await;
-        let opened = SummariesSection::open_cached(&cache, hash)
-            .expect("open")
-            .expect("cached");
-        let mut parsed = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
-        parsed.read_groups_from(cache.pin(hash).expect("cached"));
-        let impostor_section =
-            SummariesSection::parse(Bytes::from(impostor.clone())).expect("parse");
-        assert_ne!(impostor_section.stat(0, AMOUNT), None);
-
-        fs::write(the_cache_file(&dir), &impostor).expect("overwrite");
-        assert_eq!(
-            opened.stat(0, AMOUNT),
-            None,
-            "not the impostor's statistics"
-        );
-        assert!(opened.has_unreadable_group());
-        assert!(!opened.all_groups_readable());
-        assert!(!cache.contains(&hash), "the file left the cache");
-        assert_eq!(parsed.stat(0, AMOUNT), None);
-        assert!(!parsed.all_groups_readable());
-    }
-
-    /// A cache file that is not the section it is named for, as a crash
-    /// can leave one that the restart's scan indexes on its length alone,
-    /// is not opened: the open reads as not cached, so the loader fetches
-    /// the section from storage, and the file leaves the cache.
-    #[tokio::test]
-    async fn a_torn_cache_file_found_at_restart_is_fetched_again_not_read() {
-        let (real, impostor) = section_and_impostor();
-        let (dir, cache, hash) = cache_holding(&real).await;
-        drop(cache);
-        fs::write(the_cache_file(&dir), &impostor).expect("tear");
-
-        let restarted =
-            MetadataDiskCache::new(dir.path().join("cache"), TEST_CACHE_BUDGET_BYTES, None)
-                .expect("cache");
-        assert!(restarted.contains(&hash), "indexed on its name and length");
-        assert!(
-            SummariesSection::open_cached(&restarted, hash)
-                .expect("no error")
-                .is_none(),
-            "not opened"
-        );
-        assert!(!restarted.contains(&hash), "the file left the cache");
-
-        // A head torn past parsing is fetched again too, not refused.
-        assert!(restarted.put(hash, Bytes::from(real.clone())).await);
-        fs::write(the_cache_file(&dir), vec![0xff; real.len()]).expect("tear");
-        assert!(
-            SummariesSection::open_cached(&restarted, hash)
-                .expect("no error")
-                .is_none()
-        );
-    }
-
-    /// A section a handle reads from the cache stays there while the
-    /// handle lives, whatever else fills the budget: another object that
-    /// needs the room is refused rather than evicting it. Once the section
-    /// is dropped, its file is evictable again.
-    #[tokio::test]
-    async fn a_live_section_is_not_evicted_by_another_occupant() {
-        let (ids, owned) = two_superfiles();
-        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
-        let dir = TempDir::new().expect("tempdir");
-        let other = vec![7u8; 64];
-        let cache = MetadataDiskCache::new(
-            dir.path().join("cache"),
-            (bytes.len() + other.len() / 2) as u64,
-            None,
-        )
-        .expect("cache");
-        let hash = ContentHash::of(&bytes);
-        assert!(cache.put(hash, Bytes::from(bytes.clone())).await);
-        let section = SummariesSection::open_cached(&cache, hash)
-            .expect("open")
-            .expect("cached");
-
-        let other_hash = ContentHash::of(&other);
-        assert!(
-            !cache.put(other_hash, Bytes::from(other.clone())).await,
-            "no room but the live section's"
-        );
-        assert!(cache.contains(&hash));
-        assert!(section.all_groups_readable());
-        assert_eq!(
-            section.stat(0, AMOUNT),
-            SummariesSection::parse(Bytes::from(bytes))
-                .expect("parse")
-                .stat(0, AMOUNT)
-        );
-
-        drop(section);
-        assert!(cache.put(other_hash, Bytes::from(other)).await);
-        assert!(!cache.contains(&hash), "evicted once no section reads it");
-    }
-
-    /// A section row of one `Int64` column whose value table holds `entries` as persisted,
-    /// without the checks a table built by the writer passes.
-    fn group_with_table(entries: &[(i64, u64)]) -> Group {
-        group_with_tables(&[entries])
-    }
-
-    /// [`group_with_table`] with a row for each of `tables`, in order.
-    fn group_with_tables(tables: &[&[(i64, u64)]]) -> Group {
-        let items: Vec<ArrayRef> = tables
-            .iter()
-            .map(|entries| -> ArrayRef {
-                let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
-                    entries.iter().map(|(value, _)| *value),
-                ));
-                let counts: ArrayRef = Arc::new(UInt64Array::from_iter_values(
-                    entries.iter().map(|(_, count)| *count),
-                ));
-                Arc::new(
-                    StructArray::try_new(
-                        value_table_fields(&DataType::Int64),
-                        vec![values, counts],
-                        None,
-                    )
-                    .expect("a value table item"),
-                )
-            })
-            .collect();
-        let bound: ArrayRef = Arc::new(Int64Array::from(vec![0; tables.len()]));
-        Group {
-            min: Arc::clone(&bound),
-            max: bound,
-            ..group_of_tables(&DataType::Int64, items)
-        }
-    }
-
-    /// A group of one row per value table in `items`, of `data_type`, its bounds null.
-    fn group_of_tables(data_type: &DataType, items: Vec<ArrayRef>) -> Group {
-        let rows = items.len();
-        let (_, list) = value_table_list(
-            data_type,
-            &items,
-            items.iter().map(|item| item.len()).collect(),
-            vec![true; rows],
-        )
-        .expect("a value table list");
-        group_of_list(data_type, list.as_list::<i32>().clone())
-    }
-
-    /// A group of one row per item of `value_counts`, tables of `data_type`, its bounds null.
-    fn group_of_list(data_type: &DataType, value_counts: ListArray) -> Group {
-        let rows = value_counts.len();
-        let bound = new_null_array(data_type, rows);
-        Group {
-            superfile: UInt32Array::from_iter_values(0..rows as u32),
-            min: Arc::clone(&bound),
-            max: bound,
-            null_count: UInt64Array::from(vec![0; rows]),
-            sum: None,
-            hll: None,
-            searchable: unchecked_tables(Some(&value_counts), rows),
-            value_counts: Some(value_counts),
-            values_sketches: Mutex::default(),
-        }
-    }
-
-    /// A row's table sketch is the sketch of the table's values whether it
-    /// is taken or kept. A table of [`SKETCH_KEPT_ENTRIES`] entries or more
-    /// keeps its sketch with the group the first time it is taken, each row
-    /// its own; a smaller one is sketched each time.
-    #[test]
-    fn a_tables_sketch_is_the_same_taken_or_kept() {
-        let table = |len: usize, step: i64| -> Vec<(i64, u64)> {
-            (0..len as i64)
-                .map(|at| (at * step, 1 + at as u64 % 3))
-                .collect()
-        };
-        let tables = [
-            table(1, 1),
-            table(SKETCH_KEPT_ENTRIES - 1, 3),
-            table(SKETCH_KEPT_ENTRIES, 5),
-            table(600, 7),
-            table(600, 11),
-        ];
-        let group = group_with_tables(&tables.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        for _ in 0..2 {
-            for (index, entries) in tables.iter().enumerate() {
-                let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
-                    entries.iter().map(|(value, _)| *value),
-                ));
-                let want = column_hll(&[values]).expect("integers sketch");
-                let row = ColumnRow {
-                    group: &group,
-                    index,
-                };
-                assert_eq!(row.values_sketch(), Some(want), "row {index}");
-                let kept = group
-                    .values_sketches
-                    .lock()
-                    .expect("not poisoned")
-                    .contains_key(&index);
-                assert_eq!(kept, entries.len() >= SKETCH_KEPT_ENTRIES, "row {index}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_tables_count_for_literals_is_the_rows_equal_to_one_of_them() {
-        // Random columns of every counted type, each counted in memory and as a stored section:
-        //  - literals fewer than the values, about as many, and more, some repeated and some the
-        //    table does not hold.
-        // This test pins that a table's count is the rows equal to one of the literals, the same in
-        // memory and stored.
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move |below: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % below
-        };
-        let decimal = DataType::Decimal128(12, 2);
-        for _ in 0..40 {
-            let distinct = next(400) as i64 + 1;
-            let rows: Vec<i64> = (0..next(2_000) + 1)
-                .map(|_| next(distinct as u64) as i64)
-                .collect();
-            let int64: ArrayRef = Arc::new(Int64Array::from_iter_values(rows.iter().copied()));
-            let text: ArrayRef = Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|row| format!("v{row}")),
-            ));
-            let long_text: ArrayRef = Arc::new(LargeStringArray::from_iter_values(
-                rows.iter().map(|row| format!("w{row}")),
-            ));
-            let small: ArrayRef = Arc::new(UInt16Array::from_iter_values(
-                rows.iter().map(|row| *row as u16),
-            ));
-            let flags: ArrayRef = Arc::new(BooleanArray::from_iter(
-                rows.iter().map(|row| Some(row % 3 == 0)),
-            ));
-            let amounts: ArrayRef = Arc::new(
-                Decimal128Array::from_iter_values(rows.iter().map(|row| i128::from(*row) * 25))
-                    .with_data_type(decimal.clone()),
-            );
-            // Fewer literals than values (each searched in the table), about as many (both walked)
-            // and more (both walked, or each value searched in the literals for a small table).
-            for literal_count in [1, 2, 3, 9, 30, 400, 1_000] {
-                // Some held, some repeated, some past the column's values.
-                let wanted: Vec<i64> = (0..literal_count)
-                    .map(|_| next(distinct as u64 + 20) as i64)
-                    .collect();
-                let held = |matches: &dyn Fn(i64) -> bool| -> u64 {
-                    rows.iter().filter(|row| matches(**row)).count() as u64
-                };
-                // Counted in memory and from the table as a section stores it, which must agree.
-                let count = |column: &ArrayRef, literals: Vec<ScalarValue>| {
-                    let agg = ScalarStatsAgg::from_column(column).expect("counted type");
-                    assert!(agg.value_counts.is_some(), "the column is counted");
-                    let literals = ExactLiterals::new(&literals, column.data_type())
-                        .expect("literals of the column's type");
-                    let in_memory = ColumnStats::Inline(&agg).literal_count(&literals);
-                    let table = ColumnStats::Inline(&agg)
-                        .value_table_array(column.data_type())
-                        .expect("a value table item");
-                    let group = group_of_tables(column.data_type(), vec![table]);
-                    let stored = ColumnStats::Section(ColumnRow {
-                        group: &group,
-                        index: 0,
-                    })
-                    .literal_count(&literals);
-                    assert_eq!(stored, in_memory, "{:?} section", column.data_type());
-                    in_memory
-                };
-                assert_eq!(
-                    count(
-                        &int64,
-                        wanted
-                            .iter()
-                            .map(|v| ScalarValue::Int64(Some(*v)))
-                            .collect()
-                    ),
-                    Some(held(&|row| wanted.contains(&row))),
-                    "Int64 {wanted:?}"
-                );
-                assert_eq!(
-                    count(
-                        &text,
-                        wanted
-                            .iter()
-                            .map(|v| ScalarValue::Utf8(Some(format!("v{v}"))))
-                            .collect()
-                    ),
-                    Some(held(&|row| wanted.contains(&row))),
-                    "Utf8 {wanted:?}"
-                );
-                // String literals arrive as `Utf8View`; they are cast to the column's type.
-                assert_eq!(
-                    count(
-                        &text,
-                        wanted
-                            .iter()
-                            .map(|v| ScalarValue::Utf8View(Some(format!("v{v}"))))
-                            .collect()
-                    ),
-                    Some(held(&|row| wanted.contains(&row))),
-                    "Utf8View against Utf8 {wanted:?}"
-                );
-                assert_eq!(
-                    count(
-                        &long_text,
-                        wanted
-                            .iter()
-                            .map(|v| ScalarValue::LargeUtf8(Some(format!("w{v}"))))
-                            .collect()
-                    ),
-                    Some(held(&|row| wanted.contains(&row))),
-                    "LargeUtf8 {wanted:?}"
-                );
-                assert_eq!(
-                    count(
-                        &small,
-                        wanted
-                            .iter()
-                            .map(|v| ScalarValue::UInt16(Some(*v as u16)))
-                            .collect()
-                    ),
-                    Some(held(&|row| wanted.contains(&row))),
-                    "UInt16 {wanted:?}"
-                );
-                let flags_wanted: Vec<bool> = wanted.iter().map(|v| v % 2 == 0).collect();
-                assert_eq!(
-                    count(
-                        &flags,
-                        flags_wanted
-                            .iter()
-                            .map(|v| ScalarValue::Boolean(Some(*v)))
-                            .collect()
-                    ),
-                    Some(held(&|row| flags_wanted.contains(&(row % 3 == 0)))),
-                    "Boolean {flags_wanted:?}"
-                );
-                assert_eq!(
-                    count(
-                        &amounts,
-                        wanted
-                            .iter()
-                            .map(|v| ScalarValue::Decimal128(Some(i128::from(*v) * 25), 12, 2))
-                            .collect()
-                    ),
-                    Some(held(&|row| wanted.contains(&row))),
-                    "Decimal128 {wanted:?}"
-                );
-            }
-        }
-    }
-
-    /// The rows a section's table of `entries` counts for `IN (literals)`.
-    fn persisted_literal_count(entries: &[(i64, u64)], literals: &[i64]) -> Option<u64> {
-        let group = group_with_table(entries);
-        let stats = ColumnStats::Section(ColumnRow {
-            group: &group,
-            index: 0,
-        });
-        let literals: Vec<ScalarValue> = literals
-            .iter()
-            .map(|value| ScalarValue::Int64(Some(*value)))
-            .collect();
-        let literals = ExactLiterals::new(&literals, &DataType::Int64).expect("int literals");
-        stats.literal_count(&literals)
-    }
-
-    /// [`ColumnStats::literal_count`] of `literals` over an in-memory table of `entries`.
-    fn inline_literal_count(entries: &[(i64, u64)], literals: &[i64]) -> Option<u64> {
-        let rows: Vec<i64> = entries
-            .iter()
-            .flat_map(|(value, count)| repeat_n(*value, *count as usize))
-            .collect();
-        let stats = stats_of(Arc::new(Int64Array::from(rows)));
-        let literals: Vec<ScalarValue> = literals
-            .iter()
-            .map(|value| ScalarValue::Int64(Some(*value)))
-            .collect();
-        let literals = ExactLiterals::new(&literals, &DataType::Int64).expect("int literals");
-        ColumnStats::Inline(&stats).literal_count(&literals)
-    }
-
-    #[test]
-    fn an_in_memory_table_counts_as_its_stored_copy() {
-        // One table with counts 2, 3 and 4, read in memory and as a stored section:
-        //  - fewer literals than values search the table; more literals are searched instead.
-        //  - a literal asked twice counts once, and a value the table lacks counts 0.
-        // This test pins that both shapes count every list of literals alike.
-        let table = [(1, 2), (2, 3), (9, 4)];
-        for (literals, rows) in [
-            (&[1, 2][..], 5),
-            (&[2, 2][..], 3),
-            (&[7][..], 0),
-            (&[9, 1, 3, 5, 0][..], 6),
-            (&[0, 3, 4, 5, 6][..], 0),
-        ] {
-            assert_eq!(
-                inline_literal_count(&table, literals),
-                Some(rows),
-                "in memory {literals:?}"
-            );
-            assert_eq!(
-                persisted_literal_count(&table, literals),
-                Some(rows),
-                "stored {literals:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_persisted_table_no_file_can_hold_settles_no_literal() {
-        // A section's table as stored, without the writer's checks:
-        //  - a zero count could prove a value absent from a file that holds it.
-        //  - so could values out of order or repeated, which a search can miss.
-        //  - so could counts whose sum overflows, which wraps to 0.
-        //  - a sound table still counts, and so does a sum that fits.
-        // This test pins that the malformed tables settle nothing.
-        assert_eq!(persisted_literal_count(&[(1, 2), (2, 3)], &[1, 2]), Some(5));
-        assert_eq!(persisted_literal_count(&[(1, 2), (2, 3)], &[7]), Some(0));
-        assert_eq!(persisted_literal_count(&[(1, 0), (2, 3)], &[1]), None);
-        // Out of order, a search could miss 5 and count 0 rows for it; a repeat could count short.
-        assert_eq!(persisted_literal_count(&[(5, 1), (1, 2)], &[5]), None);
-        assert_eq!(persisted_literal_count(&[(1, 1), (1, 2)], &[1]), None);
-        assert_eq!(
-            persisted_literal_count(&[(1, u64::MAX), (2, 1)], &[1, 2]),
-            None
-        );
-        assert_eq!(
-            persisted_literal_count(&[(1, u64::MAX), (2, 1)], &[1]),
-            Some(u64::MAX),
-            "a sum that fits is still counted"
-        );
-    }
-
-    #[test]
-    fn each_row_of_a_section_counts_from_its_own_table() {
-        // A section of three rows, each its own value table, the middle one sound:
-        //  - the middle row counts only its own values, though its neighbours hold the literals.
-        //  - an out-of-order first row and an empty last row count nothing, which the middle row's
-        //    search does not change, read once or again.
-        // This test pins that a row is searched and checked within its own slice of the section.
-        let group = group_with_tables(&[&[(9, 1), (3, 1)], &[(3, 2), (5, 4)], &[]]);
-        let count = |index: usize, literals: &[i64]| {
-            let literals: Vec<ScalarValue> = literals
-                .iter()
-                .map(|v| ScalarValue::Int64(Some(*v)))
-                .collect();
-            let literals = ExactLiterals::new(&literals, &DataType::Int64).expect("int literals");
-            ColumnStats::Section(ColumnRow {
-                group: &group,
-                index,
-            })
-            .literal_count(&literals)
-        };
-        assert_eq!(count(1, &[3]), Some(2));
-        assert_eq!(count(1, &[5, 9]), Some(4));
-        assert_eq!(count(1, &[9]), Some(0));
-        assert_eq!(count(0, &[3]), None);
-        assert_eq!(count(2, &[3]), None);
-        assert_eq!(count(1, &[3, 5]), Some(6));
-        // Read again, each row answers from its remembered check.
-        assert_eq!(count(0, &[3]), None, "out of order, remembered");
-        assert_eq!(count(2, &[3]), None, "empty, remembered");
-        assert_eq!(count(1, &[5]), Some(4), "sound, remembered");
-    }
-
-    #[test]
-    fn a_stored_table_without_its_counts_settles_no_literal() {
-        // A section's value table whose items hold only the values, no counts field, as a foreign
-        // or damaged section could:
-        //  - the `=` check keeps the file rather than panicking.
-        // This test pins that a table of the wrong shape settles nothing.
-        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
-        let item_fields = Fields::from(vec![Field::new(VALUE_FIELD, DataType::Int64, false)]);
-        let items = StructArray::try_new(item_fields.clone(), vec![values], None).expect("items");
-        let list = ListArray::try_new(
-            Arc::new(Field::new(ITEM_FIELD, DataType::Struct(item_fields), false)),
-            OffsetBuffer::<i32>::from_lengths([2]),
-            Arc::new(items),
-            None,
-        )
-        .expect("a one-field table list");
-        let group = group_of_list(&DataType::Int64, list);
-        let literals = ExactLiterals::new(&[ScalarValue::Int64(Some(7))], &DataType::Int64)
-            .expect("int literals");
-        let stats = ColumnStats::Section(ColumnRow {
-            group: &group,
-            index: 0,
-        });
-        assert_eq!(stats.literal_count(&literals), None);
-    }
-
-    /// A section whose counts promise more tables than it holds is refused
-    /// before the tables are sized from them, so a malformed count cannot
-    /// reserve gigabytes.
-    #[test]
-    fn a_section_whose_counts_overrun_it_is_refused_before_it_allocates() {
-        let (ids, owned) = two_superfiles();
-        let mut bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
-        let counts_at = MAGIC.len() + U32_BYTES + ID_BYTES;
-        bytes[counts_at..counts_at + U32_BYTES].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(
-            SummariesSection::parse(Bytes::from(bytes)),
-            Err(SummariesError::Truncated { what: "tables", .. })
-        ));
     }
 }

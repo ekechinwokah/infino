@@ -64,16 +64,12 @@
 //! object-store-native engine never issues. For cold queries
 //! this is the difference between seconds and milliseconds.
 
-#[cfg(test)]
-use std::cell::RefCell;
 use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     future::Future,
-    iter::repeat_n,
     mem,
-    ops::Range,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{self, AtomicU64},
@@ -86,7 +82,6 @@ use arrow_array::{Array, Decimal128Array};
 use arrow_schema::Schema;
 use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt, stream};
-use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 use tokio::{join, sync::OnceCell};
@@ -94,30 +89,27 @@ use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 pub use crate::superfile::reader::VectorSearchOptions;
-#[cfg(test)]
-use crate::supertable::handle::PausePoint;
 #[cfg(feature = "test-helpers")]
-use crate::test_helpers::{admit_trace, check_hits_probe, served_shortlist_probe};
+use crate::test_helpers::{admit_trace, served_shortlist_probe};
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
     config,
-    memory::ConnectionMemoryBudget,
     runtime_bridge::run_on_pool,
     runtime_metrics::op_stats::{self, OpStatsCollector},
-    storage::{StorageProvider, io_counters},
+    storage::io_counters,
     superfile::{
         SuperfileReader,
         error::ReadError,
-        fts::reader::{BoolMode, QueryDict},
-        id_space::{Admitted, row_bitmap},
+        fts::reader::BoolMode,
+        id_space::RowId,
         vector::{
             cell_posting::EncodedCellRow,
             distance::{
                 Metric, dequantize_sq16_adaptive_into, distance, normalize, relative_score_window,
             },
             flat::Sq4FlatIndex,
-            hnsw::{self, Fp32Scorer, Hnsw, HnswParams, Plane, Sq4Scorer, Sq16Scorer, encode_hnsw},
+            hnsw::{self, Fp32Scorer, HnswParams, Plane, Sq4Scorer, Sq16Scorer, encode_hnsw},
             layout::VectorLayout,
             reader::{
                 EMPTY_FILTER_SELECTIVITY_MULT, ProbeTally, ScanCandidate, ScanOutcome,
@@ -133,32 +125,28 @@ use crate::{
             CellVectorSummary, ManifestSnapshot, RABITQ_ADMIT_CELL_SHORTLIST_FRACTION,
             RABITQ_ADMIT_CELL_SHORTLIST_MIN, RabitqAdmitQuery, SuperfileEntry, SuperfileUri,
             VectorSummary,
-            list::{CellRoutingParams, PartitionStrategy, RoutingRef},
+            list::{CellRoutingParams, PartitionStrategy},
         },
         opann::REPLICA_CLOSURE_DISTANCE_RATIO,
         options::{GappedPlacementCell, GappedPlacementIndex},
         query::{
             SuperfileHit,
-            candidate::{CandidatePlan, CandidateScope, RankScope, SetSpace},
+            candidate::{CandidatePlan, CandidateScope},
             dispatch,
             exec::common::{
                 SCORE_COLUMN, id_score_batch, resolve_hits_named, take_rows_byte_source,
             },
             fine_graph_cache::{self, FineNodeKey, GraphRole},
-            fine_graph_follow, fine_graph_publish,
-            fine_graph_store::{GraphHead, KeyedGraph},
-            fts::{PlanLocations, memo_from_locations, memos_from_plan_locations},
+            fts::{memo_from_locations, memos_from_plan_locations},
             provider::prune_leaves_for_filters,
             prune::{PruneLeaf, select_superfiles},
             superfile_reader::OpenTierCounts,
-            widening::next_want,
         },
         reader_cache::ReadIntent,
         schema::FieldId,
         slow_vector_state::{
             CentroidSection, ResidentIndexKind, ResidentVectorIndex, WalkPlaneRequest,
             fetch_centroid_section, fetch_resident_index_blob, hydrate_resident_index,
-            write_resident_index_blob,
         },
         tombstones::SidecarCache,
     },
@@ -182,50 +170,15 @@ const LAW_WIDTH_WITHIN_DEFAULT: usize = 1;
 /// survivor budget well below the undivided width sweep.
 const WIDTH_BUDGET_OVERSAMPLE: usize = 4;
 
+/// Candidate growth when a deleted row occupies a current top-k slot.
+const DELETE_REFILL_GROWTH_FACTOR: usize = 2;
+
 /// A filtered search on the hidden index reads the cells that hold matching
 /// rows, instead of the cells near the query, when those cells hold at most
 /// this many times the rows the routed search would read. Cell routing is
 /// blind to the filter, so matching rows can sit entirely in cells the
 /// query never reads.
 const MATCHING_CELLS_READ_FACTOR: u64 = 2;
-
-/// A filter that keeps at least this share of the vector index's rows is
-/// served by checking hits ([`SupertableReader::drained_hits_by_check`])
-/// instead of mapping its rows into the index. Mapping reads every index
-/// row's `_id` whatever the filter keeps; checking instead ranks about
-/// `k ÷ share` hits, so it wins when the share is broad. Measured on a 1M-row
-/// table, checking won at half the rows kept and lost at a tenth for
-/// k = 100. Mapping grows with the table and checking does not, so this
-/// share is conservative on larger tables: it never picks checking where
-/// mapping is cheaper.
-const CHECK_HITS_MIN_SHARE: f64 = 0.5;
-
-/// Hits asked for on top of `k ÷ share kept`, so that a round with an
-/// unlucky pass rate still finds k passing hits.
-const CHECK_HITS_SLACK: f64 = 1.5;
-
-/// The check gives up and maps the filter's rows when a round's pass rate is
-/// below the filter's share kept divided by this. Such a filter is tied to
-/// the vectors, keeping few rows near the query, and more rounds would only
-/// add cost.
-const CHECK_HITS_GIVE_UP_FACTOR: f64 = 4.0;
-
-#[cfg(test)]
-thread_local! {
-    /// The hits each delete-refill round asked for, in order. A sync search drives its future on
-    /// the caller's thread, so a test reads back exactly its own searches' refill sizes.
-    static REFILL_REQUESTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Rounds of checking before the filter's rows are mapped instead.
-const CHECK_HITS_MAX_ROUNDS: usize = 3;
-
-/// Rows of a cell checked first when all its hits failed the filter, spread
-/// evenly over the cell, before the rest. A filter that keeps rows at random
-/// keeps one of these with near certainty (all 16 fail with odds 1 in 65,536
-/// at half the rows kept), so only a cell the filter really wipes out has
-/// every row checked.
-const CHECK_CELL_SAMPLE_ROWS: usize = 16;
 
 test_visible! {
 /// Fallback fine-probe scale for untagged (pre-grid) user manifests, and
@@ -718,71 +671,6 @@ fn filtered_k(k: usize, matches: u64, rows: u64) -> usize {
     usize::try_from(scaled).unwrap_or(usize::MAX).max(k)
 }
 
-/// Hits to ask for so that, at `pass_rate`, about `k` x [`CHECK_HITS_SLACK`]
-/// of them pass. At least `k`; the float-to-int cast saturates.
-fn hits_for_pass_rate(k: usize, pass_rate: f64) -> usize {
-    ((k as f64 / pass_rate * CHECK_HITS_SLACK).ceil() as usize).max(k)
-}
-
-/// The hits the next check round asks for, after a round that asked for
-/// `want`, got `returned` and found `passed < k` of them kept; `None` gives
-/// up. It gives up when another round cannot help (the index returned fewer
-/// hits than asked, or `want` already covers every row) or would cost too
-/// much (the pass rate is below `share ÷ CHECK_HITS_GIVE_UP_FACTOR`, so the
-/// rows near the query are mostly filtered out). Otherwise it asks for
-/// enough hits at the pass rate seen, less one pass so a lucky round does
-/// not undersize the next, and at least double, so rounds stay few.
-fn next_check_want(
-    k: usize,
-    want: usize,
-    returned: usize,
-    passed: usize,
-    share: f64,
-    max_want: usize,
-) -> Option<usize> {
-    let pass_rate = passed as f64 / returned.max(1) as f64;
-    if returned < want || want >= max_want || pass_rate < share / CHECK_HITS_GIVE_UP_FACTOR {
-        return None;
-    }
-    let cautious_rate = passed.saturating_sub(1).max(1) as f64 / returned as f64;
-    Some(
-        hits_for_pass_rate(k, cautious_rate)
-            .max(want.saturating_mul(2))
-            .min(max_want),
-    )
-}
-
-/// Each cell that gave a hit, and whether the filter kept any of its hits.
-/// `cells[i]` is hit i's cell (see [`hit_cells`]) and `passed[i]` whether
-/// the filter kept it; a hit in an untagged cell names no cell.
-fn cell_passes(cells: &[Option<u32>], passed: &[bool]) -> HashMap<u32, bool> {
-    let mut by_cell: HashMap<u32, bool> = HashMap::new();
-    for (cell, &pass) in cells.iter().zip(passed) {
-        if let Some(cell) = cell {
-            *by_cell.entry(*cell).or_default() |= pass;
-        }
-    }
-    by_cell
-}
-
-/// The cell of each hit, from `layout`. `None` for a hit in an untagged or
-/// superseded cell, or in a superfile outside `layout`.
-fn hit_cells(hits: &[SuperfileHit], layout: &CellLayout) -> Vec<Option<u32>> {
-    let by_uri: HashMap<SuperfileUri, &[(Option<u32>, Range<u32>)]> = layout
-        .iter()
-        .map(|(uri, cells)| (*uri, cells.as_slice()))
-        .collect();
-    hits.iter()
-        .map(|hit| {
-            by_uri
-                .get(&hit.superfile)?
-                .iter()
-                .find(|(_, rows)| rows.contains(&hit.local_doc_id))?
-                .0
-        })
-        .collect()
-}
-
 /// The k a filtered query reads the width and depth laws at:
 /// [`filtered_k`] over `matching` (allowed rows per cell) and every live
 /// row of `superfiles`. Each drain wave puts its rows into the same cells,
@@ -846,106 +734,6 @@ fn postings_by_cell_from_summaries(
         }
     }
     (postings, any_tagged)
-}
-
-/// Each superfile's cells in summary order, with the local ids each holds:
-/// a superfile's rows follow its cells in that order (see [`allowed_cells`]).
-/// A superseded cell names no cell, as the search never reads it.
-type CellLayout = Vec<(SuperfileUri, Vec<(Option<u32>, Range<u32>)>)>;
-
-/// The [`CellLayout`] of `superfiles` for `column`, off the summaries alone,
-/// so no superfile is opened. A superfile with no summary for `column` is
-/// absent. `None` when a superfile's cells hold more rows than a local id
-/// can number.
-fn cell_layout(
-    superfiles: &[Arc<SuperfileEntry>],
-    column: FieldId,
-    superseded: &BTreeMap<Uuid, BTreeSet<u32>>,
-) -> Option<CellLayout> {
-    let mut layout = Vec::new();
-    for entry in superfiles {
-        let Some(summary) = entry.vector_summary.get(&column) else {
-            continue;
-        };
-        let mut cells = Vec::with_capacity(summary.cells.len());
-        let mut doc_base = 0u32;
-        for cell in &summary.cells {
-            let doc_end = doc_base.checked_add(u32::try_from(cell_rows(cell)).ok()?)?;
-            let cell_id = cell
-                .cell_id
-                .filter(|_| !cell_is_superseded(superseded, entry.superfile_id, cell.cell_id));
-            cells.push((cell_id, doc_base..doc_end));
-            doc_base = doc_end;
-        }
-        layout.push((entry.uri, cells));
-    }
-    Some(layout)
-}
-
-/// Every row of `layout`, by superfile, except the rows of the cells in
-/// `left_out`. A superfile with no row left is absent, which the search
-/// reads as no admitted row.
-fn indexed_rows_outside(
-    layout: &CellLayout,
-    left_out: &HashSet<u32>,
-) -> HashMap<SuperfileUri, Arc<RoaringBitmap>> {
-    let mut rows = HashMap::new();
-    for (uri, cells) in layout {
-        let mut bm = RoaringBitmap::new();
-        for (cell_id, cell_rows) in cells {
-            if !cell_id.is_some_and(|id| left_out.contains(&id)) {
-                bm.insert_range(cell_rows.clone());
-            }
-        }
-        if !bm.is_empty() {
-            rows.insert(*uri, Arc::new(bm));
-        }
-    }
-    rows
-}
-
-/// Where each of `cells` keeps its rows in `layout`: per superfile, in
-/// layout order, the local ids it holds. A cell with no row is absent.
-fn cell_row_ranges(
-    layout: &CellLayout,
-    cells: &HashSet<u32>,
-) -> HashMap<u32, Vec<(SuperfileUri, Range<u32>)>> {
-    let mut ranges: HashMap<u32, Vec<(SuperfileUri, Range<u32>)>> = HashMap::new();
-    for (uri, layout_cells) in layout {
-        for (cell_id, cell_rows) in layout_cells {
-            if let Some(id) = cell_id.filter(|id| cells.contains(id))
-                && !cell_rows.is_empty()
-            {
-                ranges
-                    .entry(id)
-                    .or_default()
-                    .push((*uri, cell_rows.clone()));
-            }
-        }
-    }
-    ranges
-}
-
-/// Up to `n` rows of a cell laid out as `ranges`, spread evenly over all of
-/// them (every row when the cell has `n` or fewer), as hits to check
-/// against a filter; their scores are unused. Spread rather than the first
-/// `n`: a cell's rows run oldest superfile first, so a filter on time would
-/// fail a prefix of them.
-fn spread_row_hits(ranges: &[(SuperfileUri, Range<u32>)], n: usize) -> Vec<SuperfileHit> {
-    let total: usize = ranges.iter().map(|(_, rows)| rows.len()).sum();
-    let step = total.div_ceil(n.max(1)).max(1);
-    ranges
-        .iter()
-        .flat_map(|(uri, rows)| {
-            rows.clone().map(move |local_doc_id| SuperfileHit {
-                superfile: *uri,
-                local_doc_id,
-                score: 0.0,
-                stable_id: None,
-            })
-        })
-        .step_by(step)
-        .collect()
 }
 
 /// 1-bit admit window for `ranked_cells` distinct tagged cells: the
@@ -1257,25 +1045,17 @@ fn union_cell_selection(grid: &[u32], fine: &[u32]) -> Vec<u32> {
 /// downstream read is byte-identical.
 pub(crate) struct CentroidRouterGraph {
     scorer: crate::superfile::vector::hnsw::Fp32Scorer,
-    graph: Arc<crate::superfile::vector::hnsw::Hnsw>,
+    graph: crate::superfile::vector::hnsw::Hnsw,
     /// `node_map[i] = (superfile index, per-superfile flat cluster)` for graph
-    /// node `i`, or [`HOLE_NODE`] for a hole (a node no search returns).
-    /// Resolves each selected node to its superfile + flat cluster.
+    /// node `i`. Read by the recalibration to size the fanout ladder (node
+    /// count = total selectable fine clusters) and resolve each selected node
+    /// to its superfile + flat cluster.
     pub(crate) node_map: Vec<(usize, u32)>,
-    /// Graph nodes that are not holes: the total selectable fine clusters,
-    /// which sizes the fanout ladder and caps a query's fanout.
-    pub(crate) live_nodes: usize,
     /// The column metric the scorer ranks by — set at build and reproduced on
     /// load. The query is transformed into the same space before the walk
     /// ([`gfc_prepare_for_metric`]), so build-time and query-time scoring agree.
     metric: Metric,
-    /// Set when the graph came from its stored base and steps, so the next
-    /// version can start from this one.
-    stored: Option<fine_graph_follow::Loaded>,
 }
-
-/// The [`CentroidRouterGraph::node_map`] entry of a hole.
-const HOLE_NODE: (usize, u32) = (usize::MAX, u32::MAX);
 
 /// A [`CentroidRouterGraph`] stamped with the `(generation, column)` its nodes
 /// were built for: the hidden manifest generation (`manifest_id`) and the
@@ -1338,7 +1118,7 @@ impl FineAssignRouter {
         gfc_prepare_for_metric(graph.metric, &mut q);
         // Over-fetch graph nodes so the primary + replica CELLS survive the
         // dedup when several fine centroids share a cell.
-        let n_place = ((REPLICA_CLOSURE_MAX_REPLICAS + 1) * 8).min(graph.live_nodes.max(1));
+        let n_place = ((REPLICA_CLOSURE_MAX_REPLICAS + 1) * 8).min(graph.node_map.len().max(1));
         let ef = n_place.saturating_mul(2).max(n_place);
         let hits = graph.graph.search(&graph.scorer, &q, n_place, ef);
         let n_cent = clusters.n_cent as usize;
@@ -1528,7 +1308,7 @@ fn resolve_ivf_router(
 /// no I/O.
 ///
 /// This must be the SAME quantity the fanout was calibrated against, i.e.
-/// `router.live_nodes`, not the nominal `n_cent` sum. The router's node walk
+/// `router.node_map.len()`, not the nominal `n_cent` sum. The router's node walk
 /// ([`VectorReader::global_fine_cluster_vectors`]) skips cells with no indexed
 /// docs (`n_docs == 0 || n_cent == 0`), so a cell that summarizes to a nominal
 /// `n_cent` while holding no live rows contributes zero router nodes. Summing
@@ -1545,51 +1325,6 @@ const CENTROID_GRAPH_FANOUT_SQRT_COEFF: f64 = 3.0;
 /// Minimum deterministic graph fanout, so small tables still scan enough fine
 /// clusters for coverage (clamped to the cluster count for tiny tables).
 const CENTROID_GRAPH_FANOUT_FLOOR: usize = 32;
-
-/// Vector width the centroid-graph rerank depth is stated at.
-const GRAPH_RERANK_REFERENCE_DIM: f64 = 768.0;
-/// Rows a scanned fine cluster keeps for exact rerank at the reference width
-/// and the reference `k`.
-const GRAPH_RERANK_REFERENCE_ROWS: f64 = 15.0;
-/// `k` the reference depth is stated at; a smaller `k` keeps the same depth.
-const GRAPH_RERANK_REFERENCE_K: usize = 10;
-/// Fewest rows a scanned fine cluster keeps for exact rerank, whatever the
-/// vector width, unless `k` is larger.
-const GRAPH_RERANK_MIN_ROWS: usize = 30;
-/// Most rows one query keeps for exact rerank across all scanned clusters,
-/// unless the per-cluster minimum needs more.
-const GRAPH_RERANK_MAX_TOTAL_ROWS: usize = 500_000;
-
-/// Rows each scanned fine cluster keeps for exact rerank on the
-/// centroid-graph path. A 1-bit code ranks rows less accurately as the
-/// vector narrows, so the depth grows with the square of the width ratio; it
-/// grows with the square root of `k` above the reference `k`. The depth
-/// shrinks so that `fanout` clusters together keep at most
-/// `GRAPH_RERANK_MAX_TOTAL_ROWS`. Every cluster keeps at least `k` rows, and
-/// never fewer than `GRAPH_RERANK_MIN_ROWS`.
-fn graph_rerank_rows_per_cluster(dim: usize, k: usize, fanout: usize) -> usize {
-    let width = GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64;
-    let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
-    let depth = (GRAPH_RERANK_REFERENCE_ROWS * width * width * k_scale).ceil() as usize;
-    depth
-        .min(GRAPH_RERANK_MAX_TOTAL_ROWS / fanout.max(1))
-        .max(k.max(GRAPH_RERANK_MIN_ROWS))
-}
-
-/// Rerank depth per scanned fine cluster as a multiple of `k`: the caller's
-/// `rerank_mult` wins, then a non-zero configured one, else the multiple
-/// that covers `graph_rerank_rows_per_cluster`.
-fn graph_rerank_mult(
-    caller_mult: Option<usize>,
-    configured_mult: usize,
-    dim: usize,
-    k: usize,
-    fanout: usize,
-) -> usize {
-    caller_mult
-        .or((configured_mult > 0).then_some(configured_mult))
-        .unwrap_or_else(|| graph_rerank_rows_per_cluster(dim, k, fanout).div_ceil(k.max(1)))
-}
 
 /// Deterministic coverage fanout for the centroid-graph path: scan about
 /// `CENTROID_GRAPH_FANOUT_SQRT_COEFF · √n_fine` fine clusters, clamped to
@@ -1731,7 +1466,7 @@ fn build_centroid_router(
         |order| {
             let ordered: Vec<Vec<f32>> = order
                 .iter()
-                .map(|i| i.map_or_else(|| vec![0.0; dim], |i| mem::take(&mut vecs[walk_index[i]])))
+                .map(|&i| mem::take(&mut vecs[walk_index[i]]))
                 .collect();
             Fp32Scorer::from_vectors(&ordered, dim, metric)
         },
@@ -1742,17 +1477,12 @@ fn build_centroid_router(
         nodes = order.len(),
         "centroid router graph"
     );
-    let node_map = order
-        .iter()
-        .map(|i| i.map_or(HOLE_NODE, |i| walk_map[walk_index[i]]))
-        .collect();
+    let node_map = order.iter().map(|&i| walk_map[walk_index[i]]).collect();
     Ok(CentroidRouterGraph {
         scorer,
-        graph: Arc::new(graph),
+        graph,
         node_map,
-        live_nodes: keys.len(),
         metric,
-        stored: None,
     })
 }
 
@@ -1775,16 +1505,12 @@ fn encode_centroid_router_section(
     superfiles: &[Arc<SuperfileEntry>],
     dim: usize,
 ) -> Vec<u8> {
-    // The section holds live nodes only: a hole has no centroid to name, and
-    // no list names a hole, so dropping them renumbers the graph unchanged.
-    let (graph, kept) = router.graph.without_holes();
-    let topology = graph.to_bytes();
-    let mut out = Vec::with_capacity(8 + 4 + 8 + kept.len() * 20 + 8 + topology.len());
+    let topology = router.graph.to_bytes();
+    let mut out = Vec::with_capacity(8 + 4 + 8 + router.node_map.len() * 20 + 8 + topology.len());
     out.extend_from_slice(CENTROID_ROUTER_SECTION_MAGIC);
     out.extend_from_slice(&(dim as u32).to_le_bytes());
-    out.extend_from_slice(&(kept.len() as u64).to_le_bytes());
-    for &node in &kept {
-        let (si, flat) = router.node_map[node as usize];
+    out.extend_from_slice(&(router.node_map.len() as u64).to_le_bytes());
+    for &(si, flat) in &router.node_map {
         out.extend_from_slice(superfiles[si].superfile_id.as_bytes());
         out.extend_from_slice(&flat.to_le_bytes());
     }
@@ -1818,6 +1544,7 @@ fn decode_centroid_router_section(
     dim: usize,
     metric: Metric,
 ) -> Option<CentroidRouterGraph> {
+    use crate::superfile::vector::hnsw::{Fp32Scorer, Hnsw};
     if bytes.get(..CENTROID_ROUTER_SECTION_MAGIC.len())? != CENTROID_ROUTER_SECTION_MAGIC {
         return None;
     }
@@ -1846,81 +1573,28 @@ fn decode_centroid_router_section(
     pos += 8;
     let topology = bytes.get(pos..pos.checked_add(topo_len)?)?;
     let graph = Hnsw::from_bytes(topology)?;
-    let nodes: Vec<Option<(Uuid, u32)>> = persisted.into_iter().map(Some).collect();
-    assemble_centroid_router(
-        Arc::new(graph),
-        &nodes,
-        superfiles,
-        readers,
-        column,
-        column_id,
-        section,
-        dim,
-        metric,
-        None,
-    )
-}
-
-/// The `(superfile_id, flat cluster)` of each node, `None` for a hole. Fails on
-/// a key with a cell, which a router graph never has.
-fn router_nodes(keys: &[Option<FineNodeKey>]) -> Option<Vec<Option<(Uuid, u32)>>> {
-    keys.iter()
-        .map(|key| match key {
-            Some((superfile, None, flat)) => Some(Some((*superfile, *flat))),
-            Some((_, Some(_), _)) => None,
-            None => Some(None),
-        })
-        .collect()
-}
-
-/// Build the router from a stored graph and the cluster behind each node
-/// (`None` for a hole). A node with the same cluster as in `previous` takes its
-/// centroid from there, so only superfiles with new clusters are read. `None`
-/// if the graph and `nodes` disagree or a cluster is not in the current
-/// superfiles.
-fn assemble_centroid_router(
-    graph: Arc<Hnsw>,
-    nodes: &[Option<(Uuid, u32)>],
-    superfiles: &[Arc<SuperfileEntry>],
-    readers: &[Arc<SuperfileReader>],
-    column: &str,
-    column_id: FieldId,
-    section: &crate::supertable::slow_vector_state::CentroidSection,
-    dim: usize,
-    metric: Metric,
-    previous: Option<&CentroidRouterGraph>,
-) -> Option<CentroidRouterGraph> {
-    if graph.len() != nodes.len() {
+    if graph.len() != n {
         return None;
     }
-    let previous = previous
-        .filter(|previous| previous.metric == metric)
-        .and_then(|previous| Some((previous, &previous.stored.as_ref()?.graph.keys)));
-    let kept = |node: usize, (superfile, flat): (Uuid, u32)| -> Option<&[f32]> {
-        let (previous, keys) = previous?;
-        (*keys.get(node)? == Some((superfile, None, flat)))
-            .then(|| previous.scorer.row(node as u32))
-    };
-    let id_to_si: HashMap<Uuid, usize> = superfiles
-        .iter()
-        .enumerate()
-        .map(|(si, sf)| (sf.superfile_id, si))
-        .collect();
-    let to_read: HashSet<Uuid> = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(node, key)| key.filter(|&key| kept(node, key).is_none()))
-        .map(|(superfile, _)| superfile)
-        .collect();
-    // No superseded filter here: only the stored nodes are looked up, and the
-    // settle composed those with superseded cells already excluded.
+    // Resolve each stable id to its CURRENT array index, and gather every
+    // resident `(superfile_id, flat) -> normalized centroid` so the scorer can
+    // be assembled in persisted node order.
+    let mut id_to_si: HashMap<Uuid, usize> = HashMap::with_capacity(superfiles.len());
+    for (si, sf) in superfiles.iter().enumerate() {
+        id_to_si.insert(sf.superfile_id, si);
+    }
     let mut cluster_vecs: HashMap<(Uuid, u32), Vec<f32>> = HashMap::new();
-    for (reader, sf) in readers.iter().zip(superfiles) {
+    for (si, reader) in readers.iter().enumerate() {
         let Some(vr) = reader.vec() else { continue };
-        let sfid = sf.superfile_id;
-        if !to_read.contains(&sfid) {
+        let Some(sf) = superfiles.get(si) else {
             continue;
-        }
+        };
+        let sfid = sf.superfile_id;
+        // No superseded filter here: this fills a `(sfid, flat) -> vec` lookup
+        // and then assembles ONLY the persisted node-map entries, which the
+        // settle composed with superseded cells already excluded. Any extra
+        // superseded vec fetched into the map is simply never referenced; a
+        // split clears the section ref, so the persisted map is never stale.
         for (flat, mut vec) in vr
             .global_fine_cluster_vectors(column, column_id, section, sfid, None)
             .ok()?
@@ -1929,97 +1603,45 @@ fn assemble_centroid_router(
             cluster_vecs.insert((sfid, flat), vec);
         }
     }
-    let mut rows: Vec<f32> = Vec::with_capacity(nodes.len() * dim);
-    let mut node_map: Vec<(usize, u32)> = Vec::with_capacity(nodes.len());
-    for (node, key) in nodes.iter().enumerate() {
-        if graph.is_hole(node as u32) != key.is_none() {
+    // Assemble the scorer + in-memory node map in topology-node order, driven by
+    // the persisted map. A missing id or cluster (membership drifted) rejects.
+    let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(n);
+    let mut node_map: Vec<(usize, u32)> = Vec::with_capacity(n);
+    for (sfid, flat) in &persisted {
+        let si = *id_to_si.get(sfid)?;
+        let vec = cluster_vecs.get(&(*sfid, *flat))?;
+        if vec.len() != dim {
             return None;
         }
-        let Some(key) = *key else {
-            rows.resize(rows.len() + dim, 0.0);
-            node_map.push(HOLE_NODE);
-            continue;
-        };
-        let si = *id_to_si.get(&key.0)?;
-        let row = match kept(node, key) {
-            Some(row) => row,
-            None => cluster_vecs.get(&key)?.as_slice(),
-        };
-        if row.len() != dim {
-            return None;
-        }
-        rows.extend_from_slice(row);
-        node_map.push((si, key.1));
+        vecs.push(vec.clone());
+        node_map.push((si, *flat));
     }
-    let scorer = Fp32Scorer::from_rows(rows, dim, metric);
-    let live_nodes = graph.live_len();
+    let scorer = Fp32Scorer::from_vectors(&vecs, dim, metric);
     Some(CentroidRouterGraph {
         scorer,
         graph,
         node_map,
-        live_nodes,
         metric,
-        stored: None,
     })
 }
 
-/// Load the router from stored bytes: either the whole router in one section,
-/// or the head of a graph stored as a base plus steps. `last` is the graph
-/// loaded before, if any.
-async fn centroid_router_from_stored(
-    bytes: &[u8],
-    storage: &dyn StorageProvider,
-    superfiles: &[Arc<SuperfileEntry>],
-    readers: &[Arc<SuperfileReader>],
-    column: &str,
-    column_id: FieldId,
-    section: &crate::supertable::slow_vector_state::CentroidSection,
-    dim: usize,
-    metric: Metric,
-    previous: Option<&CentroidRouterGraph>,
-) -> Option<CentroidRouterGraph> {
-    let Some(head) = GraphHead::from_bytes(bytes) else {
-        return decode_centroid_router_section(
-            bytes, superfiles, readers, column, column_id, section, dim, metric,
-        );
-    };
-    if head.role != GraphRole::Router || head.column != column_id || head.dim as usize != dim {
-        return None;
-    }
-    let last = previous.and_then(|previous| previous.stored.as_ref());
-    let loaded = fine_graph_follow::load(storage, &head, last).await?;
-    let nodes = router_nodes(&loaded.graph.keys)?;
-    let mut router = assemble_centroid_router(
-        Arc::clone(&loaded.graph.graph),
-        &nodes,
-        superfiles,
-        readers,
-        column,
-        column_id,
-        section,
-        dim,
-        metric,
-        previous,
-    )?;
-    router.stored = Some(loaded);
-    Some(router)
-}
-
-/// Build the centroid router for the settled generation and store it,
-/// returning the ref the manifest stamps. With `centroid_graph_as_steps` the
-/// graph is stored as a base plus steps; otherwise, or when that cannot be
-/// written, as one section. `None` when membership is empty or a step fails
-/// (the settle then stamps no ref). The caller has already resolved
-/// `column`/`dim` via [`select_eager_router_column`].
-pub(crate) async fn publish_centroid_router_section(
-    storage: &dyn StorageProvider,
+/// Build the centroid-router section bytes for the settled generation: open
+/// readers over `entries`, build the router for `column`/`dim` from the freshly
+/// published centroid `section`, and serialize it. `None` when membership is
+/// empty or a step fails (the settle then stamps no ref). The per-`k` fanout is
+/// derived and stamped by the compaction recalibration on its single
+/// ground-truth scan and carried forward by the settle, so it is not measured
+/// here. The caller has already resolved `column`/`dim` via
+/// [`select_eager_router_column`], so this does not re-gate. Called from the
+/// drain/compaction settle so the graph is published once per generation,
+/// `mmap`-loaded identically on every node and after a restart.
+pub(crate) async fn compose_centroid_router_section(
     manifest: &ManifestSnapshot,
     entries: &[Arc<SuperfileEntry>],
     section: &crate::supertable::slow_vector_state::CentroidSection,
     column: &str,
     dim: usize,
-    as_steps: bool,
-) -> Option<RoutingRef> {
+) -> Option<Vec<u8>> {
     if entries.is_empty() {
         return None;
     }
@@ -2036,7 +1658,6 @@ pub(crate) async fn publish_centroid_router_section(
     // the parallel build's non-determinism does not reach placement (which loads
     // these fixed bytes). Parallel keeps the one-time publish cheap.
     let column_id = manifest.field_id(column)?;
-    let superfile_ids = || entries.iter().map(|entry| &entry.superfile_id);
     let router = match build_centroid_router(
         entries,
         &readers,
@@ -2054,28 +1675,7 @@ pub(crate) async fn publish_centroid_router_section(
             return None;
         }
     };
-    if as_steps {
-        let keys = router
-            .node_map
-            .iter()
-            .map(|&node| (node != HOLE_NODE).then(|| (entries[node.0].superfile_id, None, node.1)))
-            .collect();
-        let graph = KeyedGraph::shared(keys, Arc::clone(&router.graph));
-        let written =
-            fine_graph_publish::write(storage, GraphRole::Router, column_id, dim as u32, graph)
-                .await;
-        if written.is_some() {
-            return written;
-        }
-        fine_graph_cache::forget(GraphRole::Router, column_id, superfile_ids());
-    }
-    write_resident_index_blob(
-        storage,
-        encode_centroid_router_section(&router, entries, dim),
-    )
-    .await
-    .map_err(|error| warn!(%error, "centroid-router publish: section write failed"))
-    .ok()
+    Some(encode_centroid_router_section(&router, entries, dim))
 }
 
 /// Build the in-memory centroid router from superfiles' OWN resident fine
@@ -2111,14 +1711,11 @@ pub(crate) fn build_centroid_router_from_cluster_vectors(
     }
     let scorer = Fp32Scorer::from_vectors(&vecs, dim, metric);
     let graph = Hnsw::build(&scorer, HnswParams::default());
-    let live_nodes = node_map.len();
     Ok(CentroidRouterGraph {
         scorer,
-        graph: Arc::new(graph),
+        graph,
         node_map,
-        live_nodes,
         metric,
-        stored: None,
     })
 }
 
@@ -2171,7 +1768,7 @@ pub(crate) fn build_router_fanout_selection(
     metric: Metric,
 ) -> (Vec<Vec<HashMap<u32, u32>>>, usize, f64, f64) {
     let vcfg = &config::global().vector;
-    let total_fine = router.live_nodes;
+    let total_fine = router.node_map.len();
     let max_fanout = vcfg.centroid_graph_max_fanout.max(1).min(total_fine.max(1));
     let nq = queries_raw.len().checked_div(dim).unwrap_or(0);
     // Search width: the configured graph ef, floored to cover the fanout, or
@@ -2391,18 +1988,6 @@ pub(crate) async fn lookup_user_placements_by_id_opt(
     user_row_ids: &[i128],
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> Result<Vec<Option<(Arc<SuperfileEntry>, u32)>>, QueryError> {
-    lookup_user_placements_in(manifest, user_row_ids, op_stats, |_| true).await
-}
-
-/// [`lookup_user_placements_by_id_opt`] over only the live superfiles
-/// `searched` accepts: an id that only other superfiles own is `None`, and
-/// their `_id` columns are never read nor indexed.
-async fn lookup_user_placements_in(
-    manifest: &ManifestSnapshot,
-    user_row_ids: &[i128],
-    op_stats: &Option<Arc<OpStatsCollector>>,
-    searched: impl Fn(&SuperfileEntry) -> bool,
-) -> Result<Vec<Option<(Arc<SuperfileEntry>, u32)>>, QueryError> {
     if user_row_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -2412,16 +1997,6 @@ async fn lookup_user_placements_in(
         .await
         .map_err(QueryError::ManifestLoad)?;
     let mut placements: Vec<Option<(Arc<SuperfileEntry>, u32)>> = vec![None; user_row_ids.len()];
-    // The ids' positions in id order, so each superfile finds the ids inside
-    // its `[id_min, id_max]` span by binary search instead of scanning every
-    // id: O(files x log ids) rather than O(files x ids).
-    let mut by_id: Vec<usize> = (0..user_row_ids.len()).collect();
-    by_id.sort_unstable_by_key(|&index| user_row_ids[index]);
-    let in_span = |entry: &SuperfileEntry| {
-        let start = by_id.partition_point(|&index| user_row_ids[index] < entry.id_min);
-        let end = by_id.partition_point(|&index| user_row_ids[index] <= entry.id_max);
-        &by_id[start..end.max(start)]
-    };
     let mut gapped = Vec::new();
     // Uris in the current fresh read list, to evict cache entries for superfiles
     // that have since been superseded/GC'd (keeps the cache bounded to the live
@@ -2430,13 +2005,13 @@ async fn lookup_user_placements_in(
 
     for entry in entries {
         live_uris.insert(entry.uri);
-        if !searched(&entry) {
-            continue;
-        }
-        let matching: Vec<usize> = in_span(&entry)
+        let matching: Vec<usize> = user_row_ids
             .iter()
-            .copied()
-            .filter(|&index| placements[index].is_none())
+            .enumerate()
+            .filter_map(|(index, &id)| {
+                (placements[index].is_none() && id >= entry.id_min && id <= entry.id_max)
+                    .then_some(index)
+            })
             .collect();
         if matching.is_empty() {
             continue;
@@ -2526,9 +2101,11 @@ async fn lookup_user_placements_in(
         // both physical rows to `read_ids_for_locals` — first-wins resolves it to
         // the same superfile the pre-cache full scan did.
         for (entry, index) in &built {
-            for &i in in_span(entry) {
+            for (i, &id) in user_row_ids.iter().enumerate() {
                 if placements[i].is_none()
-                    && let Some(local) = index.local_for(user_row_ids[i])
+                    && id >= entry.id_min
+                    && id <= entry.id_max
+                    && let Some(local) = index.local_for(id)
                 {
                     placements[i] = Some((Arc::clone(entry), local));
                 }
@@ -2595,22 +2172,26 @@ async fn build_gapped_placement_index(
         .try_reserve(scratch_bytes)
         .ok();
     let pool = Arc::clone(&manifest.options.reader_pool);
-    let index = run_on_pool(Some(&pool), "gapped id-map", move || {
-        let mut pairs: Vec<(i128, u32)> = ids.into_iter().zip(locals.iter().copied()).collect();
-        // Sort by id, ties by local, so dedup keeps the SMALLEST local for a
-        // repeated id — first-wins in Parquet row order, matching the old scan.
-        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        pairs.dedup_by_key(|p| p.0);
-        let mut sorted_ids = Vec::with_capacity(pairs.len());
-        let mut sorted_locals = Vec::with_capacity(pairs.len());
-        for (id, local) in pairs {
-            sorted_ids.push(id);
-            sorted_locals.push(local);
-        }
-        // Scratch is dead here; release before the index outlives it.
-        drop(scratch);
-        GappedPlacementIndex::new(sorted_ids, sorted_locals)
-    })
+    let index = run_on_pool(
+        Some(&pool),
+        "gapped id-map: reader pool dropped result",
+        move || {
+            let mut pairs: Vec<(i128, u32)> = ids.into_iter().zip(locals.iter().copied()).collect();
+            // Sort by id, ties by local, so dedup keeps the SMALLEST local for a
+            // repeated id — first-wins in Parquet row order, matching the old scan.
+            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            pairs.dedup_by_key(|p| p.0);
+            let mut sorted_ids = Vec::with_capacity(pairs.len());
+            let mut sorted_locals = Vec::with_capacity(pairs.len());
+            for (id, local) in pairs {
+                sorted_ids.push(id);
+                sorted_locals.push(local);
+            }
+            // Scratch is dead here; release before the index outlives it.
+            drop(scratch);
+            GappedPlacementIndex::new(sorted_ids, sorted_locals)
+        },
+    )
     .await
     .map_err(|e| QueryError::Internal(e.to_string()))?;
     Ok(Arc::new(index))
@@ -2729,7 +2310,7 @@ async fn read_ids_for_locals(
             let locals = Arc::clone(local_ids);
             run_on_pool(
                 Some(&manifest.options.reader_pool),
-                "inline stable-id decode",
+                "inline stable-id decode: reader pool dropped result",
                 move || {
                     reader
                         .vec()
@@ -2775,7 +2356,7 @@ async fn read_ids_for_locals(
             let id_column = id_column.to_string();
             run_on_pool(
                 Some(&manifest.options.reader_pool),
-                "scalar id decode",
+                "scalar id decode: reader pool dropped result",
                 move || {
                     op_stats::timed_section(|| {
                         reader
@@ -2847,7 +2428,7 @@ async fn ids_from_sidecar(
     let id_range = (entry.id_min, entry.id_max);
     let (decoded, decode_ns) = run_on_pool(
         Some(&manifest.options.reader_pool),
-        "id sidecar decode",
+        "id sidecar decode: reader pool dropped result",
         move || {
             op_stats::timed_section(|| {
                 let every = sidecar.verified_ids(&metadata, &id_column, id_range)?;
@@ -3389,9 +2970,9 @@ async fn collect_hnsw_plane(
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
-            continue;
-        };
+        // A file written before a rename labels its vector blob with the name
+        // the column had then; the id is what finds the column in either file.
+        let file_column = reader.column_alias(manifest.field_id(column), column);
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
@@ -3455,11 +3036,8 @@ async fn count_hnsw_rows(manifest: &ManifestSnapshot, column: &str) -> Result<us
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        // The file's label for the column (see `vector_label`).
-        if !reader
-            .vector_label(manifest.field_id(column), column)
-            .is_some_and(|file_column| vr.has_index_column(file_column))
-        {
+        // The file's own label for the column; see the fan-out sites.
+        if !vr.has_index_column(reader.column_alias(manifest.field_id(column), column)) {
             continue;
         }
         let sup = superseded.get(&entry.superfile_id);
@@ -3796,9 +3374,9 @@ async fn gather_sq16_rows(
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
-            continue;
-        };
+        // A file written before a rename labels its vector blob with the name
+        // the column had then; the id is what finds the column in either file.
+        let file_column = reader.column_alias(manifest.field_id(column), column);
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
@@ -3955,7 +3533,7 @@ pub(crate) async fn assemble_flat_sections(
     // on the reader pool, not inline on a tokio worker.
     let (index, recall) = run_on_pool(
         Some(&manifest.options.reader_pool),
-        "flat build + gate",
+        "flat build + gate: reader pool dropped result",
         move || {
             let index = Sq4FlatIndex::from_sq16_plane(
                 &sq16_codes,
@@ -4112,7 +3690,7 @@ pub(crate) async fn assemble_hnsw_sections(
         let (pm0, pef) = (m0_cands.clone(), ef_cands.clone());
         let pchoice = run_on_pool(
             Some(&manifest.options.reader_pool),
-            "hnsw probe calibrate",
+            "hnsw probe calibrate: reader pool dropped result",
             move || {
                 // A Sq16 subsample: walk and reference are the same plane
                 // here, since this probe only sizes `m0` against scale.
@@ -4245,7 +3823,7 @@ pub(crate) async fn assemble_hnsw_sections(
     let n_rows = doc_ids.len();
     let (scorer, sq4, choice, ef_curve, graph) = run_on_pool(
         Some(&manifest.options.reader_pool),
-        "hnsw calibrate",
+        "hnsw calibrate: reader pool dropped result",
         move || {
             // The 4-bit plane is a re-quantization of the very rows being
             // calibrated: a rotation and a moment pass per row, so it belongs
@@ -4441,9 +4019,9 @@ pub(crate) async fn assemble_hnsw_incremental(
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
-            continue;
-        };
+        // A file written before a rename labels its vector blob with the name
+        // the column had then; the id is what finds the column in either file.
+        let file_column = reader.column_alias(manifest.field_id(column), column);
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
@@ -4618,7 +4196,7 @@ pub(crate) async fn assemble_hnsw_incremental(
     // tokio worker or the global rayon pool — matching the full-build path.
     let (scorer, sq4, graph, recall) = run_on_pool(
         Some(&manifest.options.reader_pool),
-        "hnsw incremental extend + recheck",
+        "hnsw incremental extend + recheck: reader pool dropped result",
         move || {
             let params = HnswParams {
                 ef_construction,
@@ -4819,7 +4397,7 @@ impl SupertableReader {
         // that worker's I/O for the scan's full duration.
         let hits: Vec<SuperfileHit> = run_on_pool(
             Some(&manifest.options.reader_pool),
-            "flat serving scan",
+            "flat serving scan: reader pool dropped result",
             move || {
                 let index = sections_for_scan
                     .data
@@ -4948,7 +4526,7 @@ impl SupertableReader {
         let refine_k = config::global().vector.hnsw_refine_k;
         let hits: Vec<SuperfileHit> = run_on_pool(
             Some(&manifest.options.reader_pool),
-            "hnsw serving walk",
+            "hnsw serving walk: reader pool dropped result",
             move || {
                 let data = sections_for_walk
                     .data
@@ -5253,16 +4831,8 @@ impl SupertableReader {
         if superfiles.is_empty() {
             return Ok(Vec::new());
         }
-        self.vector_fanout_over_superfiles(
-            superfiles.to_vec(),
-            column,
-            query,
-            k,
-            options,
-            None,
-            None,
-        )
-        .await
+        self.vector_fanout_over_superfiles(superfiles.to_vec(), column, query, k, options, None)
+            .await
     }
 
     /// Global-fine fanout (`vector.ivf_router = centroid_graph`, reading the
@@ -5293,18 +4863,30 @@ impl SupertableReader {
         let section = self.centroid_section().await.ok_or_else(|| {
             QueryError::Internal("global-fine: centroid section unavailable".into())
         })?;
-        let rerank_mult = graph_rerank_mult(
-            options.rerank_mult(),
-            config::global().vector.global_fine_rerank_mult,
-            query.len(),
-            k,
-            fanout,
-        );
-        // With the per-cluster budget each scanned fine cluster keeps
-        // `k·rerank_mult` candidates and the whole pool is exact-reranked;
-        // `false` restores the per-cell budget cut by a global 1-bit
-        // shortlist.
+        // Path-scoped rerank: a caller-set `rerank_mult` wins, else this
+        // path's own configured default — never the shared 256 that serves
+        // the stamped / filtered / user-table paths.
+        let rerank_mult = options
+            .rerank_mult()
+            .unwrap_or(config::global().vector.global_fine_rerank_mult);
+        // Grid-independent per-cluster rerank budget + rerank-all: each
+        // scanned fine cluster keeps `k·rerank_mult` candidates (pool =
+        // `fanout·k·rerank_mult`, independent of the coarse grid) and the
+        // whole pool is exact-reranked, instead of a per-cell budget cut by
+        // a global 1-bit shortlist. `false` restores the legacy per-cell
+        // budget + global 1-bit cut.
         let per_cluster = config::global().vector.global_fine_per_cluster_budget;
+        // Pool floor: at small N, `fanout` (≈√fine-clusters) is tiny, so
+        // `fanout·k·rerank_mult` under-reranks and recall turns depth-limited.
+        // Boost the per-cluster budget so the pooled — and fully reranked —
+        // count stays ≥ the configured floor. The floor binds only at small N;
+        // large tables already pool above it, so it's a no-op there.
+        let pool_floor = config::global().vector.global_fine_rerank_pool_floor;
+        let effective_rerank_mult = if per_cluster {
+            rerank_mult.max(pool_floor.div_ceil(k.max(1).saturating_mul(fanout.max(1))))
+        } else {
+            rerank_mult
+        };
 
         // Phase 1: build the global candidate pool. Scores are comparable
         // across cells/superfiles (one metric + one query), so a single
@@ -5342,7 +4924,7 @@ impl SupertableReader {
             let router = &stamped.graph;
             let mut q = query.to_vec();
             gfc_prepare_for_metric(router.metric, &mut q);
-            let fc = fanout.clamp(1, router.live_nodes.max(1));
+            let fc = fanout.clamp(1, router.node_map.len().max(1));
             // `ef` governs graph-vs-exact parity; `global_fine_graph_ef = 0`
             // auto-selects `fanout * 2`.
             let ef_cfg = config::global().vector.global_fine_graph_ef;
@@ -5418,11 +5000,10 @@ impl SupertableReader {
             let Some(vr) = readers[si].as_ref().vec() else {
                 continue;
             };
-            let Some(file_column) = readers[si].as_ref().vector_label(column_field_id, column)
-            else {
-                continue;
-            };
-            let file_column = file_column.to_owned();
+            let file_column = readers[si]
+                .as_ref()
+                .column_alias(column_field_id, column)
+                .to_owned();
             let pool = Arc::clone(&scan_pool);
             let budget = Arc::clone(&scan_budget);
             scan_futs.push(async move {
@@ -5443,8 +5024,8 @@ impl SupertableReader {
                         k,
                         &fetch,
                         score_only.as_deref(),
-                        rerank_mult,
-                        rerank_mult,
+                        effective_rerank_mult,
+                        effective_rerank_mult,
                         per_cluster,
                         None,
                         None,
@@ -5521,7 +5102,7 @@ impl SupertableReader {
             for (si, selected) in by_seg {
                 let entry = &superfiles[si];
                 let reader = readers[si].as_ref();
-                let file_column = reader.vector_column(column_field_id, column)?;
+                let file_column = reader.column_alias(column_field_id, column);
                 let (hits, rerank_ns) = reader
                     .vector_rerank_selected(
                         file_column,
@@ -5652,10 +5233,8 @@ impl SupertableReader {
                 tracing::warn!(uri = reference.uri, %error, "centroid-router section fetch failed")
             })
             .ok()?;
-        let previous = manifest.options.centroid_router_cache.load_full();
-        centroid_router_from_stored(
+        decode_centroid_router_section(
             bytes.as_ref(),
-            storage.as_ref(),
             superfiles,
             readers,
             column,
@@ -5663,12 +5242,7 @@ impl SupertableReader {
             section,
             dim,
             metric,
-            previous
-                .as_ref()
-                .filter(|previous| previous.column == column)
-                .map(|previous| &previous.graph),
         )
-        .await
     }
 
     /// Build the centroid-router graph for `column` from THIS reader's pinned
@@ -5793,10 +5367,8 @@ impl SupertableReader {
             &keys,
             false,
             |order| {
-                let ordered: Vec<Vec<f32>> = order
-                    .iter()
-                    .map(|i| i.map_or_else(|| vec![0.0; dim], |i| mem::take(&mut vecs[i])))
-                    .collect();
+                let ordered: Vec<Vec<f32>> =
+                    order.iter().map(|&i| mem::take(&mut vecs[i])).collect();
                 Fp32Scorer::from_vectors(&ordered, dim, metric)
             },
         );
@@ -5806,12 +5378,9 @@ impl SupertableReader {
         // `u32::MAX` sentinel and skipped at assign time, so a row is never
         // placed into a superseded parent (which every query path filters out);
         // it falls back to a live cell instead.
-        // A hole has no cell and is never returned by a search; it takes the
-        // same sentinel.
         let node_to_cell: Vec<u32> = order
             .iter()
-            .map(|i| {
-                let Some(i) = *i else { return u32::MAX };
+            .map(|&i| {
                 let (superfile_id, cell_id, _) = keys[i];
                 match cell_id {
                     Some(c)
@@ -5835,11 +5404,9 @@ impl SupertableReader {
             column: column.to_string(),
             graph: CentroidRouterGraph {
                 scorer,
-                graph: Arc::new(graph),
+                graph,
                 node_map,
-                live_nodes: keys.len(),
                 metric,
-                stored: None,
             },
         });
         Some(FineAssignRouter {
@@ -5854,13 +5421,6 @@ impl SupertableReader {
     /// search and the filtered one; `hybrid_search`'s vector leg calls it
     /// directly so a pushed-down `WHERE` scopes both of its retrievers to
     /// the same superfiles and rows.
-    ///
-    /// `k_route`, on a filtered hidden-index search, is the k the width and
-    /// depth laws are read at in place of the one derived from `allow`'s
-    /// share of the rows. A caller that admits more rows than its filter
-    /// keeps (and checks the hits itself) passes the filter's own share, so
-    /// the search reads where the filtered search would. `None` everywhere
-    /// else.
     pub(crate) async fn vector_fanout_over_superfiles(
         &self,
         superfiles: Vec<Arc<SuperfileEntry>>,
@@ -5869,7 +5429,6 @@ impl SupertableReader {
         k: usize,
         options: VectorSearchOptions,
         allow: Option<HashMap<SuperfileUri, Arc<RoaringBitmap>>>,
-        k_route: Option<usize>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         let filtered = allow.is_some();
         let (resolved_nprobe, _) = options.resolve(filtered);
@@ -6154,12 +5713,11 @@ impl SupertableReader {
             .filter(|m| !m.is_empty());
         // The k nearest matching rows sit as far out as the `k_route`
         // nearest rows, so the width and depth laws are read at `k_route`.
-        let k_route = match (&matching_by_cell, k_route) {
-            (Some(_), Some(k_route)) => k_route,
-            (Some(matching), None) => op_stats::timed_kernel(&self.op_stats, || {
+        let k_route = match &matching_by_cell {
+            Some(matching) => op_stats::timed_kernel(&self.op_stats, || {
                 filtered_route_k(&superfiles, column_id, superseded, matching, k)
             }),
-            (None, _) => k,
+            None => k,
         };
         // When the cells holding matching rows are no bigger a read than
         // the routed search, probe every cluster of those cells instead of
@@ -6978,7 +6536,7 @@ impl SupertableReader {
                     // A file written before a rename labels its vector
                     // blob with the name the column had then; the id is what
                     // finds the column in either file.
-                    let column = reader.vector_column(column_field_id, &column)?.to_owned();
+                    let column = reader.column_alias(column_field_id, &column).to_owned();
                     // Unfiltered user path on row-addressable locals: resolve the
                     // bitmap once (warm after the orchestrator's prefetch) and
                     // push it down. Filtered search leaves it `None` — its
@@ -7265,7 +6823,7 @@ impl SupertableReader {
                         // A file written before a rename labels its vector
                         // blob with the name the column had then; the id is what
                         // finds the column in either file.
-                        let column = reader.vector_column(column_field_id, &column)?.to_owned();
+                        let column = reader.column_alias(column_field_id, &column).to_owned();
                         // Hidden-path invariants: no tombstone sidecars (the
                         // manifest's deletes apply after the stable-id
                         // remap upstream), replica slack mirrors phase A.
@@ -7364,8 +6922,9 @@ impl SupertableReader {
         }
 
         // Manifest-only leaf survival: part-tier term bloom / range, then
-        // per-superfile summaries — no superfile reads — so `token_match`
-        // opens only superfiles that could match the predicate.
+        // per-superfile summaries — no superfile reads. Intersect with the
+        // vector centroid prune so `token_match` opens only superfiles that
+        // could match the predicate *and* might hold vector-near rows.
         let prune_leaves = [PruneLeaf::TermPresence {
             column: filter.column.to_owned(),
             terms: tokens.clone(),
@@ -7378,7 +6937,19 @@ impl SupertableReader {
                 survivors = tracing::field::Empty,
             )
         });
-        let superfiles = select_superfiles(manifest, &prune_leaves)
+        let surviving: HashSet<u128> = select_superfiles(manifest, &prune_leaves)
+            .instrument(select_span.clone())
+            .await?
+            .iter()
+            .map(|e| e.superfile_id.as_u128())
+            .collect();
+        if surviving.is_empty() {
+            select_span.record("survivors", 0);
+            trace::end(select_span);
+            return Ok(Vec::new());
+        }
+        let superfiles = self
+            .vector_pruned_superfiles_intersect(manifest, &surviving)
             .instrument(select_span.clone())
             .await?;
         select_span.record("survivors", superfiles.len());
@@ -7401,6 +6972,22 @@ impl SupertableReader {
             .await
     }
 
+    /// All loaded superfile entries intersected with a manifest-only
+    /// survival set.
+    async fn vector_pruned_superfiles_intersect(
+        &self,
+        manifest: &ManifestSnapshot,
+        surviving: &HashSet<u128>,
+    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+        Ok(manifest
+            .get_all_superfiles_loaded()
+            .await
+            .map_err(QueryError::ManifestLoad)?
+            .into_iter()
+            .filter(|e| surviving.contains(&e.superfile_id.as_u128()))
+            .collect())
+    }
+
     /// Resolve the text predicate (`filter_col` contains `tokens` under
     /// `mode`) to a per-superfile allow-set of matching `local_doc_id`s,
     /// over exactly the given vector-pruned `superfiles`.
@@ -7417,7 +7004,6 @@ impl SupertableReader {
         tokens: &[String],
         mode: BoolMode,
     ) -> Result<HashMap<SuperfileUri, Arc<RoaringBitmap>>, QueryError> {
-        let filter_field = self.manifest().field_id(filter_col);
         let filter_col_arc = Arc::new(filter_col.to_owned());
         let tokens_arc: Arc<Vec<String>> = Arc::new(tokens.to_vec());
         // The term index's locations let each superfile resolve the filter
@@ -7433,26 +7019,20 @@ impl SupertableReader {
             let locations = Arc::clone(&locations);
             let op_stats = op_stats.clone();
             async move {
-                // A file that holds none of the column has no row of it.
-                let Some(file_column) = r.fts_label(filter_field, &filter_col_arc) else {
-                    return Ok(RoaringBitmap::new());
-                };
                 let memo = memo_from_locations(&r, &locations, entry.superfile_id).await;
                 let refs: Vec<&str> = tokens_arc.iter().map(String::as_str).collect();
                 let (docs, work) = r
-                    .token_match_prefetched(
-                        file_column,
-                        &refs,
-                        mode,
-                        memo.as_deref(),
-                        &QueryDict::default(),
-                    )
+                    .token_match_prefetched(&filter_col_arc, &refs, mode, memo.as_deref())
                     .await
                     .map_err(QueryError::from)?;
                 // The predicate-resolution leg of filtered vector search
                 // is FTS work like any other; flush it per superfile.
-                work.add_to(op_stats.as_deref());
-                Ok(row_bitmap(&docs))
+                if let Some(stats) = &op_stats {
+                    stats.add_fts_postings_bytes(work.postings_bytes);
+                    stats.add_planned_read_ranges(work.planned_ranges);
+                    stats.add_kernel_cpu_ns(work.kernel_cpu_ns);
+                }
+                Ok(docs.into_iter().map(RowId::get).collect::<RoaringBitmap>())
             }
         })
         .await
@@ -7470,18 +7050,16 @@ impl SupertableReader {
     /// resolved on the user table and kNN runs on the hidden index when
     /// drained (same routing as [`Self::vector_hits_filtered_async`]).
     ///
-    /// `superfiles` are those the `WHERE` `plan` is lowered from may hold a
-    /// match in ([`Self::superfiles_a_where_may_match`]), chosen once by the
-    /// caller before any superfile opens, however many times it widens the
-    /// search. The per-superfile allow-set (`plan.evaluate`) runs only over
-    /// those.
+    /// Manifest-only leaf survival runs before any superfile opens: bounded
+    /// FTS leaves are lowered to term-bloom prunes and intersected with the
+    /// vector centroid prune. The per-superfile allow-set (`plan.evaluate`)
+    /// then runs only over that intersection.
     pub(crate) async fn vector_hits_filtered_by_plan(
         &self,
         column: &str,
         query: &[f32],
         k: usize,
         options: VectorSearchOptions,
-        superfiles: &[Arc<SuperfileEntry>],
         plan: &CandidatePlan,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         if k == 0 {
@@ -7491,14 +7069,26 @@ impl SupertableReader {
         // apply the cosine query calibration (#512) at this seam.
         let query = calibrated_query(self, column, query);
         let query: &[f32] = &query;
+        let manifest = self.manifest();
+        let superfiles = match plan.surviving_superfile_ids(manifest).await? {
+            None => manifest
+                .get_all_superfiles_loaded()
+                .await
+                .map_err(QueryError::ManifestLoad)?,
+            Some(surviving) if surviving.is_empty() => return Ok(Vec::new()),
+            Some(surviving) => {
+                self.vector_pruned_superfiles_intersect(manifest, &surviving)
+                    .await?
+            }
+        };
         if superfiles.is_empty() {
             return Ok(Vec::new());
         }
-        let allow = self.candidate_bitmaps_from_plan(superfiles, plan).await?;
+        let allow = self.candidate_bitmaps_from_plan(&superfiles, plan).await?;
         if allow.is_empty() {
             return Ok(Vec::new());
         }
-        self.route_filtered_vector_hits_async(superfiles.to_vec(), allow, column, query, k, options)
+        self.route_filtered_vector_hits_async(superfiles, allow, column, query, k, options)
             .await
     }
 
@@ -7538,42 +7128,30 @@ impl SupertableReader {
             .await
     }
 
-    /// The superfiles that may hold a row a SQL `WHERE` keeps, from statistics
-    /// of the pinned manifest alone, in one pass over two sets of leaves that
-    /// must all hold:
-    /// - those the SQL scan itself lowers `filters` to: scalar min/max, value
-    ///   sets, null counts, and the term blooms of equalities, `IN`s, `LIKE`s
-    ///   and any `OR` of those, so a `path = 'x'` on a column with no
-    ///   full-text index still skips every superfile whose `path` range
-    ///   excludes `x`;
-    /// - the term blooms of `plan`, lowered from the same `filters`, which ask
-    ///   for a value's words together: an `IN` of `'a b'` needs `a` and `b`
-    ///   in one superfile, where the leaves above ask for any of its words.
-    pub(crate) async fn superfiles_a_where_may_match(
-        &self,
-        filters: &[Expr],
-        plan: &CandidatePlan,
-    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
-        let manifest = self.manifest();
-        let mut leaves = prune_leaves_for_filters(manifest, &manifest.scalar_schema(), filters);
-        leaves.extend(plan.survival_leaves());
-        select_superfiles(manifest, &leaves).await
-    }
-
     /// Resolve what a SQL `WHERE` pushed into a search table function
     /// admits — the superfiles that may hold a match and, under a bounded
     /// `plan`, the candidate rows in each. See [`CandidateScope`].
     ///
-    /// The superfiles are those [`Self::superfiles_a_where_may_match`]
-    /// keeps. The candidate rows are the plan's per-superfile evaluation,
-    /// tombstones removed; an [`Unbounded`](CandidatePlan::Unbounded) plan
-    /// bounds no row and leaves `allow` as `None`.
+    /// Superfile survival is the intersection of two gates on the pinned
+    /// manifest, both pure statistics reads: the prune leaves the SQL scan
+    /// itself lowers `filters` to (scalar min/max, value sets, `LIKE`
+    /// blooms and ranges, null counts — so a `path = 'x'` on a column with
+    /// no full-text index still skips every superfile whose `path` range
+    /// excludes `x`), and the plan's term-bloom survival. The candidate
+    /// rows are the plan's per-superfile evaluation, tombstones removed;
+    /// an [`Unbounded`](CandidatePlan::Unbounded) plan bounds no row and
+    /// leaves `allow` as `None`.
     pub(crate) async fn candidate_scope(
         &self,
         filters: &[Expr],
         plan: &CandidatePlan,
     ) -> Result<CandidateScope, QueryError> {
-        let superfiles = self.superfiles_a_where_may_match(filters, plan).await?;
+        let manifest = self.manifest();
+        let leaves = prune_leaves_for_filters(manifest, &self.manifest().scalar_schema(), filters);
+        let mut superfiles = select_superfiles(manifest, &leaves).await?;
+        if let Some(surviving) = plan.surviving_superfile_ids(manifest).await? {
+            superfiles.retain(|e| surviving.contains(&e.superfile_id.as_u128()));
+        }
         if superfiles.is_empty() {
             return Ok(CandidateScope::empty());
         }
@@ -7623,12 +7201,6 @@ impl SupertableReader {
     /// Filtered kNN: resolve the predicate on the user table, then search the
     /// hidden index when drained (same path as the bench). Pre-drain (no
     /// hidden superfiles) keeps the user-table fan-out.
-    ///
-    /// The drained rows take one of two paths. A broad filter checks the
-    /// hits of a search that admits every row
-    /// ([`Self::drained_hits_by_check`]); otherwise, or when checking gives
-    /// up, the kept rows are mapped into the index and the search admits only
-    /// them.
     async fn route_filtered_vector_hits_async(
         &self,
         user_superfiles: Vec<Arc<SuperfileEntry>>,
@@ -7671,17 +7243,9 @@ impl SupertableReader {
                 k,
                 options,
                 Some(user_allow.clone()),
-                None,
             )
             .await?
         };
-        if !drained_allow.is_empty()
-            && let Some(hidden_hits) = self
-                .drained_hits_by_check(&drained_allow, column, query, k, options)
-                .await?
-        {
-            return Ok(top_k_ascending(vec![hidden_hits, user_hits], k));
-        }
         let allow_set = self
             .stable_ids_from_user_allow_async(&drained_allow)
             .await?;
@@ -7702,300 +7266,6 @@ impl SupertableReader {
                 .await?
         };
         Ok(top_k_ascending(vec![hidden_hits, user_hits], k))
-    }
-
-    /// The filter's top k among the drained rows, found by searching every row
-    /// and keeping the hits the filter keeps. When the filter keeps most rows,
-    /// this beats mapping its rows into the index, which reads every kept `_id`
-    /// first. `None` sends the query to the mapped path.
-    ///
-    /// For eg: 1M rows, the filter keeps 900K (90%), k = 10:
-    ///
-    /// ```text
-    ///   keeps >= half the rows, and no nprobe given?
-    ///     │
-    ///     ├─ no ───────────────────────────────────► None
-    ///     ▼ yes
-    ///   want = 10 / 0.9 x 1.5 = 17
-    ///     │
-    ///     ▼
-    ///   search every row for `want` hits, ◄─────────────────┐
-    ///   less the cells left out                              │
-    ///     │                                                  │
-    ///     ▼                                                  │
-    ///   keep the hits the filter keeps                       │
-    ///     │                                                  │
-    ///     ├─ a cell gave hits, none kept,                    │
-    ///     │  and holds no kept row ───────── leave it out ───┤
-    ///     ├─ 10 or more kept ──────────────────────► top 10  │
-    ///     ├─ 3rd round, or too few kept ───────────► None    │
-    ///     └─ else: want = 10 / pass rate x 1.5 ──────────────┘
-    ///              (at least double)
-    /// ```
-    ///
-    /// Why a cell with no kept row is left out: the filtered search reads
-    /// only cells that hold a kept row. Where this search read a cell with
-    /// none, the filtered search read the next cell instead, and can find a
-    /// nearer kept row there. Leaving the cell out makes the next round read
-    /// that next cell too. For eg: with 2 of every 3 groups kept, a left-out
-    /// group's cell gives 2 hits, both fail; its slot goes to the next cell,
-    /// which holds the 5th nearest kept row.
-    ///
-    /// Hits all failing does not make a cell empty: with 90% of rows kept at
-    /// random, a cell that gives one hit fails it 1 time in 10. So the cell's
-    /// rows are checked first ([`Self::cells_without_kept_rows`]), and only a
-    /// cell with no kept row is left out, the same cells the filtered search
-    /// skips. A cell read that gave no hit at all is not seen, so it keeps
-    /// its slot. A cell left out on the 3rd round ends the check: only the
-    /// mapped path then reads the cell that takes its slot.
-    ///
-    /// Too few kept: under a quarter of the 90% we expect pass (the rows near
-    /// the query are mostly filtered out), or the index has no more rows.
-    async fn drained_hits_by_check(
-        &self,
-        drained_allow: &[(Arc<SuperfileEntry>, Arc<RoaringBitmap>)],
-        column: &str,
-        query: &[f32],
-        k: usize,
-        options: VectorSearchOptions,
-    ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
-        // A caller's own width is served differently on a filtered search;
-        // the mapped path keeps it.
-        if options.nprobe.is_some() {
-            return Ok(None);
-        }
-        let Some(vit) = self.vector_index_table() else {
-            return Ok(None);
-        };
-        let hidden_reader = vit.pinned_reader_with(self.op_stats.clone());
-        let Some(column_id) = hidden_reader.manifest().field_id(column) else {
-            return Ok(None);
-        };
-        let superfiles = hidden_reader
-            .manifest()
-            .get_all_superfiles_loaded()
-            .await
-            .map_err(QueryError::ManifestLoad)?;
-        // The indexed rows, counted as the filtered search counts them
-        // (`filtered_route_k`), so both read their laws at the same k. Deleted
-        // rows not yet compacted away still count, so `share` can read low:
-        // that only sends more queries to the mapped path, never a wrong
-        // answer.
-        let empty_superseded = BTreeMap::new();
-        let superseded = hidden_reader
-            .manifest()
-            .get_superseded_cells()
-            .unwrap_or(&empty_superseded);
-        let (rows_by_cell, _) =
-            postings_by_cell_from_summaries(&superfiles, column_id, None, superseded);
-        // Where each cell's rows sit. `None` only when a superfile holds more
-        // rows than a local id can number; the mapped path keeps that.
-        let Some(layout) = cell_layout(&superfiles, column_id, superseded) else {
-            return Ok(None);
-        };
-        let rows: u64 = rows_by_cell.values().sum();
-        let kept: u64 = drained_allow.iter().map(|(_, bm)| bm.len()).sum();
-        // No rows means an untagged index the filtered search routes without
-        // cells; the mapped path keeps it.
-        if rows == 0 || kept < k as u64 || (kept as f64) < CHECK_HITS_MIN_SHARE * rows as f64 {
-            #[cfg(feature = "test-helpers")]
-            check_hits_probe::record(kept, check_hits_probe::Outcome::Narrow);
-            return Ok(None);
-        }
-        let share = (kept as f64 / rows as f64).min(1.0);
-        let span = detail_span!(
-            "vector.check_hits",
-            kept = kept,
-            rows = rows,
-            rounds = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-        );
-        async {
-            let kept_by_uri: HashMap<SuperfileUri, &RoaringBitmap> = drained_allow
-                .iter()
-                .map(|(entry, bm)| (entry.uri, bm.as_ref()))
-                .collect();
-            let k_route = filtered_k(k, kept, rows);
-            let max_want = usize::try_from(rows).unwrap_or(usize::MAX);
-            let mut want = hits_for_pass_rate(k, share).min(max_want);
-            // Cells with no kept row, left out of the search, and cells known
-            // to hold one (a kept hit, or a kept row found by checking), never
-            // checked again.
-            let mut left_out: HashSet<u32> = HashSet::new();
-            let mut holds_kept: HashSet<u32> = HashSet::new();
-            // Kept hits of every round, by row: a later round finds the
-            // earlier ones again.
-            let mut kept_hits: HashMap<(SuperfileUri, u32), SuperfileHit> = HashMap::new();
-            for round in 1..=CHECK_HITS_MAX_ROUNDS {
-                span.record("rounds", round);
-                // Every indexed row outside the left-out cells: index
-                // superfiles carry no tombstones (the filter's bitmaps leave
-                // out deleted rows).
-                let allow = indexed_rows_outside(&layout, &left_out);
-                let hits = hidden_reader
-                    .vector_fanout_over_superfiles(
-                        superfiles.clone(),
-                        column,
-                        query,
-                        want,
-                        options,
-                        Some(allow),
-                        Some(k_route),
-                    )
-                    .await?;
-                let passed = self
-                    .hits_kept_by_filter(hidden_reader.manifest(), &hits, &kept_by_uri)
-                    .await?;
-                let mut failed: HashSet<u32> = HashSet::new();
-                for (cell, any_pass) in cell_passes(&hit_cells(&hits, &layout), &passed) {
-                    if any_pass {
-                        holds_kept.insert(cell);
-                    } else if !holds_kept.contains(&cell) {
-                        failed.insert(cell);
-                    }
-                }
-                let returned = hits.len();
-                let passed_now = passed.iter().filter(|&&pass| pass).count();
-                for (hit, pass) in hits.into_iter().zip(passed) {
-                    if pass {
-                        kept_hits.insert((hit.superfile, hit.local_doc_id), hit);
-                    }
-                }
-                // A cell whose hits all failed can still hold kept rows (a
-                // random filter misses a few hits by chance); only a cell with
-                // none is left out, as the filtered search skips it.
-                let mut empty_cells = false;
-                if !failed.is_empty() {
-                    let without_kept = self
-                        .cells_without_kept_rows(
-                            hidden_reader.manifest(),
-                            &layout,
-                            &failed,
-                            &kept_by_uri,
-                        )
-                        .await?;
-                    #[cfg(feature = "test-helpers")]
-                    check_hits_probe::record_left_out(kept, without_kept.len());
-                    for cell in failed {
-                        if without_kept.contains(&cell) {
-                            empty_cells |= left_out.insert(cell);
-                        } else {
-                            holds_kept.insert(cell);
-                        }
-                    }
-                }
-                if empty_cells {
-                    continue;
-                }
-                if kept_hits.len() >= k {
-                    span.record("outcome", "checked");
-                    #[cfg(feature = "test-helpers")]
-                    check_hits_probe::record(kept, check_hits_probe::Outcome::Checked);
-                    return Ok(Some(top_k_ascending(
-                        vec![kept_hits.into_values().collect()],
-                        k,
-                    )));
-                }
-                let Some(next) = next_check_want(k, want, returned, passed_now, share, max_want)
-                else {
-                    break;
-                };
-                want = next;
-            }
-            span.record("outcome", "gave_up");
-            #[cfg(feature = "test-helpers")]
-            check_hits_probe::record(kept, check_hits_probe::Outcome::GaveUp);
-            Ok(None)
-        }
-        .instrument(span.clone())
-        .await
-    }
-
-    /// For each of `hits` (from the index whose manifest is
-    /// `hidden_manifest`), whether the filter kept its row: its user
-    /// superfile's bitmap in `kept_by_uri` holds it. The bitmaps leave out
-    /// deleted rows, so a deleted row's vector, still in the index, never
-    /// passes; so does a row of a user superfile not yet drained, which the
-    /// caller searches on its own.
-    async fn hits_kept_by_filter(
-        &self,
-        hidden_manifest: &ManifestSnapshot,
-        hits: &[SuperfileHit],
-        kept_by_uri: &HashMap<SuperfileUri, &RoaringBitmap>,
-    ) -> Result<Vec<bool>, QueryError> {
-        // Most hits carry their `_id` from the search; the rest (superfiles
-        // without an inline `_id` region) are read here.
-        let ids = hidden_hits_user_ids(
-            hidden_manifest,
-            hits,
-            self.options().id_column.as_str(),
-            &self.op_stats,
-        )
-        .await?;
-        // Only a kept file's placement can pass, so the rest are never
-        // searched: a gapped one would otherwise build its placement index.
-        let placements =
-            lookup_user_placements_in(self.manifest(), &ids, &self.op_stats, |entry| {
-                kept_by_uri.contains_key(&entry.uri)
-            })
-            .await?;
-        Ok(placements
-            .into_iter()
-            .map(|placement| {
-                placement.is_some_and(|(entry, local)| {
-                    kept_by_uri
-                        .get(&entry.uri)
-                        .is_some_and(|bm| bm.contains(local))
-                })
-            })
-            .collect())
-    }
-
-    /// Of `cells`, whose hits on a check round all failed the filter, the
-    /// ones holding no kept row: the cells the filtered search skips. First
-    /// [`CHECK_CELL_SAMPLE_ROWS`] rows spread over each cell are checked, then
-    /// every row of the cells still without a kept one, so a cell that only
-    /// missed by chance costs a few `_id` reads.
-    ///
-    /// For eg: 2 cells failed, the filter keeps 90% of rows at random:
-    ///
-    /// ```text
-    ///   cell 7: 16 rows spread over its 1,000 ── 14 kept ──► holds kept rows
-    ///   cell 9: 16 rows spread over its 1,000 ── none kept
-    ///             └► all 1,000 rows ── none kept ──► no kept row
-    /// ```
-    async fn cells_without_kept_rows(
-        &self,
-        hidden_manifest: &ManifestSnapshot,
-        layout: &CellLayout,
-        cells: &HashSet<u32>,
-        kept_by_uri: &HashMap<SuperfileUri, &RoaringBitmap>,
-    ) -> Result<HashSet<u32>, QueryError> {
-        let ranges = cell_row_ranges(layout, cells);
-        let mut open: HashSet<u32> = cells.clone();
-        for rows_per_cell in [CHECK_CELL_SAMPLE_ROWS, usize::MAX] {
-            if open.is_empty() {
-                break;
-            }
-            let mut rows = Vec::new();
-            let mut owners = Vec::new();
-            for &cell in &open {
-                let cell_ranges = ranges.get(&cell).map_or(&[][..], Vec::as_slice);
-                let cell_rows = spread_row_hits(cell_ranges, rows_per_cell);
-                owners.extend(repeat_n(cell, cell_rows.len()));
-                rows.extend(cell_rows);
-            }
-            let passed = self
-                .hits_kept_by_filter(hidden_manifest, &rows, kept_by_uri)
-                .await?;
-            for (cell, pass) in owners.iter().zip(passed) {
-                if pass {
-                    open.remove(cell);
-                }
-            }
-        }
-        // Every row of each cell still open was checked, none kept.
-        Ok(open)
     }
 
     /// Test/bench-only bitmap-filtered vector kNN. `allow_global` uses the
@@ -8297,7 +7567,7 @@ impl SupertableReader {
                     stable_ids_by_local_for_routing(&manifest, &entry, &reader, &op_stats).await?;
                 run_on_pool(
                     Some(&manifest.options.reader_pool),
-                    "allowed-row probe",
+                    "allowed-row probe: reader pool dropped result",
                     move || {
                         // Locals ascend, so the bitmap is appended to, never searched.
                         let kept = (0u32..)
@@ -8379,7 +7649,6 @@ impl SupertableReader {
                     k,
                     options,
                     Some(prepared.allow_by_uri.clone()),
-                    None,
                 )
                 .await;
         }
@@ -8398,7 +7667,6 @@ impl SupertableReader {
             k,
             options,
             Some(prepared.allow_by_uri.clone()),
-            None,
         )
         .await
     }
@@ -8412,13 +7680,11 @@ impl SupertableReader {
     /// row must never be a kNN candidate).
     ///
     /// The caller passes a plan that is bounded as lowered, and for a plan
-    /// without a `LIKE` or range leaf `evaluate` therefore returns
-    /// `Some(bitmap)` for every superfile — a `None` there is a planner bug
-    /// and is reported as one. A `LIKE` leaf is bound per superfile: a token
-    /// that widens past the dictionary cap in *this* superfile makes
-    /// `evaluate` return `None` there. So does a range leaf on a superfile
-    /// with no range index for the column, or one keyed by the column's
-    /// earlier type. Either way the index constrains nothing for that
+    /// without a `LIKE` leaf `evaluate` therefore returns `Some(bitmap)`
+    /// for every superfile — a `None` there is a planner bug and is
+    /// reported as one. A `LIKE` leaf is bound per superfile: a token that
+    /// widens past the dictionary cap in *this* superfile makes `evaluate`
+    /// return `None` there, meaning the index constrains nothing for that
     /// superfile, so every one of its rows stays a kNN candidate — the
     /// `FilterExec` above the TVF re-applies the exact predicate. Treating
     /// it as the empty set would drop matching rows.
@@ -8427,83 +7693,47 @@ impl SupertableReader {
         superfiles: &[Arc<SuperfileEntry>],
         plan: &CandidatePlan,
     ) -> Result<HashMap<SuperfileUri, Arc<RoaringBitmap>>, QueryError> {
-        let eval = Arc::new(self.plan_evaluation(plan, superfiles).await?);
+        let plan_arc = Arc::new(plan.clone());
+        let unbounded_is_legitimate = plan.has_like();
+        let op_stats = self.op_stats.clone();
+        // A `LIKE` leaf's dictionary walk is CPU work: it runs on the reader
+        // pool, not on the tokio worker driving this fan-out.
+        let reader_pool = Arc::clone(&self.manifest().options.reader_pool);
+        // The index's locations for the plan's terms let each superfile
+        // resolve them from its postings alone.
+        let locations = Arc::new(self.plan_locations(plan, superfiles).await?);
         self.fanout_candidate_bitmaps(superfiles, move |r, entry| {
-            let eval = Arc::clone(&eval);
-            async move { eval.set(&r, entry.superfile_id, SetSpace::Rows).await }
-        })
-        .await
-    }
-
-    /// [`Self::candidate_scope`] for a ranked text search, where a superfile's set may be in blob
-    /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
-    /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
-    /// - `plan` has no range leaf, since a range index gives rows.
-    /// - The blob reorders its documents; a blob in row order needs no map anyway.
-    /// - The superfile has no deleted row, since deletes are rows.
-    pub(crate) async fn rank_scope(
-        &self,
-        filters: &[Expr],
-        plan: &CandidatePlan,
-    ) -> Result<RankScope, QueryError> {
-        let superfiles = self.superfiles_a_where_may_match(filters, plan).await?;
-        if superfiles.is_empty() {
-            return Ok(RankScope::empty());
-        }
-        let allow = match plan {
-            CandidatePlan::Unbounded => None,
-            bounded => Some(self.admitted_from_plan(&superfiles, bounded).await?),
-        };
-        #[cfg(test)]
-        self.inner_arc().pause_at(PausePoint::ScopeResolved).await;
-        Ok(RankScope { superfiles, allow })
-    }
-
-    /// [`Self::candidate_bitmaps_from_plan`], with sets in blob ids as [`Self::rank_scope`] says.
-    async fn admitted_from_plan(
-        &self,
-        superfiles: &[Arc<SuperfileEntry>],
-        plan: &CandidatePlan,
-    ) -> Result<HashMap<SuperfileUri, Admitted>, QueryError> {
-        let text_only = !plan.has_range();
-        let eval = Arc::new(self.plan_evaluation(plan, superfiles).await?);
-        self.fanout_candidate_sets(superfiles, move |r, entry, deleted| {
-            let eval = Arc::clone(&eval);
+            let plan = Arc::clone(&plan_arc);
+            let op_stats = op_stats.clone();
+            let reader_pool = Arc::clone(&reader_pool);
+            let locations = Arc::clone(&locations);
             async move {
-                let reorders = r.fts().is_some_and(|fts| fts.has_doc_map());
-                let set = match (text_only && reorders, deleted) {
-                    (true, None) => Admitted::BlobIds(Arc::new(
-                        eval.set(&r, entry.superfile_id, SetSpace::BlobIds).await?,
-                    )),
-                    (_, deleted) => {
-                        let rows = eval.set(&r, entry.superfile_id, SetSpace::Rows).await?;
-                        Admitted::Rows(Arc::new(live_rows(rows, deleted.as_deref())))
+                let memos = memos_from_plan_locations(&r, &locations, entry.superfile_id).await;
+                let (bitmap, work) = plan
+                    .evaluate(r.as_ref(), Some(&reader_pool), &memos)
+                    .await
+                    .map_err(QueryError::from)?;
+                // The SQL predicate's posting walks, summed across the
+                // plan tree — the pushdown leg of the vector TVF.
+                if let Some(stats) = &op_stats {
+                    stats.add_fts_postings_bytes(work.postings_bytes);
+                    stats.add_planned_read_ranges(work.planned_ranges);
+                    stats.add_kernel_cpu_ns(work.kernel_cpu_ns);
+                }
+                match bitmap {
+                    Some(bitmap) => Ok(bitmap),
+                    None if unbounded_is_legitimate => {
+                        let mut all = RoaringBitmap::new();
+                        all.insert_range(0..r.n_docs() as u32);
+                        Ok(all)
                     }
-                };
-                Ok((!set.is_empty()).then_some(set))
+                    None => Err(QueryError::Internal(
+                        "bounded CandidatePlan evaluated to Unbounded — planner bug".into(),
+                    )),
+                }
             }
         })
         .await
-    }
-
-    /// The state every superfile's evaluation of `plan` shares.
-    async fn plan_evaluation(
-        &self,
-        plan: &CandidatePlan,
-        superfiles: &[Arc<SuperfileEntry>],
-    ) -> Result<PlanEvaluation, QueryError> {
-        Ok(PlanEvaluation {
-            plan: plan.clone(),
-            unbounded_is_legitimate: plan.may_evaluate_unbounded(),
-            op_stats: self.op_stats.clone(),
-            // A `LIKE` leaf's dictionary walk is CPU work: it runs on the reader
-            // pool, not on the tokio worker driving this fan-out.
-            reader_pool: Arc::clone(&self.manifest().options.reader_pool),
-            // The index's locations for the plan's terms let each superfile
-            // resolve them from its postings alone.
-            locations: self.plan_locations(plan, superfiles).await?,
-            budget: Arc::clone(&self.manifest().options.connection_memory_budget),
-        })
     }
 
     /// Fan out over `superfiles`, resolve matching `local_doc_id`s per
@@ -8517,32 +7747,6 @@ impl SupertableReader {
         F: Fn(Arc<SuperfileReader>, Arc<SuperfileEntry>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Result<RoaringBitmap, QueryError>> + Send,
     {
-        self.fanout_candidate_sets(superfiles, move |r, entry, deleted| {
-            let doc_ids = doc_ids.clone();
-            async move {
-                let live = live_rows(doc_ids(r, entry).await?, deleted.as_deref());
-                Ok((!live.is_empty()).then(|| Arc::new(live)))
-            }
-        })
-        .await
-    }
-
-    /// Fan out over `superfiles` and build each one's set with `set_of`, which is given the
-    /// superfile's deleted rows (`None` if none). A `None` set means empty and is dropped.
-    async fn fanout_candidate_sets<T, F, Fut>(
-        &self,
-        superfiles: &[Arc<SuperfileEntry>],
-        set_of: F,
-    ) -> Result<HashMap<SuperfileUri, T>, QueryError>
-    where
-        T: Send + 'static,
-        F: Fn(Arc<SuperfileReader>, Arc<SuperfileEntry>, Option<Arc<RoaringBitmap>>) -> Fut
-            + Send
-            + Sync
-            + Clone
-            + 'static,
-        Fut: Future<Output = Result<Option<T>, QueryError>> + Send,
-    {
         let units: Vec<(Arc<SuperfileEntry>, ())> =
             superfiles.iter().map(|e| (Arc::clone(e), ())).collect();
         let body = move |r: Arc<SuperfileReader>,
@@ -8550,21 +7754,19 @@ impl SupertableReader {
                          tombstone_cache: Option<Arc<SidecarCache>>,
                          now: Instant,
                          _: ()| {
-            let set_of = set_of.clone();
+            let doc_ids = doc_ids.clone();
             async move {
-                let deleted = match &tombstone_cache {
-                    Some(cache) => dispatch::tombstone_deny_set(cache, entry.superfile_id, now)?,
-                    None => None,
-                };
-                let uri = entry.uri;
-                Ok((uri, set_of(r, entry, deleted).await?))
+                let mut bm = doc_ids(r, Arc::clone(&entry)).await?;
+                subtract_tombstones(&mut bm, &entry, tombstone_cache.as_deref(), now)?;
+                Ok((entry.uri, bm))
             }
         };
-        let sets: Vec<(SuperfileUri, Option<T>)> =
+        let pairs: Vec<(SuperfileUri, RoaringBitmap)> =
             dispatch::fanout_with(self, units, true, ReadIntent::Stream, body).await?;
-        Ok(sets
+        Ok(pairs
             .into_iter()
-            .filter_map(|(uri, set)| Some((uri, set?)))
+            .filter(|(_, bm)| !bm.is_empty())
+            .map(|(uri, bm)| (uri, Arc::new(bm)))
             .collect())
     }
     /// kNN over every user superfile: the search before the first drain,
@@ -8707,13 +7909,18 @@ impl SupertableReader {
                 return Ok(combined);
             }
 
-            // Each refill reruns the fan-out over every superfile, so size it
-            // from how many of the last round's hits were live: a top-k
-            // buried under deletes refills in a round or two. It always
-            // grows, so the loop reaches the cap.
-            requested = next_want(k, requested, live, refill_cap);
-            #[cfg(test)]
-            REFILL_REQUESTS.with_borrow_mut(|requests| requests.push(requested));
+            let next = requested
+                .saturating_mul(DELETE_REFILL_GROWTH_FACTOR)
+                .min(refill_cap);
+            if next == requested {
+                combined.retain(|hit| {
+                    hit.stable_id
+                        .is_some_and(|id| deleted.binary_search(&id).is_err())
+                });
+                combined.truncate(k);
+                return Ok(combined);
+            }
+            requested = next;
             let hidden_retry = async {
                 if hidden_entries.is_empty() {
                     Ok(Vec::new())
@@ -8869,64 +8076,21 @@ impl SupertableReader {
     }
 }
 
-/// A bounded [`CandidatePlan`], plus what its evaluation shares across superfiles.
-struct PlanEvaluation {
-    plan: CandidatePlan,
-    /// Whether the plan may bound nothing in a superfile (see
-    /// [`SupertableReader::candidate_bitmaps_from_plan`]).
-    unbounded_is_legitimate: bool,
-    op_stats: Option<Arc<OpStatsCollector>>,
-    reader_pool: Arc<ThreadPool>,
-    locations: PlanLocations,
-    budget: Arc<ConnectionMemoryBudget>,
-}
-
-impl PlanEvaluation {
-    /// The plan's set in superfile `r`, in `space`; every document when the plan bounds none
-    /// there.
-    async fn set(
-        &self,
-        r: &SuperfileReader,
-        superfile: Uuid,
-        space: SetSpace,
-    ) -> Result<RoaringBitmap, QueryError> {
-        let memos = memos_from_plan_locations(r, &self.locations, superfile).await;
-        // A `LIKE` leaf's expansion and the match share one dictionary read while the
-        // budget has room.
-        let (bitmap, work) = self
-            .plan
-            .evaluate_in(
-                space,
-                r,
-                Some(&self.reader_pool),
-                &memos,
-                &QueryDict::with_budget(&self.budget),
-            )
-            .await
-            .map_err(QueryError::from)?;
-        // The SQL predicate's posting walks, summed across the
-        // plan tree: the pushdown leg of the vector or text search TVF.
-        work.add_to(self.op_stats.as_deref());
-        match bitmap {
-            Some(bitmap) => Ok(bitmap),
-            None if self.unbounded_is_legitimate => {
-                let mut all = RoaringBitmap::new();
-                all.insert_range(0..r.n_docs() as u32);
-                Ok(all)
-            }
-            None => Err(QueryError::Internal(
-                "bounded CandidatePlan evaluated to Unbounded — planner bug".into(),
-            )),
+fn subtract_tombstones(
+    bm: &mut RoaringBitmap,
+    entry: &SuperfileEntry,
+    tombstone_cache: Option<&SidecarCache>,
+    now: Instant,
+) -> Result<(), QueryError> {
+    if let Some(cache) = tombstone_cache {
+        let deleted = cache
+            .bitmap_for(entry.superfile_id, now)
+            .map_err(QueryError::tombstone_cache)?;
+        if !deleted.is_empty() {
+            *bm -= &*deleted;
         }
     }
-}
-
-/// `rows` without the `deleted` ones.
-fn live_rows(mut rows: RoaringBitmap, deleted: Option<&RoaringBitmap>) -> RoaringBitmap {
-    if let Some(deleted) = deleted {
-        rows -= deleted;
-    }
-    rows
+    Ok(())
 }
 
 /// Merge per-superfile hits and return the top-k by *ascending*
@@ -9270,7 +8434,7 @@ impl Supertable {
     /// # let vecs = db.create_table("vecs", schema.clone(), IndexSpec::new().vector("emb", 16, Metric::Cosine))?;
     /// # let mut data = vec![0.0f32; 16]; data[0] = 1.0;
     /// # let col = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(vec![Some(data.iter().copied().map(Some).collect::<Vec<_>>())], 16);
-    /// # vecs.append(&RecordBatch::try_new(schema, vec![Arc::new(col)])?, None)?;
+    /// # vecs.append(&RecordBatch::try_new(schema, vec![Arc::new(col)])?)?;
     /// # let mut query = vec![0.0f32; 16]; query[0] = 1.0;
     /// // Bare call → `_id` + `score`, no scalar decode:
     /// let hits = vecs.vector_search("emb", &query, 10, None, None)?;
@@ -9336,8 +8500,7 @@ mod tests {
     use std::{
         borrow::Cow,
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-        fs, mem,
-        ops::Range,
+        fs,
         path::Path,
         sync::{
             Arc, Mutex as StdMutex,
@@ -9348,28 +8511,12 @@ mod tests {
     use arrow::array::Array;
     use async_trait::async_trait;
     use bytes::Bytes;
-    use datafusion::prelude::{col, lit};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use roaring::RoaringBitmap;
 
-    use super::{
-        IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster,
-        publish_centroid_router_section,
-    };
+    use super::IndexOutcome;
     use crate::{
-        superfile::{
-            fts::reader::Bm25SearchOptions,
-            vector::hnsw::{Fp32Scorer, Hnsw, HnswParams},
-        },
-        supertable::{
-            manifest::ScalarStats,
-            query::{
-                fine_graph_cache::{FineNodeKey, GraphRole},
-                fine_graph_store::{GraphBase, GraphHead, GraphStep, KeyedGraph},
-            },
-            schema::FieldId,
-            slow_vector_state::{CentroidSection, fetch_resident_index_blob, storage_path},
-        },
+        superfile::fts::reader::Bm25SearchOptions, supertable::manifest::ScalarStats,
         test_helpers::fid,
     };
 
@@ -9391,21 +8538,18 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::{
-        CellLayout, CentroidRouterGraph, IndexUnavailable, RABITQ_ADMIT_CELL_SHORTLIST_MIN,
-        REFILL_REQUESTS, ReadIntent, SCORE_COLUMN, ScanCandidate, VectorFilter,
-        VectorSearchOptions, admit_extension_round, admit_shortlist_window, allowed_cells,
-        apply_width_pin, assemble_flat_sections, assemble_hnsw_sections, build_centroid_router,
-        calibrated_query_for, cell_layout, cell_passes, cell_row_ranges,
-        cells_ranked_by_fine_score, centroid_router_from_stored, centroid_router_walk,
-        decode_centroid_router_section, dispatch, encode_centroid_router_section, filtered_k,
-        filtered_route_k, free_column_slot, free_columns_unambiguous,
-        gate_fine_candidates_by_fragment, gfc_prepare_for_metric, gfc_unit_normalize,
-        hidden_hits_user_ids, hits_for_pass_rate, id_score_projection_indices,
-        id_values_from_batch, indexed_rows_outside, is_hidden_vector_manifest,
-        law_floor_serve_selection, law_read_rows, lookup_user_placements_by_id,
-        lookup_user_placements_in, matching_cell_clusters, matching_rows_by_cell, next_check_want,
+        CentroidRouterGraph, IndexUnavailable, RABITQ_ADMIT_CELL_SHORTLIST_MIN, ReadIntent,
+        SCORE_COLUMN, ScanCandidate, VectorFilter, VectorSearchOptions, admit_extension_round,
+        admit_shortlist_window, allowed_cells, apply_width_pin, assemble_flat_sections,
+        assemble_hnsw_sections, build_centroid_router, calibrated_query_for,
+        cells_ranked_by_fine_score, decode_centroid_router_section, dispatch,
+        encode_centroid_router_section, filtered_k, filtered_route_k, free_column_slot,
+        free_columns_unambiguous, gate_fine_candidates_by_fragment, gfc_prepare_for_metric,
+        gfc_unit_normalize, hidden_hits_user_ids, id_score_projection_indices,
+        id_values_from_batch, is_hidden_vector_manifest, law_floor_serve_selection, law_read_rows,
+        lookup_user_placements_by_id, matching_cell_clusters, matching_rows_by_cell,
         postings_by_cell_from_summaries, read_ids_for_locals, rerank_mult_from_law,
-        score_fine_candidates, select_global_shortlist, spread_row_hits, take_rows_byte_source,
+        score_fine_candidates, select_global_shortlist, take_rows_byte_source,
         union_cell_selection, wave_read_rows,
     };
     use crate::{
@@ -9530,86 +8674,6 @@ mod tests {
             select_eager_router_column(VectorSearchMode::Ivf, IvfRouter::CentroidGraph, &[]),
             None,
         );
-    }
-
-    /// The centroid-graph rerank depth quadruples each time the vector width
-    /// halves, grows with the square root of `k` above 10, shrinks to hold the
-    /// query's total under the cap, and never drops under `k` or the fixed
-    /// minimum.
-    #[test]
-    fn graph_rerank_depth_follows_width_k_and_fanout() {
-        /// Fewest rows every cluster keeps.
-        const MIN_ROWS: usize = 30;
-        /// Depth at 768 dims and `k = 10` before the margin applies.
-        const DEPTH_768: usize = 15;
-        /// Most rows one query keeps across all scanned clusters.
-        const MAX_TOTAL: usize = 500_000;
-        /// A fanout small enough that the total cap never applies.
-        const FEW: usize = 100;
-        /// A fanout large enough that the total cap applies at 96 dims.
-        const MANY: usize = 1000;
-
-        // Width: 15 rows at 768 dims, x4 per halving.
-        assert_eq!(graph_rerank_rows_per_cluster(96, 10, FEW), DEPTH_768 * 64);
-        assert_eq!(graph_rerank_rows_per_cluster(192, 10, FEW), DEPTH_768 * 16);
-        assert_eq!(graph_rerank_rows_per_cluster(384, 10, FEW), DEPTH_768 * 4);
-        // From 768 dims up the minimum sets the depth.
-        assert_eq!(graph_rerank_rows_per_cluster(768, 10, FEW), MIN_ROWS);
-        assert_eq!(graph_rerank_rows_per_cluster(4096, 10, FEW), MIN_ROWS);
-        // A smaller `k` keeps the `k = 10` depth and the same minimum.
-        assert_eq!(graph_rerank_rows_per_cluster(96, 1, FEW), DEPTH_768 * 64);
-        assert_eq!(graph_rerank_rows_per_cluster(768, 1, FEW), MIN_ROWS);
-        // `k = 1000` is 100x the reference `k`, so the depth is 10x; the
-        // total cap then holds it to the cap's share per cluster.
-        assert_eq!(
-            graph_rerank_rows_per_cluster(192, 1000, FEW),
-            DEPTH_768 * 16 * 10
-        );
-        assert_eq!(
-            graph_rerank_rows_per_cluster(96, 1000, FEW),
-            MAX_TOTAL / FEW
-        );
-        // A `k` above the minimum keeps `k` rows.
-        assert_eq!(graph_rerank_rows_per_cluster(768, 100, FEW), 100);
-        // Many scanned clusters share the total cap.
-        assert_eq!(
-            graph_rerank_rows_per_cluster(96, 10, MANY),
-            MAX_TOTAL / MANY
-        );
-        assert_eq!(graph_rerank_rows_per_cluster(768, 10, MANY), MIN_ROWS);
-        // `k` and the minimum win over the cap.
-        assert_eq!(graph_rerank_rows_per_cluster(96, 1000, MAX_TOTAL), 1000);
-        assert_eq!(graph_rerank_rows_per_cluster(96, 10, MAX_TOTAL), MIN_ROWS);
-        // A zero width or fanout is treated as one, not a division by zero.
-        assert!(graph_rerank_rows_per_cluster(0, 10, 0) > 0);
-    }
-
-    /// A caller's `rerank_mult` beats the configured one, a non-zero
-    /// configured one beats the width rule, and zero means the width rule.
-    #[test]
-    fn graph_rerank_mult_prefers_caller_then_config_then_rule() {
-        /// Multiple the caller asks for.
-        const CALLER_MULT: usize = 7;
-        /// Multiple set in config.
-        const CONFIGURED_MULT: usize = 3;
-        /// Vector width the rule is asked about.
-        const DIM: usize = 96;
-        /// Neighbours asked for.
-        const K: usize = 10;
-        /// Fine clusters scanned.
-        const FANOUT: usize = 100;
-
-        let rule_mult = graph_rerank_rows_per_cluster(DIM, K, FANOUT).div_ceil(K);
-        assert_ne!(rule_mult, CALLER_MULT);
-        assert_ne!(rule_mult, CONFIGURED_MULT);
-
-        let mult = |caller, configured| graph_rerank_mult(caller, configured, DIM, K, FANOUT);
-        assert_eq!(mult(Some(CALLER_MULT), CONFIGURED_MULT), CALLER_MULT);
-        assert_eq!(mult(Some(CALLER_MULT), 0), CALLER_MULT);
-        assert_eq!(mult(None, CONFIGURED_MULT), CONFIGURED_MULT);
-        assert_eq!(mult(None, 0), rule_mult);
-        // `k = 0` does not divide by zero.
-        assert!(graph_rerank_mult(None, 0, DIM, 0, FANOUT) > 0);
     }
 
     /// `ivf_router = auto` picks `centroid_graph` only for a concentrated
@@ -11375,40 +10439,6 @@ mod tests {
         }
     }
 
-    /// `lookup_user_placements_in` places ids only in the superfiles it
-    /// searches, and never reads nor caches the others' `_id` columns.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn placement_lookup_skips_unsearched_gapped_superfiles() {
-        let dim = 16;
-        let opts = options_one_superfile_per_commit(dim);
-        let store = Arc::clone(&opts.store);
-        let opts = Arc::new(opts);
-        // Overlapping gapped spans, so every id falls in both files' spans.
-        let searched = insert_gapped_entry(&[0, 4, 8], dim, &store, 0xA1);
-        let skipped = insert_gapped_entry(&[2, 6, 10], dim, &store, 0xB2);
-        let m = ManifestSnapshot::new(
-            1,
-            Arc::clone(&opts),
-            vec![Arc::clone(&searched), Arc::clone(&skipped)],
-            None,
-            None,
-        );
-
-        let got = lookup_user_placements_in(&m, &[4, 6], &None, |entry| entry.uri == searched.uri)
-            .await
-            .expect("placements");
-        let (owner, local) = got[0].as_ref().expect("id 4 is in the searched file");
-        assert_eq!((owner.uri, *local), (searched.uri, 1));
-        assert!(got[1].is_none(), "id 6 lives only in the skipped file");
-
-        let cache = opts.gapped_id_placement_cache.lock().await;
-        assert!(cache.entries.contains_key(&searched.uri));
-        assert!(
-            !cache.entries.contains_key(&skipped.uri),
-            "the skipped file's placement index is never built"
-        );
-    }
-
     #[test]
     fn vector_search_k_zero_short_circuits() {
         let st = Supertable::create(options_one_superfile_per_commit(16)).expect("create");
@@ -11643,12 +10673,11 @@ mod tests {
     // the per-superfile bitmap); this direct test pins the
     // contract for the vector side.
 
-    use datafusion::logical_expr::Expr;
     use tempfile::TempDir;
     use uuid::Uuid;
 
     use crate::{
-        runtime_metrics::{UsageMeter, op_stats::with_op_stats},
+        runtime_metrics::UsageMeter,
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
             manifest::{SuperfileEntry, SuperfileUri},
@@ -11853,84 +10882,6 @@ mod tests {
         assert_eq!(postings.get(&3), Some(&30));
     }
 
-    /// The layout lists each superfile's cells in summary order with the
-    /// local ids each holds; a superseded cell names no cell, and a
-    /// superfile with no summary for the column is absent.
-    #[test]
-    fn cell_layout_lays_out_each_superfiles_cells() {
-        let first = three_cell_entry(Uuid::from_u128(1));
-        let no_summary = Arc::new(synthetic_entry(Uuid::from_u128(3)));
-        let entries = [Arc::clone(&first), no_summary];
-        let superseded = BTreeMap::from([(Uuid::from_u128(1), BTreeSet::from([2u32]))]);
-
-        assert_eq!(
-            cell_layout(&entries, fid("emb"), &superseded),
-            Some(vec![(
-                first.uri,
-                vec![(Some(1), 0..5), (None, 5..9), (Some(3), 9..11)]
-            )])
-        );
-    }
-
-    /// A check round admits every row of the layout less the left-out
-    /// cells' id ranges; a superfile with no row left is absent.
-    #[test]
-    fn indexed_rows_outside_leaves_out_the_cells_asked() {
-        let first = SuperfileUri(Uuid::from_u128(1));
-        let layout: CellLayout =
-            vec![(first, vec![(Some(1), 0..5), (Some(2), 5..9), (None, 9..11)])];
-        let ids = |left_out: &[u32]| {
-            indexed_rows_outside(&layout, &left_out.iter().copied().collect())
-                .get(&first)
-                .map(|bm| bm.iter().collect::<Vec<u32>>())
-        };
-
-        assert_eq!(ids(&[]), Some((0..11).collect()));
-        assert_eq!(ids(&[2]), Some(vec![0, 1, 2, 3, 4, 9, 10]));
-        // An untagged cell is never left out.
-        assert_eq!(ids(&[1, 2]), Some(vec![9, 10]));
-        let all_tagged: CellLayout = vec![(first, vec![(Some(1), 0..5)])];
-        assert!(indexed_rows_outside(&all_tagged, &HashSet::from([1])).is_empty());
-    }
-
-    /// A cell's rows are its id range in every superfile that holds it, in
-    /// layout order; a cell not asked for, or with no row, is absent.
-    #[test]
-    fn cell_row_ranges_finds_each_cells_rows() {
-        let first = SuperfileUri(Uuid::from_u128(1));
-        let second = SuperfileUri(Uuid::from_u128(2));
-        let layout: CellLayout = vec![
-            (first, vec![(Some(1), 0..5), (Some(2), 5..9)]),
-            (second, vec![(Some(2), 0..3), (Some(3), 3..3)]),
-        ];
-        assert_eq!(
-            cell_row_ranges(&layout, &HashSet::from([2, 3])),
-            HashMap::from([(2, vec![(first, 5..9), (second, 0..3)])])
-        );
-    }
-
-    /// Rows are spread evenly across a cell's superfiles, not taken from the
-    /// front; a cell with no more rows than asked gives every row.
-    #[test]
-    fn spread_row_hits_spreads_across_the_cell() {
-        let first = SuperfileUri(Uuid::from_u128(1));
-        let second = SuperfileUri(Uuid::from_u128(2));
-        let ranges = [(first, 0..6), (second, 0..6)];
-        let rows = |n| -> Vec<(SuperfileUri, u32)> {
-            spread_row_hits(&ranges, n)
-                .iter()
-                .map(|hit| (hit.superfile, hit.local_doc_id))
-                .collect()
-        };
-        assert_eq!(
-            rows(4),
-            vec![(first, 0), (first, 3), (second, 0), (second, 3)]
-        );
-        assert_eq!(rows(12).len(), 12);
-        assert_eq!(rows(usize::MAX).len(), 12);
-        assert!(spread_row_hits(&[], 4).is_empty());
-    }
-
     /// Superfile with three cells for the matching-cell tests:
     ///
     /// | cell | rows (local ids) | flat clusters |
@@ -12061,49 +11012,6 @@ mod tests {
             filtered_route_k(&entries, fid("emb"), &superseded, &matching, 11),
             17
         );
-    }
-
-    /// Each tagged cell that gave a hit, with whether any of its hits passed;
-    /// a single pass marks the cell, and an untagged hit names no cell.
-    #[test]
-    fn cell_passes_marks_a_cell_with_any_kept_hit() {
-        let cells = [Some(7), Some(7), Some(8), Some(8), None];
-        let passed = [false, true, false, false, true];
-        assert_eq!(
-            cell_passes(&cells, &passed),
-            HashMap::from([(7, true), (8, false)])
-        );
-    }
-
-    /// A short round gives up when another round cannot help or the pass
-    /// rate is far below the share kept; otherwise the next round asks for
-    /// enough hits at the pass rate seen, at least double.
-    #[test]
-    fn next_check_want_gives_up_or_grows() {
-        const K: usize = 10;
-        const MAX: usize = 1_000;
-        // Index exhausted: fewer hits than asked.
-        assert_eq!(next_check_want(K, 30, 20, 8, 0.5, MAX), None);
-        // Already asked for every row.
-        assert_eq!(next_check_want(K, MAX, MAX, 8, 0.5, MAX), None);
-        // No pass, or a pass rate below share / 4: the rows near the query
-        // are filtered out.
-        assert_eq!(next_check_want(K, 30, 30, 0, 0.5, MAX), None);
-        assert_eq!(next_check_want(K, 100, 100, 10, 0.5, MAX), None);
-        // 8 of 30 at share 0.5: ask for 10 / (7 / 30) x 1.5 = 65 hits.
-        assert_eq!(next_check_want(K, 30, 30, 8, 0.5, MAX), Some(65));
-        // At least double, never past every row.
-        assert_eq!(next_check_want(K, 30, 30, 9, 0.5, MAX), Some(60));
-        assert_eq!(next_check_want(K, 600, 600, 160, 0.5, MAX), Some(MAX));
-    }
-
-    /// The hits to ask for cover `k ÷ pass rate` with slack, never fewer
-    /// than k, and saturate instead of overflowing.
-    #[test]
-    fn hits_for_pass_rate_scales_and_saturates() {
-        assert_eq!(hits_for_pass_rate(10, 0.5), 30);
-        assert_eq!(hits_for_pass_rate(10, 2.0), 10);
-        assert_eq!(hits_for_pass_rate(usize::MAX, 1e-9), usize::MAX);
     }
 
     /// The routing k is `k / selectivity`, never below `k`.
@@ -12710,7 +11618,8 @@ mod tests {
                     ss,
                 )
                 .expect("router build")
-                .live_nodes
+                .node_map
+                .len()
             };
 
             let full = node_count(None);
@@ -12738,348 +11647,6 @@ mod tests {
                 "the superseded filter partitions the fine centroids exactly — a \
                  split's dead parent cells must not leak into the router graph"
             );
-        });
-    }
-
-    /// Commits before the first drain.
-    const STORED_GRAPH_FIRST_COMMITS: u64 = 20;
-    /// Commits before the second drain.
-    const STORED_GRAPH_NEXT_COMMITS: u64 = 2;
-    const STORED_GRAPH_ROWS_PER_COMMIT: usize = 32;
-    const STORED_GRAPH_DIM: usize = 16;
-    const STORED_GRAPH_FANOUT: usize = 3;
-
-    /// The centroids of one drain of the stored-graph test table.
-    struct StoredGraphFixture {
-        entries: Vec<Arc<SuperfileEntry>>,
-        readers: Vec<Arc<SuperfileReader>>,
-        section: Arc<CentroidSection>,
-        emb: FieldId,
-        centroids: HashMap<FineNodeKey, Vec<f32>>,
-        manifest: Arc<ManifestSnapshot>,
-    }
-
-    impl StoredGraphFixture {
-        async fn of(st: &Supertable) -> Self {
-            let outer = st.reader().expect("reader");
-            let hidden = outer.vector_index_table().expect("hidden index").clone();
-            let hr = hidden.reader().expect("hidden reader");
-            let section = hr.centroid_section().await.expect("centroid section");
-            let entries = hr
-                .manifest()
-                .get_all_superfiles_loaded()
-                .await
-                .expect("entries");
-            let readers = hr.open_superfile_readers(&entries).await.expect("readers");
-            let emb = hr.manifest().field_id("emb").expect("emb id");
-            let (vecs, walk) = centroid_router_walk(
-                &entries,
-                &readers,
-                "emb",
-                emb,
-                section.as_ref(),
-                Metric::Cosine,
-                None,
-            )
-            .expect("walk");
-            let centroids = walk
-                .iter()
-                .zip(vecs)
-                .map(|(&(si, flat), vec)| ((entries[si].superfile_id, None, flat), vec))
-                .collect();
-            Self {
-                entries,
-                readers,
-                section,
-                emb,
-                centroids,
-                manifest: Arc::clone(hr.manifest()),
-            }
-        }
-
-        /// Store this drain's router as the settle does and return what was
-        /// stored.
-        async fn publish(&self, storage: &dyn StorageProvider, as_steps: bool) -> Bytes {
-            let reference = publish_centroid_router_section(
-                storage,
-                &self.manifest,
-                &self.entries,
-                self.section.as_ref(),
-                "emb",
-                STORED_GRAPH_DIM,
-                as_steps,
-            )
-            .await
-            .expect("publish");
-            fetch_resident_index_blob(storage, &reference)
-                .await
-                .expect("fetch")
-                .0
-        }
-
-        fn scorer(&self, nodes: &[Option<FineNodeKey>]) -> Fp32Scorer {
-            let vectors: Vec<Vec<f32>> = nodes
-                .iter()
-                .map(|key| match key {
-                    Some(key) => self.centroids[key].clone(),
-                    None => vec![0.0; STORED_GRAPH_DIM],
-                })
-                .collect();
-            Fp32Scorer::from_vectors(&vectors, STORED_GRAPH_DIM, Metric::Cosine)
-        }
-
-        async fn load(
-            &self,
-            storage: &dyn StorageProvider,
-            bytes: &[u8],
-            previous: Option<&CentroidRouterGraph>,
-        ) -> Option<CentroidRouterGraph> {
-            centroid_router_from_stored(
-                bytes,
-                storage,
-                &self.entries,
-                &self.readers,
-                "emb",
-                self.emb,
-                self.section.as_ref(),
-                STORED_GRAPH_DIM,
-                Metric::Cosine,
-                previous,
-            )
-            .await
-        }
-
-        /// What each test query selects from `router`, by cluster name.
-        fn picks(&self, router: &CentroidRouterGraph) -> Vec<Vec<(Uuid, u32)>> {
-            stored_graph_picks(&router.graph, &router.scorer, |node| {
-                let (si, flat) = router.node_map[node as usize];
-                (self.entries[si].superfile_id, flat)
-            })
-        }
-    }
-
-    fn stored_graph_picks(
-        graph: &Hnsw,
-        scorer: &Fp32Scorer,
-        name: impl Fn(u32) -> (Uuid, u32),
-    ) -> Vec<Vec<(Uuid, u32)>> {
-        (0..STORED_GRAPH_DIM)
-            .map(|at| {
-                let mut q = vec![0.0f32; STORED_GRAPH_DIM];
-                q[at] = 1.0;
-                let mut picks: Vec<(Uuid, u32)> = graph
-                    .search(scorer, &q, STORED_GRAPH_FANOUT, STORED_GRAPH_FANOUT * 2)
-                    .into_iter()
-                    .map(|(node, _)| name(node))
-                    .collect();
-                picks.sort_unstable();
-                picks
-            })
-            .collect()
-    }
-
-    /// Commit `commits` batches to the stored-graph test table, then drain.
-    fn stored_graph_commits(st: &Supertable, from: u64, commits: u64) {
-        let schema = schema_with_vector(STORED_GRAPH_DIM);
-        for c in from..from + commits {
-            let mut w = st.writer().expect("writer");
-            w.append(&build_vector_batch(
-                c * STORED_GRAPH_ROWS_PER_COMMIT as u64,
-                STORED_GRAPH_ROWS_PER_COMMIT,
-                STORED_GRAPH_DIM,
-                schema.clone(),
-            ))
-            .expect("append");
-            w.commit().expect("commit");
-        }
-        st.drain_vectors_to_cells_sync().expect("drain");
-    }
-
-    /// With the switch on, each drain's router is stored as a base or a step
-    /// and a reader loads it as the writer's router.
-    #[test]
-    fn a_router_graph_written_as_steps_loads_as_built() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(crate::storage::LocalFsStorageProvider::new(dir.path()).expect("storage"));
-        let st = Supertable::create(
-            options_one_superfile_per_commit(STORED_GRAPH_DIM).with_storage(Arc::clone(&storage)),
-        )
-        .expect("create");
-
-        block_on_mt(async {
-            let built = |fixture: &StoredGraphFixture| {
-                let router = build_centroid_router(
-                    &fixture.entries,
-                    &fixture.readers,
-                    "emb",
-                    fixture.emb,
-                    fixture.section.as_ref(),
-                    STORED_GRAPH_DIM,
-                    Metric::Cosine,
-                    true,
-                    None,
-                )
-                .expect("build");
-                fixture.picks(&router)
-            };
-
-            stored_graph_commits(&st, 0, STORED_GRAPH_FIRST_COMMITS);
-            let first = StoredGraphFixture::of(&st).await;
-            let first_bytes = first.publish(storage.as_ref(), true).await;
-            let first_head = GraphHead::from_bytes(&first_bytes).expect("a head");
-            assert!(first_head.steps.is_empty());
-            let first_router = first
-                .load(storage.as_ref(), &first_bytes, None)
-                .await
-                .expect("the base loads");
-            assert_eq!(first.picks(&first_router), built(&first));
-
-            stored_graph_commits(&st, STORED_GRAPH_FIRST_COMMITS, STORED_GRAPH_NEXT_COMMITS);
-            let second = StoredGraphFixture::of(&st).await;
-            let second_bytes = second.publish(storage.as_ref(), true).await;
-            let second_head = GraphHead::from_bytes(&second_bytes).expect("a head");
-            // A step on the first base, unless another test pushed this
-            // table's graph out of the build cache: then a new base.
-            assert!(second_head.steps.len() <= 1);
-            let second_router = second
-                .load(storage.as_ref(), &second_bytes, Some(&first_router))
-                .await
-                .expect("the second loads");
-            assert_eq!(second.picks(&second_router), built(&second));
-
-            // With the switch off the router is stored whole.
-            let whole = second.publish(storage.as_ref(), false).await;
-            assert!(GraphHead::from_bytes(&whole).is_none());
-            assert!(second.load(storage.as_ref(), &whole, None).await.is_some());
-        });
-    }
-
-    /// A graph stored as a base plus a step loads as the writer's graph.
-    #[test]
-    fn a_stored_router_graph_loads_from_its_base_and_steps() {
-        let dim = STORED_GRAPH_DIM;
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(crate::storage::LocalFsStorageProvider::new(dir.path()).expect("storage"));
-        let st = Supertable::create(
-            options_one_superfile_per_commit(dim).with_storage(Arc::clone(&storage)),
-        )
-        .expect("create");
-        let commit = |from: u64, commits: u64| stored_graph_commits(&st, from, commits);
-
-        block_on_mt(async {
-            let publish = |bytes: Vec<u8>| async {
-                let len = bytes.len() as u64;
-                let reference = write_resident_index_blob(storage.as_ref(), bytes)
-                    .await
-                    .expect("publish");
-                (reference.content_hash, len)
-            };
-
-            commit(0, STORED_GRAPH_FIRST_COMMITS);
-            let first = StoredGraphFixture::of(&st).await;
-            let mut first_keys: Vec<FineNodeKey> = first.centroids.keys().copied().collect();
-            first_keys.sort_unstable();
-            let first_nodes: Vec<Option<FineNodeKey>> =
-                first_keys.iter().copied().map(Some).collect();
-            let first_scorer = first.scorer(&first_nodes);
-            let first_graph = Hnsw::build_serial(&first_scorer, HnswParams::default());
-            let base = GraphBase::new(first_nodes.clone(), first_graph.clone()).expect("base");
-            let (base_hash, base_len) = publish(base.to_bytes()).await;
-            let first_head = GraphHead::of_base(
-                GraphRole::Router,
-                first.emb,
-                dim as u32,
-                base_hash,
-                base_len,
-                &base,
-            );
-            let first_router = first
-                .load(storage.as_ref(), &first_head.to_bytes(), None)
-                .await
-                .expect("the base loads");
-            assert_eq!(
-                first.picks(&first_router),
-                stored_graph_picks(&first_graph, &first_scorer, |node| {
-                    let (superfile, _, flat) = first_keys[node as usize];
-                    (superfile, flat)
-                }),
-            );
-
-            commit(STORED_GRAPH_FIRST_COMMITS, STORED_GRAPH_NEXT_COMMITS);
-            let second = StoredGraphFixture::of(&st).await;
-            let gone: Vec<u32> = first_keys
-                .iter()
-                .enumerate()
-                .filter(|(_, key)| !second.centroids.contains_key(key))
-                .map(|(node, _)| node as u32)
-                .collect();
-            let mut added: Vec<FineNodeKey> = second
-                .centroids
-                .keys()
-                .filter(|key| !first.centroids.contains_key(key))
-                .copied()
-                .collect();
-            added.sort_unstable();
-            assert!(!added.is_empty(), "the second drain adds centroids");
-            let second_nodes: Vec<Option<FineNodeKey>> = first_keys
-                .iter()
-                .map(|key| second.centroids.contains_key(key).then_some(*key))
-                .chain(added.iter().copied().map(Some))
-                .collect();
-            let second_scorer = second.scorer(&second_nodes);
-            let second_graph = first_graph
-                .clone()
-                .unlink_nodes(&gone, &second_scorer)
-                .extend_serial(&second_scorer, HnswParams::default());
-            let step = GraphStep::between(
-                &KeyedGraph::new(first_nodes, first_graph),
-                &KeyedGraph::new(second_nodes.clone(), second_graph.clone()),
-            )
-            .expect("step");
-            let (step_hash, step_len) = publish(step.to_bytes()).await;
-            let head = first_head.with_step(step_hash, step_len, &step).to_bytes();
-            let expected = stored_graph_picks(&second_graph, &second_scorer, |node| {
-                let (superfile, _, flat) = second_nodes[node as usize].expect("a live node");
-                (superfile, flat)
-            });
-            let from_base = second
-                .load(storage.as_ref(), &head, None)
-                .await
-                .expect("the base and step load");
-            assert_eq!(second.picks(&from_base), expected);
-
-            // With the base gone, only a reader that has the first graph loads.
-            storage
-                .delete(&storage_path(&base_hash))
-                .await
-                .expect("delete the base");
-            let from_last = second
-                .load(storage.as_ref(), &head, Some(&first_router))
-                .await
-                .expect("the step loads");
-            assert_eq!(second.picks(&from_last), expected);
-            for node in 0..second_nodes.len() as u32 {
-                assert_eq!(from_last.scorer.row(node), from_base.scorer.row(node));
-            }
-            assert!(second.load(storage.as_ref(), &head, None).await.is_none());
-
-            // The old single-section form.
-            let built = build_centroid_router(
-                &second.entries,
-                &second.readers,
-                "emb",
-                second.emb,
-                second.section.as_ref(),
-                dim,
-                Metric::Cosine,
-                true,
-                None,
-            )
-            .expect("build");
-            let whole = encode_centroid_router_section(&built, &second.entries, dim);
-            assert!(second.load(storage.as_ref(), &whole, None).await.is_some());
         });
     }
 
@@ -15856,9 +14423,7 @@ mod tests {
     /// Filtered vector search driven by a lowered [`CandidatePlan`] — the
     /// boolean-plan fan-out (`candidate_bitmaps_from_plan`). The plan resolves
     /// the title predicate to per-superfile candidate bitmaps, then vector
-    /// ranking runs over the survivors. The superfiles searched are those the
-    /// `WHERE` may match in: an `IN` under an `AND` keeps only the superfile
-    /// holding one of its values.
+    /// ranking runs over the survivors.
     #[test]
     fn vector_hits_filtered_by_plan_returns_matching_docs() {
         use std::collections::HashSet;
@@ -15896,77 +14461,34 @@ mod tests {
         let storage: Arc<dyn StorageProvider> =
             Arc::new(crate::storage::LocalFsStorageProvider::new(dir.path()).expect("storage"));
         let st = Supertable::create(opts.with_storage(storage)).expect("create");
-        // Two superfiles: titles `doc 0` to `doc 15`, then `doc 0` to `doc 2` again.
-        for (start, n) in [(0, 16), (16, 3)] {
-            let mut w = st.writer().expect("writer");
-            w.append(&build_vector_batch(start, n, dim, schema.clone()))
-                .expect("append");
-            w.commit().expect("commit");
-        }
+        let mut w = st.writer().expect("writer");
+        w.append(&build_vector_batch(0, 32, dim, schema.clone()))
+            .expect("append");
+        w.commit().expect("commit");
+        drop(w);
         st.drain_vectors_to_cells_sync().expect("drain");
 
         let reader = st.reader().expect("reader");
         let manifest = reader.manifest();
         let fts_cols: HashSet<&str> = HashSet::from(["title"]);
-        // A title one row holds whole: the superfile's statistics keep it, and its words admit it.
-        let filters = [col("title").eq(lit("doc 7"))];
-        let plan = CandidatePlan::from_filters(
-            &filters,
-            &fts_cols,
-            &RangeColumns::new(),
-            &|col| manifest.try_fts_tokenizer_for(col),
-            &|col| manifest.field_id(col),
-        );
+        let filters = [col("title").eq(lit("doc"))];
+        let plan = CandidatePlan::from_filters(&filters, &fts_cols, &RangeColumns::new(), &|col| {
+            manifest.try_fts_tokenizer_for(col)
+        });
 
         let mut q = vec![0.0f32; dim];
         q[0] = 1.0;
-        // The superfiles the `WHERE` may match in, chosen in one pass over the scan's leaves and
-        // the plan's term blooms together, then the search over them.
-        let search = |filters: &[Expr], plan: &CandidatePlan| {
-            with_op_stats(|| {
-                block_on(async {
-                    let superfiles = reader.superfiles_a_where_may_match(filters, plan).await?;
-                    reader
-                        .vector_hits_filtered_by_plan(
-                            "emb",
-                            &q,
-                            10,
-                            VectorSearchOptions::new(),
-                            &superfiles,
-                            plan,
-                        )
-                        .await
-                })
-            })
-        };
-        let (hits, stats) = search(&filters, &plan);
+        let hits = block_on(reader.vector_hits_filtered_by_plan(
+            "emb",
+            &q,
+            10,
+            VectorSearchOptions::new(),
+            &plan,
+        ))
+        .expect("plan-filtered vector search");
         assert!(
-            !hits.expect("plan-filtered vector search").is_empty(),
+            !hits.is_empty(),
             "the title-token plan must admit docs for vector ranking"
-        );
-        assert_eq!(
-            (stats.superfiles_considered, stats.presence_pruning_survived),
-            (2, 1),
-            "one pass, keeping the one superfile holding `doc 7`"
-        );
-
-        // An `IN` under an `AND`: the plan alone, with an `OR` inside, ruled out no superfile.
-        let filters = [col("title")
-            .in_list(vec![lit("doc 3"), lit("doc 5")], false)
-            .and(col("title").like(lit("doc%")))];
-        let plan = CandidatePlan::from_filters(
-            &filters,
-            &fts_cols,
-            &RangeColumns::new(),
-            &|col| manifest.try_fts_tokenizer_for(col),
-            &|col| manifest.field_id(col),
-        );
-        let (hits, stats) = search(&filters, &plan);
-        assert!(!hits.expect("IN-filtered vector search").is_empty());
-        assert_eq!(
-            (stats.superfiles_considered, stats.presence_pruning_survived),
-            (2, 1),
-            "only the first superfile holds `doc 3` or `doc 5`"
         );
     }
 
@@ -16136,109 +14658,6 @@ mod tests {
             hits_before.len() - 1,
             "the deleted doc must drop out of the results"
         );
-    }
-
-    /// Rows in the delete-refill fixture: one superfile, drained to the hidden
-    /// index, every row one-hot so the query's nearest rows are known.
-    const REFILL_ROWS: usize = 64;
-
-    /// The `k` the delete-refill test asks for.
-    const REFILL_K: usize = 10;
-
-    /// Rows the delete-refill test deletes first: enough that most of the
-    /// first round's hits are deleted and the search has to refill, while
-    /// more than [`REFILL_K`] rows stay live.
-    const REFILL_FIRST_DELETES: usize = 40;
-
-    /// Live rows left after the second delete, fewer than [`REFILL_K`], so
-    /// the refill runs to its cap of `k` plus the deleted count.
-    const REFILL_LAST_LIVE: usize = 4;
-
-    /// When deleted rows crowd a vector search's top `k`, the search refills
-    /// with more hits until `k` live rows stand or it has asked for `k` plus
-    /// every deleted row. Sized from the live rate, a refill reaches that cap
-    /// in one round here, and must still end: with enough live rows it returns
-    /// `k` of them, and with too few it returns every live row.
-    #[test]
-    fn a_refill_past_deletes_returns_k_live_rows_or_every_live_row() {
-        let dim = 16;
-        let schema = schema_with_vector(dim);
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
-        let st = Supertable::create(options_one_superfile_per_commit(dim).with_storage(storage))
-            .expect("create");
-        let mut w = st.writer().expect("writer");
-        w.append(&build_vector_batch(0, REFILL_ROWS, dim, schema))
-            .expect("append");
-        w.commit().expect("commit");
-        drop(w); // release the writer so the deletes can take one
-        st.drain_vectors_to_cells_sync().expect("drain");
-
-        let mut q = vec![0.0f32; dim];
-        q[0] = 1.0;
-        let search = |k: usize| {
-            st.reader()
-                .expect("reader")
-                .vector_hits("emb", &q, k, VectorSearchOptions::new(), None)
-                .expect("search")
-        };
-        let ids = |hits: &[SuperfileHit]| -> HashSet<i128> {
-            hits.iter()
-                .map(|hit| hit.stable_id.expect("stable _id"))
-                .collect()
-        };
-        assert_eq!(search(REFILL_ROWS).len(), REFILL_ROWS, "every row found");
-        let delete_rows = |rows: Range<usize>| {
-            let titles = rows.map(|i| lit(format!("doc {i}"))).collect();
-            st.delete(col("title").in_list(titles, false))
-                .expect("delete")
-        };
-
-        let stats = delete_rows(0..REFILL_FIRST_DELETES);
-        assert_eq!(stats.n_tombstoned(), REFILL_FIRST_DELETES);
-        let every_live = search(REFILL_ROWS);
-        let live = ids(&every_live);
-        assert_eq!(live.len(), REFILL_ROWS - REFILL_FIRST_DELETES);
-        REFILL_REQUESTS.with_borrow_mut(mem::take);
-        let top_k = search(REFILL_K);
-        // Sized from the live rate, one refill asks for the cap of `k` plus every
-        // deleted row; doubling from `k` takes two (20, then 40).
-        assert_eq!(
-            REFILL_REQUESTS.with_borrow_mut(mem::take),
-            [REFILL_K + REFILL_FIRST_DELETES],
-            "the refill was not sized from the live rate"
-        );
-        assert_eq!(top_k.len(), REFILL_K, "k live rows exist, so k come back");
-        assert!(
-            ids(&top_k).is_subset(&live),
-            "a deleted row came back from the refill"
-        );
-        // One live row is the query's exact match; the others tie far away.
-        let nearest_live = every_live[0].stable_id.expect("stable _id");
-        assert!(
-            ids(&top_k).contains(&nearest_live),
-            "the refill missed the nearest live row"
-        );
-
-        let stats = delete_rows(REFILL_FIRST_DELETES..REFILL_ROWS - REFILL_LAST_LIVE);
-        assert_eq!(
-            stats.n_tombstoned(),
-            REFILL_ROWS - REFILL_LAST_LIVE - REFILL_FIRST_DELETES
-        );
-        REFILL_REQUESTS.with_borrow_mut(mem::take);
-        let top_k = search(REFILL_K);
-        assert_eq!(
-            REFILL_REQUESTS.with_borrow_mut(mem::take),
-            [REFILL_K + REFILL_ROWS - REFILL_LAST_LIVE],
-            "the refill was not sized from the live rate"
-        );
-        assert_eq!(
-            top_k.len(),
-            REFILL_LAST_LIVE,
-            "fewer than k live rows, so every one comes back"
-        );
-        assert_eq!(ids(&top_k), ids(&search(REFILL_ROWS)));
     }
 
     /// Commit writes user superfiles in the cell-packed (MultiCellIvf) layout,

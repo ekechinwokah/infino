@@ -147,41 +147,6 @@ Two limits are worth planning around:
 Both are reasons to bake a pair you have settled on: it is the only way
 every query path gets it.
 
-## Ranking one query over several columns
-
-`bm25_search_fields` ranks a query over several full-text columns the
-way a *best fields* search does: each clause scores a row by its best
-column (a `dis_max` with no tie breaker), and a row scores the sum of
-the clauses it matches. Each column keeps its own analyzer and its own
-`k1`/`b`, and the statistics are the table's, so a row scores the same
-however the table is split into superfiles.
-
-```rust
-use infino::{Bm25FieldsOptions, FieldClause};
-
-let clauses = [
-    FieldClause::new("error", ["title", "body"]),
-    FieldClause::new("timeout", ["body"]),
-];
-let opts = Bm25FieldsOptions::new().with_weight("title", 2.0);
-let hits = docs.bm25_search_fields(&clauses, 10, &opts, Some(&["_id", "score"]))?;
-```
-
-```sql
-SELECT _id, score
-FROM bm25_search_fields('docs',
-       '[{"query": "error", "fields": ["title", "body"]},
-         {"query": "timeout", "fields": ["body"]}]',
-       10, 'or', '{"title": 2.0}');
-```
-
-The top `k` is exact: it is the same as searching every (clause, column)
-pair for all of its matches and merging them, but the search stops once
-no row it has not scored can reach the `k`th score. A weight multiplies
-a column's scores; a weight on a column no clause searches has no effect.
-Under `'and'` a row must match every clause, and a
-column matches a clause only when it holds every bare term of it.
-
 ## Baking the pair into the index
 
 Declare the pair on the column when you create the table
@@ -320,148 +285,16 @@ token, because stopword lists are written in surface forms (`are`,
 
 ### Base tokenizer
 
-Set a column's base with `FtsField::analyzer` (`analyzer=` in the
-bindings): `standard` (the default), `keyword`, `pattern` or
-`split_by_non_alpha`.
-`create_table` refuses any other name. See
-[`src/superfile/fts/tokenize.rs`](../src/superfile/fts/tokenize.rs).
+Every column is tokenized by `standard`; there is no other base to
+choose. See [`src/superfile/fts/tokenize.rs`](../src/superfile/fts/tokenize.rs).
 
-| | `standard` | `keyword` | `pattern` | `split_by_non_alpha` |
-| --- | --- | --- | --- | --- |
-| Splitting | Unicode UAX #29 word boundaries; segments containing an alphanumeric or an emoji are kept | None: the whole value is one term | At every run of characters outside `[A-Za-z0-9_]` | At every ASCII character outside `[A-Za-z0-9]`, `_` included |
-| Case | Full Unicode lowercasing | Kept: `Foo` and `foo` are different terms | Lowercased | ASCII letters (and the Kelvin sign) lowercased; other letters keep their case |
-| Non-ASCII | Preserved, so accented and non-Latin scripts stay searchable | Preserved, byte for byte | A separator: `Café` is `caf` | Part of the token: `Café` is `café` |
-| Length cap | 255 characters per token | 32,766 bytes per value; an append with a longer value is refused | None per token, as in Lucene; an append with a run over 32,766 bytes is refused | 255 characters per token, cut as `standard` cuts |
-| Empty string | No tokens | One term, the empty string | No tokens | No tokens |
-| Filters | Stopwords and a stemmer may follow | None; declaring either is refused | None; declaring either is refused | None; declaring either is refused |
+| | `standard` |
+| --- | --- |
+| Splitting | Unicode UAX #29 word boundaries; segments containing an alphanumeric or an emoji are kept |
+| Case | Full Unicode lowercasing |
+| Non-ASCII | Preserved, so accented and non-Latin scripts stay searchable |
 
-`standard` is for text people search by word. `keyword` is for values
-matched whole: host names, paths, status codes, user ids, tags. On a
-`keyword` column:
-
-- **A query is one value.** Spaces, quotes and `+` / `-` are part of the
-  value, not query syntax. `bm25_search`, `token_match` and `exact_match`
-  all return the rows whose value equals the query exactly. Each such row
-  holds the term once, so BM25 gives them all the same score.
-- **Prefix search keeps case.** `Fo` finds `Foo` and not `foo`.
-- **`value_counts` and SQL groupings read the term index.** Each term is
-  one whole value, so `Table::value_counts`, and in SQL
-  `SELECT col, COUNT(*) ... GROUP BY col`, `COUNT(DISTINCT col)` and
-  `SELECT DISTINCT col`, add up the term counts, minus deleted rows,
-  instead of grouping the rows. They group the rows instead when the
-  column has few rows per value (adding up the terms would then cost about
-  as much as the scan), or when the terms do not fit the connection memory
-  budget. A grouping under any `WHERE` filter other than
-  `col IS NOT NULL` groups the rows.
-- **SQL `=` and `IN` read the postings.** `col = 'x'`, `col IN ('x', 'y')`
-  and an `OR` of them take their rows straight from the term index, with
-  no check of each row. `<>`, `NOT IN`, `LIKE` and other comparisons are
-  checked row by row.
-- **`text_match` still means words and phrases.** The SQL function always
-  uses `standard` tokens, whatever the column's index. So a `keyword` index
-  does not answer it, and does not narrow a `LIKE` scan either.
-- **Older engines cannot open the table.** An engine older than the
-  release that adds `keyword` refuses a table with a `keyword` column,
-  with an error that names the column and the analyzer.
-
-`pattern` is Lucene's default pattern analyzer: the `pattern` tokenizer
-with its default pattern `\W+`, followed by a `lowercase` filter, with no
-stopwords. Use it for host names, URIs and paths. `www.Example.com` is the
-terms `www`, `example` and `com`, in that order, so a search for `example`
-finds it and the phrase `"example com"` matches it. On a `pattern` column:
-
-- **The tokens and positions are Lucene's.** Java reads `\W` as
-  ASCII-only, so every non-ASCII character splits a word, as it does in
-  Lucene: `Café` is `caf`, and `東京.jp` is `jp`. Use `standard` for text
-  in other scripts. `_` is a word character, so `__init__.py` is
-  `__init__` and `py`, and `a ___ b` is `a`, `___` and `b`. A token has no
-  length cap, as in Lucene: a run longer than 255 characters stays one
-  term. Lucene's index refuses a document holding a term over 32,766
-  bytes, so an append whose value holds such a run is refused with
-  `SchemaError::PatternTermTooLong`.
-- **Only the default pattern analyzer is supported.** Lucene's settings
-  for it are fixed: the pattern is `\W+`, with no flags, and every token
-  is lowercased. A `pattern` column with stopwords or a stemmer is
-  refused at `create_table` and in a schema change, with an error that
-  names the column and the setting. A custom pattern, flags, keeping case
-  or a capture group cannot be declared; use `standard` or `keyword`, or
-  split the text before it is appended.
-- **A query runs through the same split.** `bm25_search`, phrases and
-  `token_match` all split and lowercase the query as the index was
-  split, so `Example.COM` asks for `example` and `com`. A prefix is
-  lowercased but not split: `EXA` finds `example`, and `WWW.EXA` finds
-  nothing. `exact_match` still
-  compares whole values; it uses the `pattern` terms only to find the
-  rows to compare.
-- **So does `text_match`.** On a `pattern` column, the SQL function
-  splits the value and the query by `pattern`, so
-  `text_match(host, 'google')` holds for `www.google.com`, and the
-  column's postings answer it. A `pattern` index does not narrow a `LIKE`
-  scan.
-- **Older engines cannot open the table.** An engine older than the
-  release that adds `pattern` refuses a table with a `pattern` column,
-  with an error that names the column and the analyzer.
-
-`split_by_non_alpha` is for log text, and is ClickHouse's `splitByNonAlpha`
-tokenizer with a `lower` preprocessor. Log lines join words with `_`, `.`,
-`/`, `:` and `=` (`send_order_confirmation`, `email_server.rb:43`,
-`trace_id=4bf9…`), and `standard` and `pattern` keep `_` inside a word, so
-a search for `email` misses `send_email`. Under `split_by_non_alpha`,
-`send_email`, `email.sent`, `/v1/email/send` and `email=x@y.com` all hold
-the term `email`. On a `split_by_non_alpha` column:
-
-- **Every ASCII character outside `[A-Za-z0-9]` splits, and nothing else
-  does.** There are no joiners: `don't` is `don` and `t`, `3.5` is `3` and
-  `5`, `__init__.py` is `init` and `py`. A non-ASCII character is part of
-  the token it stands in, as in ClickHouse: `Café` is `café`, `東京.jp` is
-  `東京` and `jp`.
-- **Only ASCII letters are lowercased**, and the Kelvin sign, whose
-  lowercase is `k`. Other letters keep their case, as ClickHouse's `lower`
-  keeps them: `CAFÉ` is `cafÉ`. Use `standard` where non-Latin case matters.
-- **A long run is cut, not refused.** Runs longer than 255 characters are
-  cut into pieces as `standard` cuts them, so a line holding a long hex or
-  base64 blob is still appended and still found by its other words.
-- **No stopwords or stemmer**, refused at `create_table` and in a schema
-  change, as for `keyword` and `pattern`.
-- **Every search path splits the query the same way**, and `text_match`
-  splits by the column's analyzer, so `text_match(body, 'email')` holds for
-  `send_email` and the postings answer it.
-- **`LIKE` and `ILIKE` are narrowed by the term dictionary**, as on a
-  `standard` column, and `col ILIKE '%word%'` for a word of ASCII letters
-  and digits is answered from the dictionary with no check of each row.
-- **Older engines cannot open the table.** An engine older than the
-  release that adds `split_by_non_alpha` refuses a table with such a
-  column, with an error that names the column and the analyzer.
-
-```rust
-use infino::{FtsField, IndexSpec};
-
-let spec = IndexSpec::new()
-    .fts("message")
-    .fts(FtsField::new("host").analyzer("keyword"))
-    .fts(FtsField::new("url").analyzer("pattern"))
-    .fts(FtsField::new("log").analyzer("split_by_non_alpha"));
-```
-
-```python
-spec = (
-    IndexSpec()
-    .fts("message")
-    .fts("host", analyzer="keyword")
-    .fts("url", analyzer="pattern")
-    .fts("log", analyzer="split_by_non_alpha")
-)
-```
-
-```js
-const spec = new IndexSpec()
-  .fts("message")
-  .fts("host", { analyzer: "keyword" })
-  .fts("url", { analyzer: "pattern" })
-  .fts("log", { analyzer: "split_by_non_alpha" });
-```
-
-Two `standard` details that surprise people:
+Two details that surprise people:
 
 - **No Unicode normalization.** A token is indexed in the code points it
   arrived in, so precomposed `é` and `e` plus a combining acute are
@@ -580,16 +413,14 @@ guess.
 
 ### Picking a chain
 
-| Column | Analyzer | Stopwords | Stemmer | Typical `k1` / `b` |
-| --- | --- | --- | --- | --- |
-| Titles, product names | `standard` | off | off | 1.0 to 1.2 / 0.0 to 0.4 |
-| Long English prose | `standard` | `english` | `english` | 1.2 to 1.6 / 0.75 |
-| Multilingual or mixed-script text | `standard` | off | off | 1.2 / 0.75 |
-| Identifiers, SKUs, codes searched by part | `standard` | off | off | 1.2 / 0.0 |
-| Host names, paths, status codes, tags matched whole | `keyword` | off | off | any; every match scores alike |
-| Host names, URIs, paths searched by part | `pattern` | off | off | 1.2 / 0.75 |
-| Log lines, machine output | `standard` | off | off | 0.4 to 0.9 / 0.3 |
-| Code or symbol-heavy text | `standard` | off | off | 1.2 / 0.3 to 0.5 |
+| Column | Stopwords | Stemmer | Typical `k1` / `b` |
+| --- | --- | --- | --- |
+| Titles, product names | off | off | 1.0 to 1.2 / 0.0 to 0.4 |
+| Long English prose | `english` | `english` | 1.2 to 1.6 / 0.75 |
+| Multilingual or mixed-script text | off | off | 1.2 / 0.75 |
+| Identifiers, SKUs, codes | off | off | 1.2 / 0.0 |
+| Log lines, machine output | off | off | 0.4 to 0.9 / 0.3 |
+| Code or symbol-heavy text | off | off | 1.2 / 0.3 to 0.5 |
 
 Declaring a chain in each language:
 
@@ -636,10 +467,9 @@ text.
 
 | Lever | Where | Changeable later | What it does |
 | --- | --- | --- | --- |
-| Analyzer | `FtsField::analyzer` | No | `standard` splits text into lowercased words; `keyword` keeps each value as one exact term; `pattern` splits at every non-word character and lowercases, as Lucene's default pattern analyzer (no other pattern settings). See [Base tokenizer](#base-tokenizer). |
 | Stopwords | `FtsField::stopwords` | No | Drops very common words from index and query. See [Stopwords](#stopwords). |
 | Stemmer | `FtsField::stemmer` | No | Folds inflections onto one term, so one form finds the others. See [Stemming](#stemming). |
-| Positions | `FtsField::positions` | No | Required for exact phrase queries. Roughly doubles the column's index footprint. A phrase in `bm25_search` or `token_match` against a positionless column is a typed error, never a silent bag-of-words fallback. `text_match` still matches it by checking row text: on a `standard` column only the rows holding the phrase's words, on a stemmed or stopword column every row, which costs about a scan of that text. |
+| Positions | `FtsField::positions` | No | Required for exact phrase queries. Roughly doubles the column's index footprint. A phrase against a positionless column is a typed error, never a silent bag-of-words fallback. |
 | Boolean mode and sigils | Per search | Yes | `BoolMode::And` makes bare terms mandatory, `Or` makes them scoring-only once any `+must` exists. `+term` is a must, `-term` a hard exclusion, and `"quoted words"` is a phrase atom scored as one term whose `tf` is the phrase count and whose IDF is the sum of its members'. |
 | Query shape | Per search | Yes | Prefix search expands a trailing prefix to the indexed terms beginning with it and runs an OR over them. `hybrid_search` fuses text and vector results; do not fuse raw BM25 scores with distances by hand. |
 
@@ -716,8 +546,6 @@ Two debugging helpers repay the time they take:
 | A query of only common words returns nothing | The column declares `stopwords`, so no clause survived parsing. An empty result, not an error. |
 | A `LIKE` predicate got slower after declaring a filter | Superfile skip pruning for `LIKE` / `ILIKE` turns off on a column carrying a stopword set or stemmer. |
 | Prefix search finds nothing on a stemmed column | The dictionary holds stems and the prefix is not stemmed. |
-| A search on a `keyword` column misses a value that differs only in case | `keyword` keeps case and punctuation: `Foo`, `foo` and `foo.` are three values. Normalize them upstream if they should match. |
-| A search for `cafe` on a `pattern` column misses `Café` | `pattern` splits at non-ASCII characters as Lucene does, so `Café` is `caf`. Use `standard` for text in other scripts. |
 | Accented text matches inconsistently | `standard` applies no Unicode normalization. Normalize upstream. |
 
 ## File map
@@ -738,7 +566,6 @@ Two debugging helpers repay the time they take:
 | Per-superfile derived-view memo | [`src/superfile/reader.rs`](../src/superfile/reader.rs) |
 | Query fan-out, table-wide statistics, query syntax | [`src/supertable/query/fts.rs`](../src/supertable/query/fts.rs) |
 | SQL search table functions | [`src/supertable/query/exec/fts_exec.rs`](../src/supertable/query/exec/fts_exec.rs), [`src/catalog/search_tvf.rs`](../src/catalog/search_tvf.rs) |
-| Multi-field (best fields) BM25 and its table function | [`src/supertable/query/multi_field.rs`](../src/supertable/query/multi_field.rs), [`src/supertable/query/exec/fields_exec.rs`](../src/supertable/query/exec/fields_exec.rs) |
 | Public search surface | [`src/catalog/table.rs`](../src/catalog/table.rs) |
 
 See also [`docs/architecture/superfile.md`](./architecture/superfile.md) for the

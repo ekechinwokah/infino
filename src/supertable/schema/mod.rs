@@ -32,7 +32,7 @@ pub mod types;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use arrow_schema::{DataType, Field, Schema};
@@ -45,11 +45,9 @@ use crate::{
         builder::FtsConfig,
         format::fts::REPAIR_RELEASE,
         fts::{
-            analysis::{
-                Analyzer, REMOVED_ANALYZER, Stemmer, Stopwords, chain_tokenizer, check_chain,
-            },
+            analysis::{Stemmer, Stopwords, chain_tokenizer},
             bm25::Bm25Params,
-            tokenize::Tokenizer,
+            tokenize::{STANDARD_TOKENIZER, Tokenizer},
         },
         vector::{builder::VectorConfig, distance::Metric, rerank_codec::RerankCodec},
     },
@@ -152,13 +150,8 @@ impl fmt::Display for FieldId {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ColumnIndex {
-    /// A full-text index over a string column. `#[non_exhaustive]`, so the
-    /// index can gain a setting without breaking a caller: build one with
-    /// [`ColumnIndex::fts`], and match it with `..`.
-    #[non_exhaustive]
+    /// A full-text index over a string column.
     Fts {
-        /// The base tokenizer.
-        analyzer: Analyzer,
         /// The stopword filter applied after tokenizing.
         stopwords: Stopwords,
         /// The stemmer applied after tokenizing.
@@ -185,31 +178,6 @@ pub enum ColumnIndex {
     /// equality predicate on the column reads only the rows it matches,
     /// however the values are spread across the table.
     Range,
-}
-
-impl ColumnIndex {
-    /// A full-text index with `analyzer` and the defaults a new full-text
-    /// column takes: no stopwords, no stemmer, no positions, the text stored,
-    /// and the standard BM25 parameters. Set any other value on the fields:
-    ///
-    /// ```
-    /// use infino::{Analyzer, ColumnIndex};
-    ///
-    /// let mut index = ColumnIndex::fts(Analyzer::Standard);
-    /// if let ColumnIndex::Fts { positions, .. } = &mut index {
-    ///     *positions = true;
-    /// }
-    /// ```
-    pub fn fts(analyzer: Analyzer) -> Self {
-        Self::Fts {
-            analyzer,
-            stopwords: Stopwords::None,
-            stemmer: Stemmer::None,
-            positions: false,
-            stored: true,
-            bm25: Bm25Params::STANDARD,
-        }
-    }
 }
 
 /// One live user column: its identity, label, physical type and index.
@@ -270,17 +238,9 @@ pub struct TableSchema {
     /// type, the shadow check — so without it a wide table makes a write
     /// quadratic in its own width.
     ///
-    /// Rebuilt by [`TableSchema::reindex`], which every change to `fields`
-    /// ends with: a construction, an `apply`, and the single-purpose edits
-    /// ([`TableSchema::with_range_indexes`], `with_conversions_cleared`).
+    /// Rebuilt by [`TableSchema::reindex`] whenever `fields` moves, which is
+    /// only ever at the end of a construction or an `apply`.
     by_name: HashMap<String, usize>,
-    /// The Arrow schemas [`TableSchema::scalar_schema`] and
-    /// [`TableSchema::stored_schema`] build from `fields`, kept once built.
-    /// Every statement asks for them, several times over, and each build
-    /// makes every field anew with its own metadata map: on a table of a
-    /// thousand columns that was a large share of planning a statement.
-    /// Reset with [`TableSchema::by_name`], as both derive from `fields`.
-    arrow: ArrowSchemas,
     /// Ids retired by a drop. Never reused.
     tombstoned: Vec<FieldId>,
     /// The highest id ever minted, live or tombstoned.
@@ -294,10 +254,8 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// Rebuild [`TableSchema::by_name`] from `fields`, and drop the Arrow
-    /// schemas built from the fields before.
+    /// Rebuild [`TableSchema::by_name`] from `fields`.
     pub(crate) fn reindex(&mut self) {
-        self.arrow = ArrowSchemas::default();
         self.by_name = self
             .fields
             .iter()
@@ -340,7 +298,6 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
-            arrow: ArrowSchemas::default(),
             tombstoned: Vec::new(),
             last_field_id,
             schema_id: 1,
@@ -361,7 +318,6 @@ impl TableSchema {
                 field.index = Some(ColumnIndex::Range);
             }
         }
-        self.reindex();
         self
     }
 
@@ -406,22 +362,18 @@ impl TableSchema {
     /// hold, stamped with ids. A vector-indexed column lives in the vector
     /// blob, never in Parquet.
     pub(crate) fn scalar_schema(&self, id_column: &str) -> Arc<Schema> {
-        built_once(&self.arrow.scalar, id_column, || {
-            self.stored_fields(id_column, |f| {
-                !matches!(f.index, Some(ColumnIndex::Vector { .. }))
-            })
+        self.stored_fields(id_column, |f| {
+            !matches!(f.index, Some(ColumnIndex::Vector { .. }))
         })
     }
 
     /// [`Self::scalar_schema`] without the index-only full-text columns:
     /// exactly the columns a superfile's Parquet body holds.
     pub(crate) fn stored_schema(&self, id_column: &str) -> Arc<Schema> {
-        built_once(&self.arrow.stored, id_column, || {
-            self.stored_fields(id_column, |f| match &f.index {
-                Some(ColumnIndex::Vector { .. }) => false,
-                Some(ColumnIndex::Fts { stored, .. }) => *stored,
-                Some(ColumnIndex::Range) | None => true,
-            })
+        self.stored_fields(id_column, |f| match &f.index {
+            Some(ColumnIndex::Vector { .. }) => false,
+            Some(ColumnIndex::Fts { stored, .. }) => *stored,
+            Some(ColumnIndex::Range) | None => true,
         })
     }
 
@@ -443,7 +395,6 @@ impl TableSchema {
             .iter()
             .filter_map(|f| match &f.index {
                 Some(ColumnIndex::Fts {
-                    analyzer,
                     stopwords,
                     stemmer,
                     positions,
@@ -451,7 +402,6 @@ impl TableSchema {
                     bm25,
                 }) => Some(FtsConfig {
                     column: f.name.clone(),
-                    analyzer: *analyzer,
                     stopwords: *stopwords,
                     stemmer: *stemmer,
                     positions: *positions,
@@ -507,15 +457,6 @@ impl TableSchema {
             .collect()
     }
 
-    /// The analyzer of the full-text column named `column`, or `None` when
-    /// the column carries no full-text index.
-    pub(crate) fn fts_analyzer_for(&self, column: &str) -> Option<Analyzer> {
-        match &self.field_named(column)?.index {
-            Some(ColumnIndex::Fts { analyzer, .. }) => Some(*analyzer),
-            _ => None,
-        }
-    }
-
     /// The analyzer chain of the full-text column named `column`, or `None`
     /// when the column carries no full-text index — the signal a search
     /// path uses to reject up front instead of failing deep in the scan.
@@ -525,11 +466,8 @@ impl TableSchema {
         let field = self.fields.iter().find(|f| f.name == column)?;
         match &field.index {
             Some(ColumnIndex::Fts {
-                analyzer,
-                stopwords,
-                stemmer,
-                ..
-            }) => Some(chain_tokenizer(*analyzer, *stopwords, *stemmer)),
+                stopwords, stemmer, ..
+            }) => Some(chain_tokenizer(*stopwords, *stemmer)),
             _ => None,
         }
     }
@@ -636,7 +574,6 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
-            arrow: ArrowSchemas::default(),
             tombstoned,
             last_field_id,
             schema_id,
@@ -661,27 +598,6 @@ impl TableSchema {
     #[cfg(test)]
     pub(crate) fn last_field_id(&self) -> u32 {
         self.last_field_id
-    }
-
-    /// Whether this document is `older` with nullable columns added after
-    /// its own and nothing else changed: no column dropped, renamed,
-    /// retyped, tightened or re-indexed, and no conversion started. Adding a
-    /// column appends it to `fields` under a freshly minted id, so an
-    /// add-only history leaves `older`'s columns as an exact prefix. A
-    /// superfile written under `older` reads correctly under this document:
-    /// the columns it lacks read as null.
-    pub(crate) fn extends(&self, older: &TableSchema) -> bool {
-        let kept = older.fields.len();
-        self.fields.len() >= kept
-            && self.fields[..kept] == older.fields[..]
-            && self.fields[kept..].iter().all(|field| {
-                field.nullable
-                    && field.converting_from.is_none()
-                    && field.id.0 > older.last_field_id
-            })
-            && self.tombstoned == older.tombstoned
-            && self.max_fields == older.max_fields
-            && self.max_depth == older.max_depth
     }
 
     /// The version of this document; increments on every change.
@@ -726,50 +642,10 @@ impl TableSchema {
     }
 }
 
-/// The Arrow schemas a [`TableSchema`] builds from its fields, each kept
-/// with the id column it was built for. Derived state: two schemas with the
-/// same fields are equal whatever each has built.
-#[derive(Debug, Clone, Default)]
-struct ArrowSchemas {
-    scalar: OnceLock<(String, Arc<Schema>)>,
-    stored: OnceLock<(String, Arc<Schema>)>,
-}
-
-impl PartialEq for ArrowSchemas {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-/// The schema `cell` kept for `id_column`, or `build`'s, kept when `cell`
-/// holds none. A table has one id column, so the cell is filled once; a call
-/// for another builds afresh rather than answer with the kept one.
-fn built_once(
-    cell: &OnceLock<(String, Arc<Schema>)>,
-    id_column: &str,
-    build: impl FnOnce() -> Arc<Schema>,
-) -> Arc<Schema> {
-    if let Some((kept, schema)) = cell.get() {
-        return if kept == id_column {
-            Arc::clone(schema)
-        } else {
-            build()
-        };
-    }
-    let schema = build();
-    let (kept, held) = cell.get_or_init(|| (id_column.to_owned(), Arc::clone(&schema)));
-    if kept == id_column {
-        Arc::clone(held)
-    } else {
-        schema
-    }
-}
-
 /// The index `fts` or `vectors` configure for the column named `name`.
 fn column_index(name: &str, fts: &[FtsConfig], vectors: &[VectorConfig]) -> Option<ColumnIndex> {
     if let Some(fc) = fts.iter().find(|fc| fc.column == name) {
         return Some(ColumnIndex::Fts {
-            analyzer: fc.analyzer,
             stopwords: fc.stopwords,
             stemmer: fc.stemmer,
             positions: fc.positions,
@@ -791,7 +667,6 @@ pub(crate) fn index_to_json(index: &ColumnIndex) -> Value {
     let mut out = Map::new();
     match index {
         ColumnIndex::Fts {
-            analyzer,
             stopwords,
             stemmer,
             positions,
@@ -799,7 +674,8 @@ pub(crate) fn index_to_json(index: &ColumnIndex) -> Value {
             bm25,
         } => {
             out.insert("kind".into(), Value::from("fts"));
-            out.insert("analyzer".into(), Value::from(analyzer.as_str()));
+            // Recorded so a future tokenizer needs no format change.
+            out.insert("analyzer".into(), Value::from(STANDARD_TOKENIZER));
             if let Some(name) = stopwords.as_str() {
                 out.insert("stopwords".into(), Value::from(name));
             }
@@ -870,35 +746,21 @@ pub(crate) fn index_from_json(json: &Value) -> Result<ColumnIndex, String> {
     match str_of("kind")? {
         "fts" => {
             let defaults = FtsConfig::new("");
-            // Only a known analyzer can be rebuilt. Any other name is
-            // refused, so no index is queried with terms split another way.
-            let analyzer = match obj.get("analyzer").and_then(Value::as_str) {
-                None => defaults.analyzer,
-                Some(name) => Analyzer::from_name(name).ok_or_else(|| {
-                    if name == REMOVED_ANALYZER {
-                        format!(
-                            "index uses the removed analyzer '{name}'; copy the table's rows \
-                             out with infino {REPAIR_RELEASE} before upgrading, then re-create \
-                             it under \"standard\""
-                        )
-                    } else {
-                        // A name no release ever shipped: a newer engine
-                        // wrote this document.
-                        format!(
-                            "index uses the analyzer '{name}', which this version of infino \
-                             does not know; open the table with the newer version that wrote it"
-                        )
-                    }
-                })?,
-            };
-            let stopwords =
-                named(obj, "stopwords", Stopwords::from_name)?.unwrap_or(defaults.stopwords);
-            let stemmer = named(obj, "stemmer", Stemmer::from_name)?.unwrap_or(defaults.stemmer);
-            check_chain(analyzer, stopwords, stemmer)?;
+            // Only `standard` is reproducible; a list naming another base
+            // refuses rather than query an index split another way.
+            if let Some(name) = obj.get("analyzer").and_then(Value::as_str)
+                && name != STANDARD_TOKENIZER
+            {
+                return Err(format!(
+                    "index uses the removed analyzer '{name}'; copy the table's rows out \
+                     with infino {REPAIR_RELEASE} before upgrading, then re-create it \
+                     under \"standard\""
+                ));
+            }
             Ok(ColumnIndex::Fts {
-                analyzer,
-                stopwords,
-                stemmer,
+                stopwords: named(obj, "stopwords", Stopwords::from_name)?
+                    .unwrap_or(defaults.stopwords),
+                stemmer: named(obj, "stemmer", Stemmer::from_name)?.unwrap_or(defaults.stemmer),
                 positions: bool_or("positions", defaults.positions)?,
                 stored: bool_or("stored", defaults.stored)?,
                 bm25: Bm25Params::new(
@@ -1080,95 +942,13 @@ pub fn field_id_of(field: &Field) -> Option<FieldId> {
 
 #[cfg(test)]
 mod tests {
-    use std::slice;
-
-    use super::{change::SchemaChange, *};
+    use super::*;
 
     fn user() -> Schema {
         Schema::new(vec![
             Field::new("title", DataType::LargeUtf8, false),
             Field::new("score", DataType::Int64, true),
         ])
-    }
-
-    /// `base` with one more nullable text column, as an append adds it.
-    fn with_added(base: &TableSchema, name: &str) -> TableSchema {
-        base.apply(&[SchemaChange::AddColumn {
-            name: name.to_string(),
-            data_type: DataType::LargeUtf8,
-            nullable: true,
-            index: None,
-            metadata: BTreeMap::new(),
-        }])
-        .expect("add")
-    }
-
-    #[test]
-    fn a_schema_builds_its_arrow_schemas_once_and_again_after_a_change() {
-        let base = TableSchema::from_user_schema(&user());
-        let stored = base.stored_schema("_id");
-        assert!(Arc::ptr_eq(&stored, &base.stored_schema("_id")));
-        assert!(Arc::ptr_eq(
-            &base.scalar_schema("_id"),
-            &base.scalar_schema("_id")
-        ));
-        // Another id column is built for, never answered with the kept one.
-        assert_eq!(base.stored_schema("rowid").field(0).name(), "rowid");
-        assert_eq!(base.stored_schema("_id").field(0).name(), "_id");
-
-        let grown = with_added(&base, "tag");
-        let after = grown.stored_schema("_id");
-        assert_eq!(after.fields().len(), stored.fields().len() + 1);
-        assert_eq!(after.field(after.fields().len() - 1).name(), "tag");
-        assert_eq!(
-            grown.scalar_schema("_id").fields().len(),
-            after.fields().len()
-        );
-        // What a schema has built leaves it equal to one that has built nothing.
-        assert_eq!(base, TableSchema::from_user_schema(&user()));
-    }
-
-    #[test]
-    fn a_schema_extends_itself_and_its_add_only_ancestors() {
-        let base = TableSchema::from_user_schema(&user());
-        let one = with_added(&base, "tag");
-        let two = with_added(&one, "note");
-        assert!(base.extends(&base));
-        assert!(one.extends(&base));
-        assert!(two.extends(&base));
-        assert!(two.extends(&one));
-        assert!(!base.extends(&one), "a schema missing a column");
-    }
-
-    #[test]
-    fn only_added_nullable_columns_extend_a_schema() {
-        let base = TableSchema::from_user_schema(&user());
-        let score = base.id_of("score").expect("score");
-        let title = base.id_of("title").expect("title");
-        for change in [
-            SchemaChange::DropColumn { id: score },
-            SchemaChange::RenameColumn {
-                id: score,
-                to: "points".to_string(),
-            },
-            SchemaChange::SetNonNullable { id: score },
-            SchemaChange::SetNullable { id: title },
-            SchemaChange::AddColumn {
-                name: "required".to_string(),
-                data_type: DataType::Int64,
-                nullable: false,
-                index: None,
-                metadata: BTreeMap::new(),
-            },
-        ] {
-            let moved = base.apply(slice::from_ref(&change)).expect("apply");
-            assert!(!moved.extends(&base), "{change:?} extends the schema");
-        }
-        // The same columns added to diverged schemas mint different ids:
-        // one does not extend the other.
-        let tag_then_note = with_added(&with_added(&base, "tag"), "note");
-        let note_then_tag = with_added(&with_added(&base, "note"), "tag");
-        assert!(!tag_then_note.extends(&note_then_tag));
     }
 
     #[test]
@@ -1346,47 +1126,6 @@ mod tests {
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
     }
 
-    /// A filter on a `pattern` index is refused when read, as on `keyword`.
-    #[test]
-    fn a_pattern_column_round_trips_by_name() {
-        let (user, _, _) = indexed();
-        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::Pattern)];
-        let ts = TableSchema::from_options(&user, &fts, &[]);
-        let json = ts.to_json();
-        assert_eq!(json["fields"][0]["index"]["analyzer"], "pattern");
-        let back = TableSchema::from_json(&json).expect("decode");
-        assert_eq!(back, ts);
-        assert_eq!(
-            back.fts_tokenizer_for("title").expect("indexed").name(),
-            "pattern"
-        );
-        let mut filtered = json.clone();
-        filtered["fields"][0]["index"]["stemmer"] = Value::from("english");
-        let err = TableSchema::from_json(&filtered).expect_err("a filtered pattern index");
-        assert!(err.contains("pattern"), "{err}");
-    }
-
-    /// A `split_by_non_alpha` index round-trips by name and refuses a
-    /// filter when read, as `pattern` does.
-    #[test]
-    fn a_split_by_non_alpha_column_round_trips_by_name() {
-        let (user, _, _) = indexed();
-        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::SplitByNonAlpha)];
-        let ts = TableSchema::from_options(&user, &fts, &[]);
-        let json = ts.to_json();
-        assert_eq!(json["fields"][0]["index"]["analyzer"], "split_by_non_alpha");
-        let back = TableSchema::from_json(&json).expect("decode");
-        assert_eq!(back, ts);
-        assert_eq!(
-            back.fts_tokenizer_for("title").expect("indexed").name(),
-            "split_by_non_alpha"
-        );
-        let mut filtered = json.clone();
-        filtered["fields"][0]["index"]["stopwords"] = Value::from("english");
-        let err = TableSchema::from_json(&filtered).expect_err("a filtered index");
-        assert!(err.contains("split_by_non_alpha"), "{err}");
-    }
-
     #[test]
     fn a_document_missing_its_counters_or_with_an_unknown_index_is_refused() {
         let (user, fts, vectors) = indexed();
@@ -1408,34 +1147,6 @@ mod tests {
             TableSchema::from_json(&json).expect("decode").max_fields(),
             DEFAULT_MAX_FIELDS,
             "the cap defaults when a document predates it"
-        );
-    }
-
-    /// A removed analyzer and a name no release shipped are both refused,
-    /// each with its own fix: copy the first out with the repair release;
-    /// open the second with the newer engine that wrote it.
-    #[test]
-    fn an_unknown_analyzer_names_a_newer_engine_and_a_removed_one_the_repair() {
-        let (user, fts, vectors) = indexed();
-        let ts = TableSchema::from_options(&user, &fts, &vectors);
-        let refusal = |name: &str| {
-            let mut json = ts.to_json();
-            json["fields"][0]["index"]["analyzer"] = Value::from(name);
-            TableSchema::from_json(&json).expect_err("refused")
-        };
-        let removed = refusal(REMOVED_ANALYZER);
-        assert!(
-            removed.contains("removed analyzer")
-                && removed.contains(REPAIR_RELEASE)
-                && !removed.contains("newer"),
-            "{removed}"
-        );
-        let unknown = refusal("icu");
-        assert!(
-            unknown.contains("'icu'")
-                && unknown.contains("newer version")
-                && !unknown.contains("removed"),
-            "{unknown}"
         );
     }
 

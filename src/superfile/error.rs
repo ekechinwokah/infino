@@ -196,9 +196,9 @@ pub enum ReadError {
     #[error("columnar read error: {0}")]
     Columnar(String),
 
-    /// A decode handed to the reader pool panicked before it answered;
-    /// `0` names the decode.
-    #[error("{0} did not finish (it panicked)")]
+    /// A decode handed to the reader pool died before it answered; `0`
+    /// names the decode.
+    #[error("{0} task dropped its result")]
     TaskDropped(&'static str),
 }
 
@@ -292,12 +292,6 @@ pub enum FtsError {
     #[error("query has only negated terms; at least one positive term is required")]
     NegationOnly,
 
-    /// A fuzzy term (`word~N`) reached a search of one superfile. Its
-    /// expansions and their weights are chosen over the whole table, so only
-    /// a table search serves it.
-    #[error("a fuzzy term (`word~N`) is searched over a table, not one file")]
-    FuzzyNeedsTable,
-
     /// A phrase query needs token positions but the column was built
     /// without them (`FtsConfig::positions` was false). A typed error
     /// — never a silent bag-of-words fallback, which would return
@@ -321,27 +315,25 @@ pub enum FtsError {
     )]
     PositionsUnavailable { column: String },
 
-    /// A dictionary walk handed to the reader pool panicked before it
-    /// answered; `0` names the walk. Fails that one query; the FTS twin of
-    /// the vector path's variant.
-    #[error("{0} did not finish (it panicked)")]
+    /// A dictionary walk handed to the reader pool dropped its result
+    /// channel without sending. The reader pool installs no panic handler,
+    /// so a panic inside the walk aborts the process before the awaiting
+    /// task can see this; the variant covers a sender lost any other way
+    /// (a pool torn down mid-query) and fails that one query, the FTS twin
+    /// of the vector path's variant.
+    #[error("dictionary walk dropped its result during {0}")]
     TaskDropped(&'static str),
 
-    /// An exact answer from a column's terms was asked of a column this
-    /// superfile indexed with another analyzer than the one the answer rests
-    /// on (`expected`): `standard`'s token rules for a substring or a
-    /// `text_match`, `keyword`'s whole values for an equality. The plan that
-    /// asked for it promised an exact answer, so the query fails rather
-    /// than answer from terms that could miss a row.
+    /// An exact substring answer was asked of a column this superfile
+    /// indexed with an analyzer other than `standard`. The answer rests on
+    /// the standard analyzer's token rules, and the plan that asked for it
+    /// promised an exact answer, so the query fails rather than answer
+    /// from terms that could miss a row.
     #[error(
         "column {column:?} is indexed with the {analyzer:?} analyzer in this superfile; \
-         an exact answer from its terms needs the {expected:?} analyzer"
+         an exact substring answer needs the standard analyzer"
     )]
-    ExactNeedsAnalyzer {
-        column: String,
-        analyzer: String,
-        expected: &'static str,
-    },
+    ExactNeedsStandard { column: String, analyzer: String },
 
     /// An exact substring answer's term values, postings or row bitsets
     /// would cross the connection memory budget; the query is refused
@@ -415,10 +407,11 @@ pub enum VectorError {
     #[error("{0}")]
     OverBudget(String),
 
-    /// A vector scan or rerank handed to the reader pool panicked before
-    /// it answered; `0` names the step. Surfaced as an error so the one
-    /// query fails instead of the process.
-    #[error("vector {0} did not finish (it panicked)")]
+    /// A rayon-bridged compute task dropped its result channel without
+    /// sending — the worker panicked or was cancelled mid-query. Surfaced
+    /// as an error so a lost scan/rerank fails the one query instead of
+    /// panicking the process.
+    #[error("vector compute task dropped its result during {0}")]
     TaskDropped(&'static str),
 
     /// The warmed cluster-block span map is missing a cluster that the

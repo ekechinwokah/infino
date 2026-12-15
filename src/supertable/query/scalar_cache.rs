@@ -130,23 +130,6 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
         state.bytes = state.bytes.saturating_add(bytes);
     }
 
-    /// Drop every value.
-    pub(crate) fn clear(&self) {
-        let mut state = self.state.lock().expect("decoded cache poisoned");
-        state.index.clear();
-        state.slots.clear();
-        state.free.clear();
-        state.newest = None;
-        state.oldest = None;
-        state.bytes = 0;
-    }
-
-    /// The bytes the kept values hold together.
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.state.lock().expect("decoded cache poisoned").bytes
-    }
-
     /// How many values are kept.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -261,12 +244,6 @@ impl DecodedScalarCache {
     ) -> Option<RecordBatch> {
         self.lru
             .get(&Self::key(uri, schema_id, local_doc_ids, columns))
-    }
-
-    /// How many batches are kept.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.lru.len()
     }
 
     pub(crate) fn insert(

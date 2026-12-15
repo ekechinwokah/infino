@@ -41,16 +41,6 @@ pub const K1: f32 = 1.2;
 /// Standard BM25 default `b` — length-normalization parameter.
 pub const B: f32 = 0.75;
 
-/// The relative slack a score upper bound carries when it reaches a query
-/// through roundings the score it bounds does not go through: an idf ratio,
-/// a length-norm factor, their products. Each is one `f32` rounding of up
-/// to `u = 2^-24` relative, and a few of them can leave an exact bound a
-/// step or two below the score, which is enough for a floor equal to that
-/// score to skip it. This is `16u`, which covers every such chain the
-/// readers build (the block-bound decoder counts its own) and loosens a
-/// bound by about a millionth.
-pub(crate) const BOUND_ROUNDING_SLACK: f32 = 8.0 * f32::EPSILON;
-
 /// A column's BM25 similarity parameters.
 ///
 /// [`Default`] is the standard pair (`k1 = 1.2`, `b = 0.75`), the values a
@@ -251,14 +241,6 @@ pub fn tf_factor(tf: u32, dl_norm_k1: f32) -> f32 {
 pub fn score_with_dl_norm_k1(idf_weight: f32, tf: u32, dl_norm_k1: f32) -> f32 {
     let tf = tf as f32;
     idf_weight * tf / (tf + dl_norm_k1)
-}
-
-/// [`score_with_dl_norm_k1`] at a fractional frequency: a sloppy phrase's,
-/// the summed weights of its matches. At a whole frequency it equals
-/// `score_with_dl_norm_k1` at that tf.
-#[inline]
-pub fn score_freq_with_dl_norm_k1(idf_weight: f32, freq: f32, dl_norm_k1: f32) -> f32 {
-    idf_weight * freq / (freq + dl_norm_k1)
 }
 
 /// Score four cursors at the same doc in one SIMD operation. Pad

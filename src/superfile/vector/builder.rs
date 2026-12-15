@@ -41,13 +41,9 @@ use crate::{
             distance::{
                 Metric, distance, encode_sq16_adaptive_row, encode_sq16_row,
                 mean_f32_cluster_major, normalize, sq16_adaptive_norm_sq, sq16_decoded_norm_sq,
-                transpose_centroids_cluster_major,
             },
             ivf_merge::MergedIvfSubsection,
-            kmeans::{
-                assign_to_centroids, assign_to_transposed_centroids, emeans,
-                emeans_with_assignments,
-            },
+            kmeans::{assign_to_centroids, kmeans, kmeans_with_assignments},
             quant::BitQuantizer,
             rerank_codec::{RerankCodec, SQ8_FIXED_OFFSET, SQ8_FIXED_SCALE},
             reservoir::{Reservoir, default_kmeans_sample_size, partition_kmeans_sample_size},
@@ -85,7 +81,7 @@ const VECTOR_DIM_MAX: usize = 4096;
 /// k-means streams.
 const RESERVOIR_SEED_XOR_MASK: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
-/// e-means pass count for pass-1 centroid training. Five
+/// Lloyd k-means iteration count for pass-1 centroid training. Five
 /// is the standard turn-key default; returns diminish past it on
 /// typical embedding distributions.
 const KMEANS_ITERS: usize = 5;
@@ -1268,16 +1264,16 @@ fn materialized_centroids(
     // row-derived byte-target uncapped; everything below keeps the
     // legacy row-count cap so the 1M/10M cold-GET layout stays on the
     // measured shape. Oversized fine-run splitting always runs — the
-    // cap alone does not stop k-means from parking 2×-skewed runs that
+    // cap alone does not stop Lloyd from parking 2×-skewed runs that
     // flatten fine-first p=1 recall below 0.99.
     let requested = effective_cell_n_cent(requested_n_cent, n_docs);
-    // Keep the final assignments: `split_oversized_fine_runs`
+    // Keep the final Lloyd assignments — `split_oversized_fine_runs`
     // consumes them for the first bound check so a balanced pack (the
     // common commit-cell case) does not pay a redundant full sample
-    // assign on top of the train. `emeans` alone would drop them and
-    // force that duplicate pass (see `emeans_with_assignments`).
+    // assign on top of the train. `kmeans` alone would drop them and
+    // force that duplicate pass (see `kmeans_with_assignments`).
     let (mut centroids, assignments) =
-        emeans_with_assignments(sample, dim, requested, KMEANS_ITERS, cfg.rot_seed);
+        kmeans_with_assignments(sample, dim, requested, KMEANS_ITERS, cfg.rot_seed);
     let n_cent = split_oversized_fine_runs(
         &mut centroids,
         sample,
@@ -1299,7 +1295,7 @@ fn materialized_centroids(
 /// `requested == 1`) can never exceed the bound and pass through untouched.
 ///
 /// When `initial_assignments` matches the current `centroids` (the final
-/// labeling from [`emeans_with_assignments`]), the first round
+/// Lloyd labeling from [`kmeans_with_assignments`]), the first round
 /// skips `assign_to_centroids` and only scans counts — balanced packs
 /// return without another distance pass. Pass `None` when the caller
 /// has no labeling (tests / synthetic centroid fixtures); the first
@@ -1322,7 +1318,7 @@ fn split_oversized_fine_runs(
     }
     let target = sample_n.div_ceil(requested.max(1)).max(1);
     let bound = target.saturating_mul(FINE_RUN_SPLIT_BOUND_FACTOR);
-    // Reuse the caller's labeling on round 0 when it covers every
+    // Reuse the caller's Lloyd labeling on round 0 when it covers every
     // sample row; any later round (or a missing/mismatched labeling)
     // re-assigns against the current centroids.
     let (mut assignments, mut need_assign) = match initial_assignments {
@@ -1358,7 +1354,7 @@ fn split_oversized_fine_runs(
             let sub_seed = seed
                 .wrapping_add(FINE_RUN_SPLIT_SEED_OFFSET)
                 .wrapping_add(((round as u64) << u32::BITS) | c as u64);
-            let sub = emeans(&rows, dim, k, KMEANS_ITERS, sub_seed);
+            let sub = kmeans(&rows, dim, k, KMEANS_ITERS, sub_seed);
             centroids[c * dim..(c + 1) * dim].copy_from_slice(&sub[..dim]);
             centroids.extend_from_slice(&sub[dim..]);
         }
@@ -1422,21 +1418,15 @@ fn order_centroids_geometrically(centroids: &mut [f32], dim: usize, n_cent: usiz
 /// In-RAM encoded rebuild (maintenance / compaction): thin adapter over the
 /// shared cell-pack core. Rows are packed in `local_doc_id` order; callers
 /// pass dense `0..n` ids (the streamed core renumbers rows positionally, so
-/// sorted-dense input keeps ids stable). The build's files go under
-/// `scratch`.
+/// sorted-dense input keeps ids stable).
 fn build_subsection_from_materialized(
     cfg: VectorConfig,
     requested_n_cent: usize,
     mut rows: Vec<MaterializedIvfRow>,
-    scratch: &Path,
 ) -> Result<SubsectionBytes, BuildError> {
     rows.sort_by_key(|r| r.local_doc_id);
-    let merged = build_cell_subsection_in_memory(
-        cfg,
-        requested_n_cent,
-        CellPackSource::Rows(rows),
-        scratch,
-    )?;
+    let merged =
+        build_cell_subsection_in_memory(cfg, requested_n_cent, CellPackSource::Rows(rows))?;
     Ok(SubsectionBytes {
         bytes: merged.bytes,
         n_cent: merged.n_cent,
@@ -1446,29 +1436,16 @@ fn build_subsection_from_materialized(
     })
 }
 
-/// [`build_merged_subsection_from_materialized_in`] with the build's files
-/// under `storage.scratch_root`.
-#[cfg(test)]
+/// Build one complete cell-IVF subsection from materialized Sq8 rows,
+/// returned as a [`MergedIvfSubsection`] ready for multi-cell packing.
 pub(crate) fn build_merged_subsection_from_materialized(
     cfg: VectorConfig,
     requested_n_cent: usize,
     rows: Vec<MaterializedIvfRow>,
 ) -> Result<MergedIvfSubsection, BuildError> {
-    build_merged_subsection_from_materialized_in(cfg, requested_n_cent, rows, &scratch_root())
-}
-
-/// Build one complete cell-IVF subsection from materialized Sq8 rows,
-/// returned as a [`MergedIvfSubsection`] ready for multi-cell packing. The
-/// build's files go under `scratch`.
-pub(crate) fn build_merged_subsection_from_materialized_in(
-    cfg: VectorConfig,
-    requested_n_cent: usize,
-    rows: Vec<MaterializedIvfRow>,
-    scratch: &Path,
-) -> Result<MergedIvfSubsection, BuildError> {
     let n_docs = rows.len() as u32;
     let rerank_codec = cfg.rerank_codec;
-    let sub = build_subsection_from_materialized(cfg, requested_n_cent, rows, scratch)?;
+    let sub = build_subsection_from_materialized(cfg, requested_n_cent, rows)?;
     Ok(MergedIvfSubsection {
         bytes: sub.bytes,
         n_cent: sub.n_cent,
@@ -1669,7 +1646,7 @@ fn bucket_encoded_rows_chunk(
     rows: &[MaterializedIvfRow],
     base_local: u32,
     cfg: &VectorConfig,
-    transposed: &[f32],
+    centroids: &[f32],
     n_cent: usize,
     bucket_writers: &mut [BufWriter<File>],
     bucket_counts: &mut [u32],
@@ -1711,7 +1688,7 @@ fn bucket_encoded_rows_chunk(
             );
         });
     let mut assignments = vec![0u32; rows.len()];
-    assign_to_transposed_centroids(&decoded, transposed, dim, n_cent, &mut assignments);
+    assign_to_centroids(&decoded, centroids, dim, n_cent, &mut assignments);
     for (row_idx, (row, &cluster)) in rows.iter().zip(&assignments).enumerate() {
         let payload = if fixed_single_plane {
             BucketRecordPayload::FixedPlane(&row.encoded.codes)
@@ -1752,8 +1729,6 @@ fn stream_materialized_rows_to_buckets(
 ) -> Result<(), BuildError> {
     let chunk_rows = materialized_chunk_rows_for_dim(cfg.dim);
     let mut min_max = sq8_min_max;
-    // Once per cell, not per chunk: the table is n_cent × dim.
-    let transposed = transpose_centroids_cluster_major(centroids, n_cent, cfg.dim);
     let mut reader = spill.reader()?;
     let mut next_local = 0u32;
     while next_local < spill.n_rows() as u32 {
@@ -1765,7 +1740,7 @@ fn stream_materialized_rows_to_buckets(
             &rows,
             next_local,
             cfg,
-            &transposed,
+            centroids,
             n_cent,
             bucket_writers,
             bucket_counts,
@@ -1798,13 +1773,12 @@ fn stream_ram_rows_to_buckets(
 ) -> Result<(), BuildError> {
     let chunk_rows = materialized_chunk_rows_for_dim(cfg.dim);
     let mut min_max = sq8_min_max;
-    let transposed = transpose_centroids_cluster_major(centroids, n_cent, cfg.dim);
     for (chunk_idx, chunk) in rows.chunks(chunk_rows).enumerate() {
         bucket_encoded_rows_chunk(
             chunk,
             (chunk_idx * chunk_rows) as u32,
             cfg,
-            &transposed,
+            centroids,
             n_cent,
             bucket_writers,
             bucket_counts,
@@ -1896,7 +1870,6 @@ fn stream_fp32_rows_to_buckets(
     } else {
         Vec::new()
     };
-    let transposed = transpose_centroids_cluster_major(centroids, n_cent, dim);
     let mut row_base = 0usize;
     while row_base < n_docs {
         let take = (n_docs - row_base).min(chunk_rows);
@@ -1914,7 +1887,7 @@ fn stream_fp32_rows_to_buckets(
             raw
         };
         let mut assignments = vec![0u32; take];
-        assign_to_transposed_centroids(chunk, &transposed, dim, n_cent, &mut assignments);
+        assign_to_centroids(chunk, centroids, dim, n_cent, &mut assignments);
         chunk_rotated[..take * dim]
             .par_chunks_mut(dim)
             .zip(chunk.par_chunks(dim))
@@ -2179,27 +2152,6 @@ fn sample_fp32_rows(vectors: &[f32], sample_size: usize, dim: usize, seed: u64) 
         sample[s * dim..(s + 1) * dim].copy_from_slice(&vectors[idx * dim..(idx + 1) * dim]);
     }
     sample
-}
-
-/// The most memory a [`build_cell_subsection_from_source`] over `n_docs`
-/// rows of `row_bytes` each holds at once, page cache included: its fp32
-/// training sample, a bucket writer and an Sq8 ruler per cluster, and the
-/// bytes it writes. Each row is written twice, to its cluster's bucket file
-/// and to the finished subsection, and written bytes sit in the page cache,
-/// charged to the process's memory, until they reach disk. A caller running
-/// many cell builds at once sizes them by this.
-pub(crate) fn cell_build_peak_bytes(
-    dim: usize,
-    requested_n_cent: usize,
-    n_docs: usize,
-    row_bytes: usize,
-) -> u64 {
-    let n_cent = effective_cell_n_cent(requested_n_cent, n_docs);
-    let sample_rows = partition_kmeans_sample_size(n_cent, n_docs).min(n_docs);
-    let sample = sample_rows * dim * size_of::<f32>();
-    let per_cluster = n_cent * (BUCKET_BUF_SIZE + 2 * dim * size_of::<f32>());
-    let written = 2 * n_docs * row_bytes;
-    (sample + per_cluster + written) as u64
 }
 
 /// Shared cell-pack core: build one complete cell-IVF subsection from any
@@ -2536,18 +2488,17 @@ pub(crate) fn build_merged_subsection_from_spilled_materialized(
     )
 }
 
-/// Run the shared cell-pack core into a tempdir under `scratch` and read the
+/// Run the shared cell-pack core into a scratch tempdir and read the
 /// finished subsection back as in-memory bytes — the shape the commit-time
 /// superfile assembly and the maintenance merge paths consume.
 fn build_cell_subsection_in_memory(
     cfg: VectorConfig,
     requested_n_cent: usize,
     source: CellPackSource<'_>,
-    scratch: &Path,
 ) -> Result<MergedIvfSubsection, BuildError> {
     let scratch_dir = tempfile::Builder::new()
         .prefix("cell-")
-        .tempdir_in(scratch)?;
+        .tempdir_in(scratch_root())?;
     let subsection_path = scratch_dir.path().join("cell.ivf");
     let stable_ids_path = scratch_dir.path().join("cell.ids");
     let built = build_cell_subsection_from_source(
@@ -2582,8 +2533,7 @@ fn build_cell_subsection_in_memory(
 /// (the same trainer, assigner, bucket scatter, and assembly the drain's
 /// cross-commit spill feeder runs), so commit and drain pack cells through
 /// literally one builder. `stable_ids` adds the inline identity region
-/// needed by packed cells and boundary stubs. The build's files go under
-/// `scratch`.
+/// needed by packed cells and boundary stubs.
 ///
 /// `vectors` is row-major (`n_docs × dim`); length must be a multiple of `cfg.dim`.
 pub(crate) fn build_merged_subsection_from_fp32(
@@ -2591,7 +2541,6 @@ pub(crate) fn build_merged_subsection_from_fp32(
     requested_n_cent: usize,
     vectors: Arc<Vec<f32>>,
     stable_ids: &[i128],
-    scratch: &Path,
 ) -> Result<MergedIvfSubsection, BuildError> {
     build_cell_subsection_in_memory(
         cfg,
@@ -2600,7 +2549,6 @@ pub(crate) fn build_merged_subsection_from_fp32(
             vectors: &vectors,
             stable_ids,
         },
-        scratch,
     )
 }
 
@@ -2629,7 +2577,7 @@ fn build_subsection_streaming(
         // maintenance rebuild sizes its IVF to the rows it is fed.
         let rows_len = rows.len();
         let requested_n_cent = n_cent_row_count_cap(rows_len).min(rows_len).max(1);
-        return build_subsection_from_materialized(cfg, requested_n_cent, rows, scratch);
+        return build_subsection_from_materialized(cfg, requested_n_cent, rows);
     }
 
     let dim = cfg.dim;
@@ -2662,13 +2610,12 @@ fn build_subsection_streaming(
         let centroids = if sample_rows == 0 || n_docs == 0 {
             vec![0.0f32; n_cent * dim]
         } else {
-            emeans(reservoir.sample(), dim, n_cent, KMEANS_ITERS, cfg.rot_seed)
+            kmeans(reservoir.sample(), dim, n_cent, KMEANS_ITERS, cfg.rot_seed)
         };
         // Drop the reservoir immediately — k-means has converged
         // and the sample bytes aren't needed for pass 2.
         drop(reservoir);
-        // Training drops centroids no sample row is nearest to.
-        (centroids.len() / dim.max(1), centroids)
+        (n_cent, centroids)
     };
 
     // Summary centroid: mean of trained centroids.
@@ -3441,7 +3388,6 @@ fn run_pass2(
     let mut chunk_assignments = vec![0u32; chunk_rows_cap];
     let mut chunk_codes = vec![0u8; chunk_rows_cap * code_bytes];
     let mut global_doc_id: u32 = 0;
-    let transposed = transpose_centroids_cluster_major(centroids, n_cent, dim);
 
     while let Some(chunk) = source.next_chunk() {
         let actual_rows = chunk.len() / dim;
@@ -3452,7 +3398,7 @@ fn run_pass2(
         // build_subsection. RaBitQ's random rotation is only
         // applied for encoding, not for clustering.
         let asgn = &mut chunk_assignments[..actual_rows];
-        assign_to_transposed_centroids(&chunk[..actual_rows * dim], &transposed, dim, n_cent, asgn);
+        assign_to_centroids(&chunk[..actual_rows * dim], centroids, dim, n_cent, asgn);
 
         // Rotate in parallel — each row's rotation is independent
         // and rayon's per-row chunk size is dim*4 bytes, well
@@ -3519,24 +3465,6 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-
-    #[test]
-    fn a_cell_build_counts_its_sample_and_what_it_writes() {
-        // A drain cell of 2.8M rows at 768 dimensions, Sq16 spill rows: the
-        // writes (each row twice) dominate the training sample.
-        const ROWS: usize = 2_800_000;
-        const ROW_BYTES: usize = 1_661;
-        let peak = cell_build_peak_bytes(768, 2_200, ROWS, ROW_BYTES);
-        let written = (2 * ROWS * ROW_BYTES) as u64;
-        assert!(peak > written, "the writes alone are {written}, got {peak}");
-        assert!(
-            (10_000_000_000..12_500_000_000).contains(&peak),
-            "about 11 GB for this cell, got {peak}"
-        );
-        // Twice the rows, about twice the memory.
-        let bigger = cell_build_peak_bytes(768, 4_400, 2 * ROWS, ROW_BYTES);
-        assert!(bigger > 2 * written && bigger < 2 * peak + peak / 4);
-    }
     use crate::superfile::vector::{
         cell_posting::EncodedCellRow, reader::VectorReader, spill::MaterializedRowSpillWriter,
     };
@@ -4181,68 +4109,6 @@ mod tests {
         );
     }
 
-    /// Blobs in the skewed balance sample. Blob `b` holds
-    /// `SKEW_BLOB_ROWS / (b + 1)` rows, so the largest is `SKEW_BLOBS` times
-    /// the smallest.
-    const SKEW_BLOBS: usize = 24;
-    /// Rows in the largest blob of the skewed balance sample.
-    const SKEW_BLOB_ROWS: usize = 2_400;
-    /// Fine runs requested from the skewed balance sample.
-    const SKEW_REQUESTED: usize = 64;
-    /// Largest fine run allowed, as a multiple of the median run.
-    const SKEW_MAX_OVER_P50: usize = 4;
-
-    /// Blobs of very different sizes, centers spread on a grid of side 10,
-    /// jittered deterministically by an LCG.
-    fn skewed_sample() -> Vec<f32> {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            ((state >> 33) % 1000) as f32 / 1000.0
-        };
-        let mut rows = Vec::new();
-        for b in 0..SKEW_BLOBS {
-            let center: Vec<f32> = (0..SPLIT_DIM)
-                .map(|_| (next() * 10.0).floor() * 10.0)
-                .collect();
-            for _ in 0..SKEW_BLOB_ROWS / (b + 1) {
-                rows.extend(center.iter().map(|c| c + next() - 0.5));
-            }
-        }
-        rows
-    }
-
-    /// On skewed input the build leaves no fine run empty and keeps the
-    /// largest run within a small multiple of the median.
-    #[test]
-    fn materialized_centroids_balances_skewed_input() {
-        let sample = skewed_sample();
-        let cfg = VectorConfig {
-            column: "emb".into(),
-            dim: SPLIT_DIM,
-            rot_seed: 7,
-            metric: Metric::L2Sq,
-            rerank_codec: RerankCodec::Sq8Residual,
-            provided_centroids: None,
-        };
-        let (n_cent, centroids) = materialized_centroids(
-            &cfg,
-            SKEW_REQUESTED,
-            CONSOLIDATED_CELL_ROWS_THRESHOLD,
-            &sample,
-        );
-        let mut counts = run_counts(&sample, &centroids, n_cent);
-        counts.sort_unstable();
-        let p50 = counts[counts.len() / 2];
-        assert!(counts[0] > 0, "no fine run may be empty: {counts:?}");
-        assert!(
-            counts[counts.len() - 1] <= p50 * SKEW_MAX_OVER_P50,
-            "largest run over {SKEW_MAX_OVER_P50}x the median {p50}: {counts:?}"
-        );
-    }
-
     /// Same inputs and seed produce identical output centroids.
     #[test]
     fn split_oversized_fine_runs_is_deterministic() {
@@ -4290,14 +4156,8 @@ mod tests {
             provided_centroids: None,
         };
         let ids: Vec<i128> = (0..n as i128).map(|i| 9_000 + i).collect();
-        let sub = build_merged_subsection_from_fp32(
-            cfg.clone(),
-            64,
-            Arc::new(corpus),
-            &ids,
-            &scratch_root(),
-        )
-        .expect("fp32 build");
+        let sub = build_merged_subsection_from_fp32(cfg.clone(), 64, Arc::new(corpus), &ids)
+            .expect("fp32 build");
         assert_eq!(sub.n_docs, n as u32);
         assert!(sub.n_cent >= 1);
         assert!(!sub.bytes.is_empty());

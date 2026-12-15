@@ -73,9 +73,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    future::{Future, poll_fn},
-    mem,
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -112,15 +109,6 @@ pub struct OpStats {
     /// Superfiles a ranked query answered from the term index's tiers
     /// alone, without opening them.
     pub superfiles_resolved: u64,
-    /// Superfiles a ranked query left unopened because opening every one
-    /// still in play would have taken past its time budget: the answer is
-    /// then approximate, within [`Self::approximate_gap_ppm`].
-    pub superfiles_skipped_approximate: u64,
-    /// When a ranked query answered approximately, a bound on how far above
-    /// its returned k-th score a missed document can score, in parts per
-    /// million of that score; `u64::MAX` when no bound is known. Zero for
-    /// an exact answer.
-    pub approximate_gap_ppm: u64,
     /// Vector cells the query's scans actually probed, summed across
     /// superfiles (a cell counts once per superfile scan that chose at
     /// least one of its clusters).
@@ -207,14 +195,6 @@ pub struct OpStats {
     /// remap/tombstone-internal id reads count planned ranges only, never
     /// rows.
     pub rows_materialized: u64,
-    /// Catalog tables a SQL statement read: each table it names as a
-    /// relation or a search or graph function resolves, counted once per
-    /// table however many times the statement names it. Only a query, or
-    /// `EXPLAIN ANALYZE` of one, reads tables; `DESCRIBE`, a plain `EXPLAIN`
-    /// and every `SHOW` form count zero, and so does a query that names no
-    /// table (`SELECT 1`) or only `information_schema`. Search entry points
-    /// outside SQL always read their one table and do not report it here.
-    pub tables_read: u64,
     /// Nanoseconds of the query's bracketed synchronous kernel sections.
     /// One clock everywhere: the thread-CPU clock (schedstat). Engine
     /// kernels bracket their own sections; SQL scans are bracketed per
@@ -310,8 +290,6 @@ pub(crate) struct OpStatsCollector {
     tier_bytes: AtomicU64,
     tier_entries: AtomicU64,
     superfiles_resolved: AtomicU64,
-    superfiles_skipped_approximate: AtomicU64,
-    approximate_gap_ppm: AtomicU64,
     vector_cells_scanned: AtomicU64,
     vector_candidates_scanned: AtomicU64,
     vector_rows_reranked: AtomicU64,
@@ -324,7 +302,6 @@ pub(crate) struct OpStatsCollector {
     presence_pruning_survived: AtomicU64,
     sql_page_bytes: AtomicU64,
     rows_materialized: AtomicU64,
-    tables_read: AtomicU64,
     kernel_cpu_ns: AtomicU64,
     rows_written: AtomicU64,
     scalar_bytes_written: AtomicU64,
@@ -352,15 +329,6 @@ impl OpStatsCollector {
     /// Flush the superfiles a ranked query answered from the tiers alone.
     pub(crate) fn add_superfiles_resolved(&self, n: u64) {
         self.superfiles_resolved.fetch_add(n, Ordering::Relaxed);
-    }
-
-    /// Flush an approximate answer: the superfiles left unopened and the
-    /// gap bound, the largest kept across the operation's queries.
-    pub(crate) fn add_approximate(&self, skipped: u64, gap_ppm: u64) {
-        self.superfiles_skipped_approximate
-            .fetch_add(skipped, Ordering::Relaxed);
-        self.approximate_gap_ppm
-            .fetch_max(gap_ppm, Ordering::Relaxed);
     }
 
     /// Flush one superfile scan's cell + candidate tallies.
@@ -412,11 +380,6 @@ impl OpStatsCollector {
     /// Flush one resolve wave's decoded row count.
     pub(crate) fn add_rows_materialized(&self, rows: u64) {
         self.rows_materialized.fetch_add(rows, Ordering::Relaxed);
-    }
-
-    /// Count one catalog table a SQL statement opened to read from.
-    pub(crate) fn add_table_read(&self) {
-        self.tables_read.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Flush one bracketed kernel section's on-CPU nanoseconds.
@@ -489,10 +452,6 @@ impl OpStatsCollector {
             tier_bytes: self.tier_bytes.load(Ordering::Relaxed),
             tier_entries: self.tier_entries.load(Ordering::Relaxed),
             superfiles_resolved: self.superfiles_resolved.load(Ordering::Relaxed),
-            superfiles_skipped_approximate: self
-                .superfiles_skipped_approximate
-                .load(Ordering::Relaxed),
-            approximate_gap_ppm: self.approximate_gap_ppm.load(Ordering::Relaxed),
             vector_cells_scanned: self.vector_cells_scanned.load(Ordering::Relaxed),
             vector_candidates_scanned: self.vector_candidates_scanned.load(Ordering::Relaxed),
             vector_rows_reranked: self.vector_rows_reranked.load(Ordering::Relaxed),
@@ -502,7 +461,6 @@ impl OpStatsCollector {
             score_pruning_survived: self.score_pruning_survived.load(Ordering::Relaxed),
             sql_page_bytes: self.sql_page_bytes.load(Ordering::Relaxed),
             rows_materialized: self.rows_materialized.load(Ordering::Relaxed),
-            tables_read: self.tables_read.load(Ordering::Relaxed),
             kernel_cpu_ns: self.kernel_cpu_ns.load(Ordering::Relaxed),
             rows_written: self.rows_written.load(Ordering::Relaxed),
             scalar_bytes_written: self.scalar_bytes_written.load(Ordering::Relaxed),
@@ -518,11 +476,11 @@ impl OpStatsCollector {
 }
 
 thread_local! {
-    /// The collector queries minted on this thread attach to. Set by [`with_op_stats`]; the sync
-    /// search entry points run on the caller's thread up to reader mint, which is where [`current`]
-    /// is read — from there the collector travels as an explicit `Arc` through the fan-out. A
-    /// spawned task or pool closure sees it here only where the query installs it ([`attached`],
-    /// [`attached_to_future`]).
+    /// The collector queries minted on this thread attach to. Set only inside
+    /// [`with_op_stats`]; the sync search entry points run on the caller's
+    /// thread up to reader mint, which is where [`current`] is read — from
+    /// there the collector travels as an explicit `Arc` through the fan-out,
+    /// so spawned tasks and pool closures never consult this slot.
     static CURRENT: RefCell<Option<Arc<OpStatsCollector>>> = const { RefCell::new(None) };
 }
 
@@ -678,40 +636,6 @@ impl Drop for OuterBracketGuard {
     }
 }
 
-/// Bracket one poll with the thread-CPU clock and fold its on-CPU time into
-/// `collector`. The outer-bracket depth is raised while `poll` runs, so the
-/// kernels it drives inline stand down instead of counting the same
-/// nanoseconds again. A plain call with no collector, with no live scope, or
-/// inside another bracket on this thread, which already measures it.
-pub(crate) fn timed_poll<R>(collector: Option<&OpStatsCollector>, poll: impl FnOnce() -> R) -> R {
-    let Some(stats) = collector else {
-        return poll();
-    };
-    if !metering_active() || outer_bracket_active() {
-        return poll();
-    }
-    // Dropped before the fold below, which is this bracket's own and must
-    // not be gated by it.
-    let restore = OuterBracketGuard::enter();
-    let start = cpu::thread_cpu_ns();
-    let out = poll();
-    let delta = cpu::thread_cpu_delta_ns(start);
-    drop(restore);
-    stats.add_kernel_cpu_ns(delta);
-    out
-}
-
-/// [`timed_poll`] for each poll of `work`. For work a query moves onto a task
-/// of its own, outside every `MeteredExec` poll, whose CPU would otherwise
-/// bill nothing.
-pub(crate) async fn timed_future<F: Future>(
-    collector: Option<Arc<OpStatsCollector>>,
-    work: F,
-) -> F::Output {
-    let mut work = pin!(work);
-    poll_fn(|cx| timed_poll(collector.as_deref(), || work.as_mut().poll(cx))).await
-}
-
 /// Bracket one synchronous section with the thread-CPU clock, gated on
 /// [`metering_active`] so an unmetered process pays one relaxed load and
 /// no procfs reads. For the superfile layers, which have no collector —
@@ -751,51 +675,9 @@ pub(crate) fn attached<T>(collector: Option<Arc<OpStatsCollector>>, f: impl FnOn
     f()
 }
 
-/// [`attached`] for a future: each poll of `work` runs with `collector` on the polling thread, and
-/// the thread gets its own collector back after the poll. Use it for work a query moves onto a task
-/// of its own, so what reads [`current`] there (the prune's counts) still bills the query.
-pub(crate) async fn attached_to_future<F: Future>(
-    mut collector: Option<Arc<OpStatsCollector>>,
-    work: F,
-) -> F::Output {
-    let mut work = pin!(work);
-    poll_fn(|cx| {
-        let _installed = InstalledForPoll::swap_in(&mut collector);
-        work.as_mut().poll(cx)
-    })
-    .await
-}
-
-/// Puts a collector in this thread's slot for one poll, and swaps it back out on drop, a panicking
-/// poll included. Swapping moves the collector instead of cloning it on every poll.
-struct InstalledForPoll<'a> {
-    /// The slot's own collector while the poll runs, the polled future's after it.
-    swapped: &'a mut Option<Arc<OpStatsCollector>>,
-}
-
-impl<'a> InstalledForPoll<'a> {
-    fn swap_in(collector: &'a mut Option<Arc<OpStatsCollector>>) -> Self {
-        CURRENT.with(|slot| mem::swap(&mut *slot.borrow_mut(), collector));
-        Self { swapped: collector }
-    }
-}
-
-impl Drop for InstalledForPoll<'_> {
-    fn drop(&mut self) {
-        CURRENT.with(|slot| mem::swap(&mut *slot.borrow_mut(), self.swapped));
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        hint::black_box,
-        panic::{AssertUnwindSafe, catch_unwind},
-        time::Duration,
-    };
-
-    use futures::FutureExt;
-    use tokio::{runtime::Builder, task::yield_now};
+    use std::panic::catch_unwind;
 
     use super::*;
 
@@ -905,82 +787,5 @@ mod tests {
                 .add_fts_postings_bytes(5);
         });
         assert_eq!(outer.fts_postings_bytes, 5);
-    }
-
-    #[test]
-    fn an_attached_future_bills_its_collector_on_the_thread_that_polls_it() {
-        // One worker thread polls an attached task twice (it yields once).
-        //  - both polls see the collector.
-        //  - a later task on the same worker does not.
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let collector = Arc::new(OpStatsCollector::default());
-        let attached = attached_to_future(Some(Arc::clone(&collector)), async {
-            current()
-                .expect("attached on the first poll")
-                .add_fts_postings_bytes(1);
-            yield_now().await;
-            current()
-                .expect("attached on a later poll")
-                .add_fts_postings_bytes(2);
-        });
-        runtime
-            .block_on(runtime.spawn(attached))
-            .expect("the attached task");
-        assert_eq!(collector.snapshot().fts_postings_bytes, 3);
-        let after = runtime
-            .block_on(runtime.spawn(async { current() }))
-            .expect("a later task");
-        assert!(after.is_none(), "the worker's own collector is back");
-    }
-
-    /// On-CPU time the timed-future test's poll spins for.
-    const TIMED_POLL_CPU: Duration = Duration::from_millis(1);
-
-    /// Spin until this thread has accrued [`TIMED_POLL_CPU`] of on-CPU time.
-    /// Needs the thread clock, which the caller checks.
-    fn spin_cpu() {
-        let start = cpu::thread_cpu_ns().expect("thread clock");
-        let mut acc = 0u64;
-        while cpu::thread_cpu_ns().expect("thread clock") - start < TIMED_POLL_CPU.as_nanos() {
-            acc = black_box(acc.wrapping_add(1));
-        }
-    }
-
-    #[test]
-    fn a_timed_future_bills_its_polls_once() {
-        // A future that spins on its own polls, as a match's producer task
-        // does outside every plan poll.
-        //  - timed, its polls bill the collector.
-        //  - inside another bracket on the thread, that bracket bills them.
-        if cpu::thread_cpu_ns().is_none() {
-            return;
-        }
-        let (_, stats) = with_op_stats(|| {
-            let collector = current();
-            timed_future(collector, async { spin_cpu() }).now_or_never();
-        });
-        assert!(stats.kernel_cpu_ns > 0, "the future's polls are billed");
-        let (_, stats) = with_op_stats(|| {
-            let collector = current();
-            let _outer = OuterBracketGuard::enter();
-            timed_future(collector, async { spin_cpu() }).now_or_never();
-        });
-        assert_eq!(
-            stats.kernel_cpu_ns, 0,
-            "the enclosing bracket is the one that reports this thread's CPU"
-        );
-    }
-
-    #[test]
-    fn a_panicking_poll_still_gives_the_thread_its_collector_back() {
-        let collector = Arc::new(OpStatsCollector::default());
-        let polled = catch_unwind(AssertUnwindSafe(|| {
-            attached_to_future(Some(collector), async { panic!("kernel failure") }).now_or_never()
-        }));
-        assert!(polled.is_err());
-        assert!(current().is_none(), "the thread's own collector is back");
     }
 }

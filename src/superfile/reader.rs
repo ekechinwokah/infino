@@ -22,13 +22,12 @@
 
 use std::{
     borrow::Cow,
-    cmp::Reverse,
     collections::HashMap,
     fmt, io,
     ops::{Deref, Range},
     str,
     sync::{
-        Arc, OnceLock, PoisonError, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -39,7 +38,7 @@ use arrow_array::{
     Array, ArrayRef, Decimal128Array, LargeStringArray, RecordBatch, RecordBatchOptions,
     RecordBatchReader, UInt32Array,
 };
-use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use futures::{
     FutureExt,
@@ -56,10 +55,7 @@ use parquet::{
         parquet_to_arrow_schema,
     },
     errors::{ParquetError, Result as ParquetResult},
-    file::{
-        metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader},
-        statistics::Statistics,
-    },
+    file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader},
 };
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
@@ -68,32 +64,24 @@ use tracing::warn;
 
 #[cfg(test)]
 use crate::superfile::fts::reader::TermIndexFact;
-#[cfg(test)]
-use crate::supertable::reader_cache::disk::HeapBudget;
 use crate::{
     memory::ConnectionMemoryBudget,
     runtime_bridge::run_on_pool_unless_blocking,
     superfile::{
-        BytesLazyByteSource, LazyByteSource, LazyByteSourceError, LazySubSource, RangeHint,
-        ReadError,
-        error::{FtsError, VectorError},
+        BytesLazyByteSource, LazyByteSource, LazyByteSourceError, LazySubSource, ReadError,
+        error::FtsError,
         format::{self, footer, kv},
         fts::{
             bm25::Bm25Params,
-            fuzzy_word::FuzzyWord,
             reader::{
                 self as fts_reader, BoolMode, ClauseLists, ContainsRows, FetchedTermMemo,
-                FtsReader, MatchWork, OrCursorSet, PreparedClauses, QueryDict, ScoringView,
-                TermPattern,
+                FtsReader, MatchWork, OrCursorSet, PreparedClauses, ScoringView, TermPattern,
             },
             tokenize::{Phrase, Tokenizer},
-            word_pattern::WordPattern,
         },
-        held_buffer_bytes, held_table_bytes,
-        id_space::{Admitted, FtsDocId, RowId, row_bitmap},
+        id_space::{FtsDocId, RowId},
         ids::{self, PackedIds},
-        load_watch::{LoadListener, LoadWatch},
-        range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
+        range::{KeyKind, RangeDirectory},
         vector::{
             layout::VectorLayout,
             reader::{self as vector_reader, ProbeTally, ScanCandidate, ScanOutcome, VectorReader},
@@ -101,7 +89,7 @@ use crate::{
     },
     supertable::{
         query::{df_object_store::merged_within, provider::tombstone_access_plan},
-        schema::{FieldId, field_id_of},
+        schema::FieldId,
     },
     utils::terms::DictEntry,
 };
@@ -277,14 +265,6 @@ pub struct SuperfileReader {
     /// by, derived once by the first scan that asks
     /// ([`Self::scan_footer`]) and shared by every later one.
     scan_footer: OnceLock<Arc<ParquetMetaData>>,
-    /// What a table scan reads off this file's footer on every statement, worked out by the first
-    /// scan that asks ([`Self::scan_shape`]) and kept while the reader stays cached.
-    scan_shape: OnceLock<Arc<ScanShape>>,
-    /// Whether a cache has counted what this reader keeps decoded ([`Self::first_heap_count`]).
-    heap_counted: AtomicBool,
-    /// Whether a cache has counted the scan footer this reader keeps
-    /// ([`Self::first_scan_footer_heap_count`]).
-    scan_footer_heap_counted: AtomicBool,
     /// The lazy byte source the reader was opened over, retained only
     /// on the [`open_lazy`] path. `None` on the eager [`open`] path
     /// (resident bytes already cover every range). Lets
@@ -327,10 +307,6 @@ pub struct SuperfileReader {
     /// reads take `_id` from Parquet, so the sidecar is not retried or warned
     /// about again.
     id_sidecar_broken: AtomicBool,
-    /// Each sidecar block's `_id` bounds and the blocks' orders by them,
-    /// read from the headers on the first read in `_id` order and kept for
-    /// the reader's life ([`id_blocks`](Self::id_blocks)): 40 bytes a block.
-    id_blocks: OnceCell<Arc<IdBlocks>>,
     /// Where the range index region sits, when the superfile carries one
     /// (`superfile::range`): absent on a table with no range-indexed column
     /// and on superfiles written before the region existed.
@@ -344,21 +320,6 @@ pub struct SuperfileReader {
     ///
     /// [`install_resident_parquet`]: Self::install_resident_parquet
     resident_hole: Option<(u64, u64)>,
-    /// Told when a read loads something this reader keeps
-    /// ([`Self::watch_loads`]).
-    loads: LoadWatch,
-}
-
-/// Blocks the first read of [`SuperfileReader::range_ends`] takes: enough
-/// for `k` rows of `rows` (the file's rows) when `skipped` of them are left
-/// out, at least one. With none left out that is `k` over a block's values,
-/// rounded up: a block or two for any `k` a page asks for.
-fn first_run_blocks(k: usize, rows: u64, skipped: u64) -> usize {
-    let kept = rows.saturating_sub(skipped).max(1);
-    // Values a block holds that the walk keeps, at the file's share.
-    let kept_per_block = (BLOCK_VALUES as u64).saturating_mul(kept) / rows.max(1);
-    let needed = (k as u64).div_ceil(kept_per_block.max(1));
-    usize::try_from(needed).unwrap_or(usize::MAX).max(1)
 }
 
 /// What [`SuperfileReader::range_ends`] keeps of a superfile: its first rows
@@ -369,33 +330,6 @@ fn first_run_blocks(k: usize, rows: u64, skipped: u64) -> usize {
 pub(crate) struct RangeEnds {
     pub(crate) pairs: Vec<(u64, u32)>,
     pub(crate) ties_in_id_order: bool,
-}
-
-/// Each block of [`ids::BLOCK_DOCS`] rows of a superfile, by the `_id`
-/// bounds its sidecar header records ([`SuperfileReader::id_blocks`]).
-#[derive(Debug)]
-pub(crate) struct IdBlocks {
-    /// Each block's lowest and highest possible `_id`, in row order.
-    pub(crate) bounds: Box<[(i128, i128)]>,
-    /// The blocks, by lowest bound ascending; ties in row order.
-    pub(crate) by_lowest: Box<[u32]>,
-    /// The blocks, by highest bound descending; ties in row order.
-    pub(crate) by_highest: Box<[u32]>,
-}
-
-impl IdBlocks {
-    fn new(bounds: Vec<(i128, i128)>) -> Self {
-        let blocks = || (0..bounds.len() as u32).collect::<Vec<u32>>();
-        let mut by_lowest = blocks();
-        by_lowest.sort_by_key(|&b| bounds[b as usize].0);
-        let mut by_highest = blocks();
-        by_highest.sort_by_key(|&b| Reverse(bounds[b as usize].1));
-        Self {
-            bounds: bounds.into(),
-            by_lowest: by_lowest.into(),
-            by_highest: by_highest.into(),
-        }
-    }
 }
 
 /// Where a superfile's stable-id sidecar lives and how it is laid out, from
@@ -615,176 +549,13 @@ fn page_index_from_bytes(
     footer: &ParquetMetaData,
     bytes: &Bytes,
 ) -> Result<Arc<ParquetMetaData>, ReadError> {
-    read_page_index_from_bytes(page_index_loader(footer), bytes)
-}
-
-/// `footer` with only its offset index read out of the file's resident
-/// `bytes`: what a row selection skips pages by, without the column index,
-/// every page's bounds, which on a wide file is far larger.
-fn offset_index_from_bytes(
-    footer: &ParquetMetaData,
-    bytes: &Bytes,
-) -> Result<Arc<ParquetMetaData>, ReadError> {
-    let loader = page_index_loader(footer).with_column_index_policy(PageIndexPolicy::Skip);
-    read_page_index_from_bytes(loader, bytes)
-}
-
-/// The footer `loader` holds with the page index it is set to read, read
-/// out of the file's resident `bytes`.
-fn read_page_index_from_bytes(
-    mut loader: ParquetMetaDataReader,
-    bytes: &Bytes,
-) -> Result<Arc<ParquetMetaData>, ReadError> {
+    let mut loader = page_index_loader(footer);
     loader
         .read_page_indexes(bytes)
         .map_err(footer::FooterError::from)?;
     Ok(Arc::new(
         loader.finish().map_err(footer::FooterError::from)?,
     ))
-}
-
-/// The rows of a file a merge keeps, every row but its deleted ones, as
-/// runs of consecutive file rows: what numbers the kept rows, the merge's
-/// survivors, from 0, and maps a run of them back to the file's rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KeptRows {
-    /// Runs of kept file rows, ascending.
-    runs: Vec<Range<u64>>,
-    /// Kept rows before each run.
-    before: Vec<u64>,
-    /// Kept rows in all.
-    len: u64,
-}
-
-impl KeptRows {
-    /// The rows of a file of `rows` rows but those in `deleted`.
-    pub(crate) fn new(rows: u64, deleted: Option<&RoaringBitmap>) -> Self {
-        let mut runs = Vec::new();
-        let mut at = 0u64;
-        for row in deleted.into_iter().flatten().map(u64::from) {
-            if row >= rows {
-                break;
-            }
-            if row > at {
-                runs.push(at..row);
-            }
-            at = row + 1;
-        }
-        if rows > at {
-            runs.push(at..rows);
-        }
-        let mut before = Vec::with_capacity(runs.len());
-        let mut len = 0;
-        for run in &runs {
-            before.push(len);
-            len += run.end - run.start;
-        }
-        Self { runs, before, len }
-    }
-
-    /// How many rows are kept.
-    pub(crate) fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// The file rows of kept rows `survivors`, as ascending runs.
-    pub(crate) fn file_runs(&self, survivors: Range<u64>) -> Vec<Range<u64>> {
-        let end = survivors.end.min(self.len);
-        if survivors.start >= end {
-            return Vec::new();
-        }
-        // The run holding the first survivor: the last starting at or
-        // before it.
-        let first = self.before.partition_point(|&b| b <= survivors.start) - 1;
-        let mut out = Vec::new();
-        for (run, &before) in self.runs[first..].iter().zip(&self.before[first..]) {
-            if before >= end {
-                break;
-            }
-            let from = run.start + survivors.start.saturating_sub(before);
-            let to = run.start + (end - before).min(run.end - run.start);
-            out.push(from..to);
-        }
-        out
-    }
-}
-
-/// What a read of some of a file's kept rows reads: the row groups holding
-/// them and the selection of those rows within those groups, built once
-/// and shared by every read of the same rows (see
-/// [`SuperfileReader::kept_record_batches`]).
-#[derive(Debug, Clone)]
-pub(crate) struct KeptRead {
-    row_groups: Vec<usize>,
-    selection: RowSelection,
-}
-
-impl KeptRows {
-    /// The read of kept rows `survivors` of the file `metadata` describes,
-    /// or `None` when there are none.
-    pub(crate) fn read(
-        &self,
-        metadata: &ParquetMetaData,
-        survivors: Range<u64>,
-    ) -> Option<KeptRead> {
-        KeptRead::of_runs(metadata, &self.file_runs(survivors))
-    }
-}
-
-impl KeptRead {
-    /// The read of file rows `rows`, ascending and distinct, of the file
-    /// `metadata` describes, or `None` when there are none.
-    pub(crate) fn of_rows(metadata: &ParquetMetaData, rows: &[u64]) -> Option<KeptRead> {
-        let mut runs: Vec<Range<u64>> = Vec::new();
-        for &row in rows {
-            match runs.last_mut() {
-                Some(run) if run.end == row => run.end += 1,
-                _ => runs.push(row..row + 1),
-            }
-        }
-        Self::of_runs(metadata, &runs)
-    }
-
-    /// The read of the file rows in `runs`, ascending and disjoint.
-    fn of_runs(metadata: &ParquetMetaData, runs: &[Range<u64>]) -> Option<KeptRead> {
-        let (first, last) = (runs.first()?.start, runs.last()?.end);
-        // The row groups holding rows `first..last`, and the file row the
-        // first of them starts at.
-        let mut row_groups = Vec::new();
-        let mut base = None;
-        let mut end = 0u64;
-        let mut start = 0u64;
-        for (index, group) in metadata.row_groups().iter().enumerate() {
-            let rows = u64::try_from(group.num_rows()).unwrap_or(0);
-            if start < last && start + rows > first {
-                row_groups.push(index);
-                base.get_or_insert(start);
-                end = start + rows;
-            }
-            start += rows;
-        }
-        let mut at = base.unwrap_or(0);
-        let mut selectors = Vec::with_capacity(2 * runs.len() + 1);
-        for run in runs {
-            if run.start > at {
-                selectors.push(RowSelector::skip(row_count(run.start - at)));
-            }
-            selectors.push(RowSelector::select(row_count(run.end - run.start)));
-            at = run.end;
-        }
-        if end > at {
-            selectors.push(RowSelector::skip(row_count(end - at)));
-        }
-        Some(KeptRead {
-            row_groups,
-            selection: RowSelection::from(selectors),
-        })
-    }
-}
-
-/// `rows` as the row count a [`RowSelector`] takes.
-fn row_count(rows: u64) -> usize {
-    usize::try_from(rows).unwrap_or(usize::MAX)
 }
 
 /// `parquet` with its Arrow schema resolved as the eager open resolves it
@@ -823,24 +594,6 @@ impl fmt::Debug for SuperfileReader {
             .field("bytes_len", &self.bytes.as_ref().map(|b| b.len()))
             .finish()
     }
-}
-
-/// What a table scan needs from a superfile's footer, beyond the footer itself. It depends only
-/// on the file, so one copy serves every statement that scans the file.
-#[derive(Debug, PartialEq)]
-pub(crate) struct ScanShape {
-    /// Rows in each row group.
-    pub(crate) row_counts: Arc<[u32]>,
-    /// The byte where the last row group ends, for a file that keeps a range index after its row
-    /// groups; `None` for any other file.
-    pub(crate) rows_end: Option<u64>,
-    /// Data pages of each column across the row groups, by name; empty without a page index.
-    pub(crate) pages: HashMap<String, u64>,
-    /// Bytes of each column before compression. A list or struct column is stored as several
-    /// parts; bytes are kept per part, in the file's order.
-    pub(crate) leaf_bytes: Arc<[u64]>,
-    /// The decoded size of the page-indexed footer this shape was read from.
-    pub(crate) footer_bytes: u64,
 }
 
 impl SuperfileReader {
@@ -1032,9 +785,6 @@ impl SuperfileReader {
             footer: ArcSwap::from_pointee(Footer::Lazy(parquet_meta)),
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
-            scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
-            scan_footer_heap_counted: AtomicBool::new(false),
             source: Some(source),
             schema,
             id_column,
@@ -1047,20 +797,10 @@ impl SuperfileReader {
             // one fetches the sidecar through `fetch_id_sidecar`.
             id_sidecar,
             id_sidecar_broken: AtomicBool::new(false),
-            id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
             resident_hole: None,
-            loads: LoadWatch::default(),
         })
-    }
-
-    /// Tell `hint` which ranges of the vector blob a query reads next. Only for
-    /// a reader whose bytes are a slice of the mapping `hint` advises.
-    pub(crate) fn set_range_hint(&mut self, hint: Arc<dyn RangeHint>) {
-        if let Some(vec) = self.vec.as_mut() {
-            vec.set_range_hint(hint);
-        }
     }
 
     /// Open with explicit options. `OpenOptions { verify_crc: false }`
@@ -1191,9 +931,6 @@ impl SuperfileReader {
             // Set by `parquet_metadata_with_page_index` on first use.
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
-            scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
-            scan_footer_heap_counted: AtomicBool::new(false),
             source: None,
             schema,
             id_column,
@@ -1203,96 +940,10 @@ impl SuperfileReader {
             vec,
             id_sidecar,
             id_sidecar_broken: AtomicBool::new(false),
-            id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
             resident_hole: None,
-            loads: LoadWatch::default(),
         })
-    }
-
-    /// The memory this reader holds beyond its file's bytes, as far as it is
-    /// counted: the parsed footer (with its page index once a scan loaded
-    /// it), the scan's own copy when it is a separate parse, and what reads
-    /// have loaded since open: the FTS doc-id map, norms and block tables,
-    /// the scored view's decode tables, the vector columns' parsed quantizer
-    /// and norms, and the range directory. Grows as reads load more, so a
-    /// holder that keeps the reader watches its loads ([`Self::watch_loads`])
-    /// and weighs it again as each lands.
-    ///
-    /// The Arrow schema counts too: each reader parses its own, field names
-    /// and the footer's key-value metadata included, so on a wide table it
-    /// rivals the parsed footer.
-    ///
-    /// A lazy reader also counts the buffers its sources keep: the open
-    /// batch (the file's tail, which carries the footer, and the vector and
-    /// FTS open ranges), and the headers and directories the vector and FTS
-    /// readers read as they opened, and the tables that find those ranges. A
-    /// byte or table several of them share counts once.
-    ///
-    /// The vector reader counts its columns' structures too: a multi-cell
-    /// blob opens one column per cell, so they grow with the file.
-    ///
-    /// Not counted: the vector columns' transposed codes, which hold their
-    /// own reservations against the connection's budget, and the fixed size
-    /// of this reader's own struct.
-    pub(crate) fn held_bytes(&self) -> usize {
-        let footer = self.footer.load();
-        let parquet = footer.parquet();
-        let scan = self
-            .scan_footer
-            .get()
-            .filter(|scan| !Arc::ptr_eq(*scan, parquet))
-            .map_or(0, |scan| scan.memory_size());
-        let scored = self
-            .scored_fts
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or(0, |(_, view)| view.view_held_bytes());
-        let (mut buffers, mut tables) = (Vec::new(), Vec::new());
-        if let Some(source) = &self.source {
-            source.held_buffers(&mut buffers);
-            source.held_tables(&mut tables);
-        }
-        if let Some(fts) = &self.fts {
-            fts.held_buffers(&mut buffers);
-            fts.held_tables(&mut tables);
-        }
-        if let Some(vec) = &self.vec {
-            vec.held_buffers(&mut buffers);
-            vec.held_tables(&mut tables);
-        }
-        parquet.memory_size()
-            + schema_heap_bytes(&self.schema)
-            + scan
-            + scored
-            + held_buffer_bytes(&mut buffers)
-            + held_table_bytes(&mut tables)
-            + self.fts.as_ref().map_or(0, FtsReader::held_bytes)
-            + self.vec.as_ref().map_or(0, VectorReader::held_bytes)
-            + self
-                .range_directory
-                .get()
-                .map_or(0, |directory| directory.held_bytes())
-    }
-
-    /// Call `listener` after each read that loads something this reader
-    /// keeps, with none of the reader's locks held, so it can weigh the
-    /// reader again ([`Self::held_bytes`]). The first listener set stays.
-    ///
-    /// Not reported: a scored view's decode tables, a kilobyte a column
-    /// derived as the view first scores, and loads made by the blocking
-    /// fallbacks that callers outside a query use. Those count from the
-    /// reader's next weighing.
-    pub(crate) fn watch_loads(&self, listener: LoadListener) {
-        self.loads.watch(&listener);
-        if let Some(fts) = &self.fts {
-            fts.watch_loads(&listener);
-        }
-        if let Some(vec) = &self.vec {
-            vec.watch_loads(&listener);
-        }
     }
 
     /// The file's footer metadata: the parse made at open, or the
@@ -1361,7 +1012,6 @@ impl SuperfileReader {
                     (None, None) => return Ok(()),
                 };
                 self.footer.store(Arc::new(current.over(indexed)?));
-                self.loads.loaded();
                 Ok::<_, ReadError>(())
             })
             .await?;
@@ -1388,42 +1038,7 @@ impl SuperfileReader {
             return Ok(Arc::clone(footer));
         }
         let derived = derive(indexed)?;
-        let kept = Arc::clone(self.scan_footer.get_or_init(|| Arc::clone(&derived)));
-        if Arc::ptr_eq(&kept, &derived) {
-            self.loads.loaded();
-        }
-        Ok(kept)
-    }
-
-    /// True for the first caller only: the one that should count what this reader keeps decoded
-    /// against a cache's budget. Later callers pay one load.
-    pub(crate) fn first_heap_count(&self) -> bool {
-        !self.heap_counted.load(Ordering::Acquire)
-            && !self.heap_counted.swap(true, Ordering::AcqRel)
-    }
-
-    /// [`Self::first_heap_count`] for the scan footer this reader keeps, which a later statement
-    /// may derive after the first one counted the parsed footer.
-    pub(crate) fn first_scan_footer_heap_count(&self) -> bool {
-        !self.scan_footer_heap_counted.load(Ordering::Acquire)
-            && !self.scan_footer_heap_counted.swap(true, Ordering::AcqRel)
-    }
-
-    /// Whether `footer` is a scan footer this reader keeps apart from its parsed one.
-    pub(crate) fn keeps_scan_footer(&self, footer: &Arc<ParquetMetaData>) -> bool {
-        !Arc::ptr_eq(self.footer.load().parquet(), footer)
-    }
-
-    /// This file's scan shape: `build` on the first call, the same one on every later call. A
-    /// table builds a provider per statement, so without this each statement walked every footer.
-    /// Concurrent first callers may each build one; the first stored is kept, as in
-    /// [`Self::scan_footer`], so no caller waits on another's walk.
-    pub(crate) fn scan_shape(&self, build: impl FnOnce() -> ScanShape) -> Arc<ScanShape> {
-        if let Some(shape) = self.scan_shape.get() {
-            return Arc::clone(shape);
-        }
-        let built = Arc::new(build());
-        Arc::clone(self.scan_shape.get_or_init(|| built))
+        Ok(Arc::clone(self.scan_footer.get_or_init(|| derived)))
     }
 
     /// The Arrow metadata the synchronous decodes read through, or
@@ -1450,73 +1065,38 @@ impl SuperfileReader {
         self.n_docs
     }
 
-    /// The name this file's FTS blob knows the column `id` by, for a caller
-    /// holding the table's current `name`, or `None` when the file holds none
-    /// of the column, so none of its rows can match. The file's stored
-    /// columns count too, so one stored but not indexed keeps its label.
-    /// See [`file_label`].
-    pub(crate) fn fts_label<'a>(&'a self, id: Option<FieldId>, name: &'a str) -> Option<&'a str> {
-        let indexed = self
+    /// FTS column names in declaration order, or empty.
+    /// The name this file knows the column `id` by, for a caller holding
+    /// the table's current name for it. A file written before a rename
+    /// carries the old label in its FTS and vector blobs, which key their
+    /// columns by name; the id is what identifies the column across both.
+    /// Falls back to `name` for a file written before ids, whose labels
+    /// were the table's at the time.
+    pub(crate) fn column_alias<'a>(&'a self, id: Option<FieldId>, name: &'a str) -> &'a str {
+        let Some(id) = id else {
+            return name;
+        };
+        let fts = self
             .fts()
             .into_iter()
             .flat_map(|fts| fts.fts_columns_config())
-            .map(|c| (c.name.as_str(), c.field_id));
-        let stored = self
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| (f.name().as_str(), field_id_of(f)));
-        file_label(indexed.chain(stored), id, name)
+            .find(|c| c.field_id == Some(id))
+            .map(|c| c.name.as_str());
+        fts.or_else(|| {
+            self.vec()
+                .into_iter()
+                .flat_map(|vec| vec.vector_columns_config())
+                .find(|c| c.field_id == Some(id))
+                .map(|c| c.name.as_str())
+        })
+        .unwrap_or(name)
     }
 
-    /// [`Self::fts_label`] for a caller that only reads files the manifest
-    /// says hold the column, where a file holding none of it is an error.
-    pub(crate) fn fts_column<'a>(
-        &'a self,
-        id: Option<FieldId>,
-        name: &'a str,
-    ) -> Result<&'a str, FtsError> {
-        self.fts_label(id, name)
-            .ok_or_else(|| FtsError::UnknownColumn(name.to_owned()))
-    }
-
-    /// [`Self::fts_label`] for the vector blob.
-    pub(crate) fn vector_label<'a>(
-        &'a self,
-        id: Option<FieldId>,
-        name: &'a str,
-    ) -> Option<&'a str> {
-        let labels = self
-            .vec()
-            .into_iter()
-            .flat_map(|vec| vec.vector_columns_config())
-            .map(|c| (c.name.as_str(), c.field_id));
-        file_label(labels, id, name)
-    }
-
-    /// [`Self::fts_column`] for the vector blob.
-    pub(crate) fn vector_column<'a>(
-        &'a self,
-        id: Option<FieldId>,
-        name: &'a str,
-    ) -> Result<&'a str, VectorError> {
-        self.vector_label(id, name)
-            .ok_or_else(|| VectorError::UnknownColumn(name.to_owned()))
-    }
-
-    /// FTS column names in declaration order, or empty.
     pub fn fts_columns(&self) -> Vec<&str> {
         match &self.fts {
             Some(r) => r.fts_columns().collect(),
             None => Vec::new(),
         }
-    }
-
-    /// This reader with its text index's kept doc-id map charged to `budget`, for a test of one.
-    #[cfg(test)]
-    pub(crate) fn with_fts_heap_budget(mut self, budget: &'static HeapBudget) -> Self {
-        self.fts = self.fts.map(|fts| fts.with_heap_budget(budget));
-        self
     }
 
     /// Underlying FTS reader. `None` if this superfile has no FTS index.
@@ -1704,16 +1284,6 @@ impl SuperfileReader {
         &self,
         deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
     ) -> Result<ParquetRecordBatchReader, ReadError> {
-        self.record_batches_of(deleted_docs_bitmap, None)
-    }
-
-    /// [`Self::record_batches`], `batch_rows` rows to a batch, or the
-    /// Parquet reader's default when `None`.
-    pub(crate) fn record_batches_of(
-        &self,
-        deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
-        batch_rows: Option<usize>,
-    ) -> Result<ParquetRecordBatchReader, ReadError> {
         let bytes = self
             .bytes
             .as_ref()
@@ -1728,9 +1298,6 @@ impl SuperfileReader {
 
         let mut builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(bytes.clone(), arrow_meta);
-        if let Some(rows) = batch_rows {
-            builder = builder.with_batch_size(rows.max(1));
-        }
         if let Some(plan) = plan {
             let row_groups = plan.row_group_indexes();
             let selection = plan
@@ -1743,58 +1310,6 @@ impl SuperfileReader {
             }
         }
         builder
-            .build()
-            .map_err(|e| ReadError::Columnar(e.to_string()))
-    }
-
-    /// This reader's Arrow metadata for the synchronous decodes, with the
-    /// offset index they skip whole pages through when `offset_index`: the
-    /// resident footer when it carries what is asked, else one parsed for
-    /// the caller out of the resident bytes and not kept, so a reader
-    /// shared with queries is left as it is. Only the offset index is
-    /// parsed: a row selection skips by page locations, and a wide file's
-    /// column index, every page's bounds, is far larger.
-    pub(crate) fn arrow_metadata(
-        &self,
-        offset_index: bool,
-    ) -> Result<ArrowReaderMetadata, ReadError> {
-        // A loaded page index stays loaded, so the footer read after this
-        // check carries it too.
-        if !offset_index || self.loaded_parquet_metadata_with_page_index().is_some() {
-            return self.resident_arrow_metadata();
-        }
-        let resident = self.resident_arrow_metadata()?;
-        let bytes = self
-            .bytes
-            .as_ref()
-            .ok_or(ReadError::LazyReaderUnsupported)?;
-        resolve_arrow(offset_index_from_bytes(resident.metadata(), bytes)?)
-    }
-
-    /// The rows `read` names (see [`KeptRows::read`]), the top-level columns
-    /// `columns` of them in file order, `batch_rows` rows to a batch,
-    /// decoded through `metadata` ([`Self::arrow_metadata`]). Only the row
-    /// groups holding them are read, and within those a footer with the
-    /// offset index skips the pages before and after them.
-    pub(crate) fn kept_record_batches(
-        &self,
-        metadata: &ArrowReaderMetadata,
-        read: &KeptRead,
-        columns: &[usize],
-        batch_rows: usize,
-    ) -> Result<ParquetRecordBatchReader, ReadError> {
-        let bytes = self
-            .bytes
-            .as_ref()
-            .ok_or(ReadError::LazyReaderUnsupported)?;
-        ParquetRecordBatchReaderBuilder::new_with_metadata(bytes.clone(), metadata.clone())
-            .with_row_groups(read.row_groups.clone())
-            .with_row_selection(read.selection.clone())
-            .with_projection(ProjectionMask::roots(
-                metadata.parquet_schema(),
-                columns.iter().copied(),
-            ))
-            .with_batch_size(batch_rows.max(1))
             .build()
             .map_err(|e| ReadError::Columnar(e.to_string()))
     }
@@ -1858,47 +1373,6 @@ impl SuperfileReader {
             && covers_row_share(local_doc_ids, self.n_docs)
     }
 
-    /// The lowest and highest `_id` each block of [`ids::BLOCK_DOCS`] rows
-    /// can hold, from the packed stable-id sidecar's block headers, and the
-    /// blocks ordered by them ([`IdBlocks`]): the order a read sorted on
-    /// `_id` takes the rows in. Read on the first call, from the resident
-    /// bytes or one fetch of the sidecar, and kept. `None` when the
-    /// superfile has no packed sidecar, the sidecar was found broken, or the
-    /// read fails; the caller then reads in another order. A header that
-    /// does not parse marks the sidecar broken, as a block that does not
-    /// decode does.
-    pub(crate) async fn id_blocks(&self) -> Option<Arc<IdBlocks>> {
-        let loc = self.id_sidecar?;
-        if !loc.packed || self.id_sidecar_broken.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.id_blocks
-            .get_or_try_init(|| async {
-                let sidecar = match self.resident_id_sidecar() {
-                    Some(sidecar) => sidecar,
-                    None => self.fetch_id_sidecar().await?.ok_or_else(|| {
-                        ReadError::MalformedKv("the stable-id sidecar is gone".into())
-                    })?,
-                };
-                let bounds =
-                    PackedIds::open(&sidecar.bytes, self.n_docs as usize).and_then(|packed| {
-                        packed.block_bounds().ok_or_else(|| {
-                            "a block header of the stable-id sidecar is malformed".to_owned()
-                        })
-                    });
-                match bounds {
-                    Ok(bounds) => Ok(Arc::new(IdBlocks::new(bounds))),
-                    Err(what) => {
-                        self.mark_id_sidecar_broken();
-                        Err(ReadError::MalformedKv(what))
-                    }
-                }
-            })
-            .await
-            .ok()
-            .cloned()
-    }
-
     /// Record that this superfile's sidecar does not decode, so later reads
     /// take `_id` from another source without fetching it again.
     pub(crate) fn mark_id_sidecar_broken(&self) {
@@ -1911,36 +1385,21 @@ impl SuperfileReader {
     }
 
     /// The range index's directory and the column's id in it, when the
-    /// superfile range-indexes the column with table id `field` with keys
-    /// that mean what keys of `data_type`, the column's type now, do. The
-    /// column is found by its id, not its name, so a file written before a
-    /// rename still serves it, and one written before the name was dropped
-    /// and reused does not. `None` otherwise — no region, the column not in
-    /// it, or keyed another way (a file written before the column's type
-    /// changed, e.g. days before a change to nanoseconds) — and the caller
-    /// scans the column. The directory is fetched once per reader.
+    /// superfile range-indexes the column with table id `field` with keys of
+    /// `kind`. The column is found by its id, not its name, so a file written
+    /// before a rename still serves it, and one written before the name was
+    /// dropped and reused does not. `None` otherwise — no region, the column
+    /// not in it, or keyed another way (a file written before the column's
+    /// type changed) — and the caller scans the column. The directory is
+    /// fetched once per reader.
     async fn range_column(
         &self,
         field: FieldId,
-        data_type: &DataType,
+        kind: KeyKind,
     ) -> Result<Option<(Arc<RangeDirectory>, u32)>, ReadError> {
         let Some(loc) = self.range_region else {
             return Ok(None);
         };
-        let Some(kind) = KeyKind::of(data_type) else {
-            return Ok(None);
-        };
-        // The type this file wrote the column with, which its keys follow.
-        let written_with = self
-            .schema()
-            .fields()
-            .iter()
-            .find(|f| field_id_of(f) == Some(field))
-            .map(|f| f.data_type());
-        if !written_with.is_some_and(|t| same_keys(t, data_type)) {
-            return Ok(None);
-        }
-        let loading = !self.range_directory.initialized();
         let directory = self
             .range_directory
             .get_or_try_init(|| async {
@@ -1952,75 +1411,8 @@ impl SuperfileReader {
                     .map_err(ReadError::Malformed)
             })
             .await?;
-        if loading {
-            self.loads.loaded();
-        }
         let indexed = directory.column(field.0).is_some_and(|c| c.kind() == kind);
         Ok(indexed.then(|| (Arc::clone(directory), field.0)))
-    }
-
-    /// Whether every row of this superfile holds a key of the column `field`
-    /// in `lo..=hi`, judged from the footer's row-group statistics, which the
-    /// open already parsed: no row group holds a NULL there, and each one's
-    /// lowest and highest values lie in the interval. Then the interval's
-    /// rows are all the file's rows, with nothing read. Only a column keyed
-    /// by its signed value (integers, dates, timestamps) is judged, whose
-    /// statistics compare as its keys do; `false` for any other, and whenever
-    /// a row group's statistics are missing or carry no null count.
-    fn range_holds_every_row(
-        &self,
-        field: FieldId,
-        data_type: &DataType,
-        lo: u64,
-        hi: u64,
-    ) -> bool {
-        if KeyKind::of(data_type) != Some(KeyKind::Signed) {
-            return false;
-        }
-        let Some(written) = self
-            .schema()
-            .fields()
-            .iter()
-            .find(|f| field_id_of(f) == Some(field))
-        else {
-            return false;
-        };
-        if !same_keys(written.data_type(), data_type) {
-            return false;
-        }
-        let parquet = self.parquet_metadata();
-        let Some(leaf) = parquet
-            .file_metadata()
-            .schema_descr()
-            .columns()
-            .iter()
-            .position(|c| c.path().parts() == [written.name().as_str()])
-        else {
-            return false;
-        };
-        let groups = parquet.row_groups();
-        !groups.is_empty()
-            && groups.iter().all(|group| {
-                let bounds = match group.column(leaf).statistics() {
-                    Some(Statistics::Int32(s)) if s.null_count_opt() == Some(0) => s
-                        .min_opt()
-                        .zip(s.max_opt())
-                        .map(|(min, max)| (i64::from(*min), i64::from(*max))),
-                    Some(Statistics::Int64(s)) if s.null_count_opt() == Some(0) => {
-                        s.min_opt().zip(s.max_opt()).map(|(min, max)| (*min, *max))
-                    }
-                    _ => None,
-                };
-                bounds.is_some_and(|(min, max)| lo <= signed_key(min) && signed_key(max) <= hi)
-            })
-    }
-
-    /// Every row of this superfile.
-    pub(crate) fn every_row(&self) -> RoaringBitmap {
-        let n = u32::try_from(self.n_docs()).unwrap_or(u32::MAX);
-        let mut rows = RoaringBitmap::new();
-        rows.insert_range(0..n);
-        rows
     }
 
     /// Bytes `span` (relative to the region's start) of the range index
@@ -2052,18 +1444,15 @@ impl SuperfileReader {
 
     /// An estimate of the rows whose key lies in `lo..=hi`, from the range
     /// index's directory alone (see `RangeColumn::estimate`); `None` when
-    /// the superfile does not range-index the column with keys of `data_type`.
+    /// the superfile does not range-index the column with keys of `kind`.
     pub(crate) async fn range_estimate(
         &self,
         field: FieldId,
-        data_type: &DataType,
+        kind: KeyKind,
         lo: u64,
         hi: u64,
     ) -> Result<Option<u64>, ReadError> {
-        if self.range_holds_every_row(field, data_type, lo, hi) {
-            return Ok(Some(self.n_docs()));
-        }
-        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
+        let Some((directory, field_id)) = self.range_column(field, kind).await? else {
             return Ok(None);
         };
         Ok(directory.column(field_id).map(|c| c.estimate(lo, hi)))
@@ -2072,19 +1461,16 @@ impl SuperfileReader {
     /// The rows whose key lies in `lo..=hi`, read from the range
     /// index: one read of the blocks the range reaches, decoded on `pool`.
     /// `None` when the superfile does not range-index the column with keys of
-    /// `data_type`; the caller scans the column.
+    /// `kind`; the caller scans the column.
     pub(crate) async fn range_rows(
         &self,
         field: FieldId,
-        data_type: &DataType,
+        kind: KeyKind,
         lo: u64,
         hi: u64,
         pool: Option<&ThreadPool>,
     ) -> Result<Option<RoaringBitmap>, ReadError> {
-        if self.range_holds_every_row(field, data_type, lo, hi) {
-            return Ok(Some(self.every_row()));
-        }
-        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
+        let Some((directory, field_id)) = self.range_column(field, kind).await? else {
             return Ok(None);
         };
         let Some(loc) = self.range_region else {
@@ -2114,30 +1500,25 @@ impl SuperfileReader {
 
     /// The `k` rows whose keys lie lowest (or, with `descending`,
     /// highest) in `lo..=hi`, as `(key, row)`, leaving out the rows of
-    /// `skip` (deleted ones, or those outside a selection): what an
-    /// `ORDER BY column LIMIT k` over a range keeps of this superfile. Of the
-    /// rows holding the `k`-th key, the ones the index stores first are kept,
-    /// whichever the direction: with its ties in `_id` order
-    /// ([`RangeEnds::ties_in_id_order`]) the `k` are the first by the key and
-    /// then `_id` ascending. Fewer than `k` when the interval holds fewer.
-    /// `None` when the superfile does not range-index the column with keys
-    /// of `data_type`.
-    ///
-    /// The interval's blocks are read from its near end, a run of them at a
-    /// time, each run one read: the first sized for `k` rows at the share of
-    /// rows `skip` leaves, each later one twice the last. So the read is a
-    /// block or two when few rows are skipped, however wide the interval, and
-    /// a sparse selection takes a few reads rather than one per block.
+    /// `skip` (deleted ones): what an `ORDER BY column LIMIT k` over a range
+    /// keeps of this superfile. Of the rows holding the `k`-th key, the ones
+    /// the index stores first are kept, whichever the direction: with its
+    /// ties in `_id` order ([`RangeEnds::ties_in_id_order`]) the `k` are the
+    /// first by the key and then `_id` ascending. The interval's blocks
+    /// are read from its near end, one at a time, until `k` rows are found,
+    /// so the read is a block or two however wide the interval. Fewer than
+    /// `k` when the interval holds fewer. `None` when the superfile does
+    /// not range-index the column with keys of `kind`.
     pub(crate) async fn range_ends(
         &self,
         field: FieldId,
-        data_type: &DataType,
+        kind: KeyKind,
         (lo, hi): (u64, u64),
         k: usize,
         descending: bool,
         skip: &RoaringBitmap,
     ) -> Result<Option<RangeEnds>, ReadError> {
-        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
+        let Some((directory, field_id)) = self.range_column(field, kind).await? else {
             return Ok(None);
         };
         let Some(loc) = self.range_region else {
@@ -2147,70 +1528,36 @@ impl SuperfileReader {
             return Ok(None);
         };
         // Never more than the column holds: `k` sizes the buffer below, and a
-        // caller's `k` can be any size. Nor more than the rows `skip` leaves,
-        // so a walk that has found every one of them stops there rather than
-        // reading on to the interval's far end.
-        let skipped =
-            u32::try_from(self.n_docs()).map_or(skip.len(), |rows| skip.range_cardinality(..rows));
-        let k = k
-            .min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX))
-            .min(usize::try_from(self.n_docs().saturating_sub(skipped)).unwrap_or(usize::MAX));
-        let blocks = indexed.blocks_in(lo, hi);
+        // caller's `k` can be any size.
+        let k = k.min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX));
+        let blocks: Vec<usize> = match descending {
+            false => indexed.blocks_in(lo, hi).collect(),
+            true => indexed.blocks_in(lo, hi).rev().collect(),
+        };
         let mut out = Vec::with_capacity(k);
-        // Each block a descending walk read, by index, for the tie re-read
-        // below; an ascending walk keeps none, so each run's read is freed
-        // once its blocks are decoded.
-        let mut read: HashMap<usize, Bytes> = HashMap::new();
-        let mut run = first_run_blocks(k, self.n_docs(), skip.len());
-        // The blocks not yet read: taken from the near end of `blocks`.
-        let mut left = blocks.clone();
-        while out.len() < k && !left.is_empty() {
-            let take = run.min(left.len());
-            let batch = match descending {
-                false => left.start..left.start + take,
-                true => left.end - take..left.end,
-            };
-            left = match descending {
-                false => batch.end..left.end,
-                true => left.start..batch.start,
-            };
-            run = run.saturating_mul(2);
-            let span = indexed.span_of(batch.clone());
-            let bytes = self
-                .range_region_bytes(loc, span.clone(), "range index blocks")
-                .await?;
-            let ordered: Vec<usize> = match descending {
-                false => batch.collect(),
-                true => batch.rev().collect(),
-            };
-            for b in ordered {
-                let at = indexed.block_span(b);
-                let block =
-                    bytes.slice((at.start - span.start) as usize..(at.end - span.start) as usize);
-                if descending {
-                    read.insert(b, block.clone());
-                }
-                if out.len() >= k {
-                    continue;
-                }
-                let mut pairs = indexed
-                    .pairs_in_block(b, &block, lo, hi)
-                    .map_err(ReadError::Malformed)?;
-                if descending {
-                    pairs.reverse();
-                }
-                out.extend(
-                    pairs
-                        .into_iter()
-                        .filter(|(_, row)| !skip.contains(*row))
-                        .take(k - out.len()),
-                );
+        for b in blocks {
+            if out.len() >= k {
+                break;
             }
+            let bytes = self
+                .range_region_bytes(loc, indexed.block_span(b), "range index block")
+                .await?;
+            let mut pairs = indexed
+                .pairs_in_block(b, &bytes, lo, hi)
+                .map_err(ReadError::Malformed)?;
+            if descending {
+                pairs.reverse();
+            }
+            out.extend(
+                pairs
+                    .into_iter()
+                    .filter(|(_, row)| !skip.contains(*row))
+                    .take(k - out.len()),
+            );
         }
         // A descending walk meets a key's rows last first, so the rows it
         // kept of the `k`-th key are the ones the index stores last. Keep the
-        // first instead: read forward from the key's first block, unless a
-        // run above read it already.
+        // first instead: read forward from the key's first block.
         if descending && k > 0 && out.len() == k {
             let cut = out[k - 1].0;
             out.retain(|(key, _)| *key != cut);
@@ -2218,13 +1565,9 @@ impl SuperfileReader {
                 if out.len() == k {
                     break;
                 }
-                let bytes = match read.get(&b) {
-                    Some(bytes) => bytes.clone(),
-                    None => {
-                        self.range_region_bytes(loc, indexed.block_span(b), "range index block")
-                            .await?
-                    }
-                };
+                let bytes = self
+                    .range_region_bytes(loc, indexed.block_span(b), "range index block")
+                    .await?;
                 let pairs = indexed
                     .pairs_in_block(b, &bytes, cut, cut)
                     .map_err(ReadError::Malformed)?;
@@ -2245,18 +1588,15 @@ impl SuperfileReader {
     /// How many rows' keys lie in `lo..=hi`, from the range index:
     /// the blocks wholly inside the range count from the directory, and only
     /// the blocks it cuts — at most two — are read. `None` when the
-    /// superfile does not range-index the column with keys of `data_type`.
+    /// superfile does not range-index the column with keys of `kind`.
     pub(crate) async fn range_count(
         &self,
         field: FieldId,
-        data_type: &DataType,
+        kind: KeyKind,
         lo: u64,
         hi: u64,
     ) -> Result<Option<u64>, ReadError> {
-        if self.range_holds_every_row(field, data_type, lo, hi) {
-            return Ok(Some(self.n_docs()));
-        }
-        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
+        let Some((directory, field_id)) = self.range_column(field, kind).await? else {
             return Ok(None);
         };
         let Some(loc) = self.range_region else {
@@ -2283,52 +1623,6 @@ impl SuperfileReader {
             .collect();
         indexed
             .count(lo, hi, &boundary)
-            .map(Some)
-            .map_err(ReadError::Malformed)
-    }
-
-    /// [`Self::range_count`] of each of `ranges` (`lo..=hi` pairs) over one
-    /// column, with each block the ranges cut read once: a histogram's
-    /// buckets share their boundaries, and one pass over this superfile
-    /// counts them all. `None` when the superfile does not range-index the
-    /// column with keys of `data_type`.
-    pub(crate) async fn range_counts(
-        &self,
-        field: FieldId,
-        data_type: &DataType,
-        ranges: &[(u64, u64)],
-    ) -> Result<Option<Vec<u64>>, ReadError> {
-        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
-            return Ok(None);
-        };
-        let Some(loc) = self.range_region else {
-            return Ok(None);
-        };
-        let Some(indexed) = directory.column(field_id) else {
-            return Ok(None);
-        };
-        let mut wanted: Vec<usize> = ranges
-            .iter()
-            .flat_map(|&(lo, hi)| indexed.boundary_blocks(lo, hi))
-            .collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let fetched = try_join_all(wanted.into_iter().map(|b| {
-            let span = indexed.block_span(b);
-            async move {
-                let bytes = self
-                    .range_region_bytes(loc, span, "range index boundary block")
-                    .await?;
-                Ok::<_, ReadError>((b, bytes))
-            }
-        }))
-        .await?;
-        let boundary: Vec<(usize, &[u8])> = fetched
-            .iter()
-            .map(|(b, bytes)| (*b, bytes.as_ref()))
-            .collect();
-        indexed
-            .counts(ranges, &boundary)
             .map(Some)
             .map_err(ReadError::Malformed)
     }
@@ -2990,12 +2284,6 @@ impl SuperfileReader {
         // tokens' polarity from the default operator. The parsed
         // tokens borrow `query`, so nothing is copied here.
         let clauses = tok.parse(query).into_clauses(mode);
-        if !clauses.must_fuzzies.is_empty()
-            || !clauses.should_fuzzies.is_empty()
-            || !clauses.negative_fuzzies.is_empty()
-        {
-            return Err(ReadError::Fts(Box::new(FtsError::FuzzyNeedsTable)));
-        }
         let musts: Vec<&str> = clauses.musts.iter().map(|t| &**t).collect();
         let shoulds: Vec<&str> = clauses.shoulds.iter().map(|t| &**t).collect();
         let negatives: Vec<&str> = clauses.negatives.iter().map(|t| &**t).collect();
@@ -3100,66 +2388,12 @@ impl SuperfileReader {
         tokens: &[&str],
         mode: BoolMode,
         prefetched: Option<&FetchedTermMemo>,
-        dict: &QueryDict,
     ) -> Result<(Vec<RowId>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .token_match_prefetched(column, tokens, mode, prefetched, dict)
-            .await?)
-    }
-
-    /// [`Self::token_match_prefetched`] in blob ids, ascending, without reading the doc-id map.
-    pub(crate) async fn token_match_prefetched_in_blob_ids(
-        &self,
-        column: &str,
-        tokens: &[&str],
-        mode: BoolMode,
-        prefetched: Option<&FetchedTermMemo>,
-        dict: &QueryDict,
-    ) -> Result<(Vec<FtsDocId>, MatchWork), ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts
-            .token_match_prefetched_in_blob_ids(column, tokens, mode, prefetched, dict)
-            .await?)
-    }
-
-    /// `set` as rows. A blob-id set goes through this superfile's doc-id map; a blob stored in
-    /// row order has no map to read.
-    pub(crate) async fn admitted_rows(
-        &self,
-        set: &Admitted,
-    ) -> Result<Arc<RoaringBitmap>, ReadError> {
-        match set {
-            Admitted::Rows(rows) => Ok(Arc::clone(rows)),
-            Admitted::BlobIds(ids) => {
-                let fts = self
-                    .fts()
-                    .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-                let rows = fts
-                    .ids_to_rows_async(ids.iter().map(FtsDocId::new).collect())
-                    .await?;
-                Ok(Arc::new(row_bitmap(&rows)))
-            }
-        }
-    }
-
-    /// [`FtsReader::exact_match_candidates`] on this superfile's index.
-    pub(crate) async fn exact_match_candidates(
-        &self,
-        column: &str,
-        tokens: &[&str],
-        prefetched: Option<&FetchedTermMemo>,
-        dict: &QueryDict,
-    ) -> Result<(Vec<RowId>, MatchWork), ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts
-            .exact_match_candidates(column, tokens, prefetched, dict)
+            .token_match_prefetched(column, tokens, mode, prefetched)
             .await?)
     }
 
@@ -3179,43 +2413,18 @@ impl SuperfileReader {
     }
 
     /// One doc-id slice of an `Or` match against cursors
-    /// [`Self::match_cursor_set`] built, in blob ids. Delegates to
-    /// [`FtsReader::token_match_range_in_blob_ids`].
-    pub(crate) fn token_match_range_in_blob_ids(
+    /// [`Self::match_cursor_set`] built. Delegates to
+    /// [`FtsReader::token_match_range_prebuilt`].
+    pub(crate) fn token_match_range_prebuilt(
         &self,
         set: &OrCursorSet,
         start: u32,
         end: u32,
-    ) -> Result<(Vec<FtsDocId>, MatchWork), ReadError> {
+    ) -> Result<(Vec<RowId>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.token_match_range_in_blob_ids(set, start, end)?)
-    }
-
-    /// Unranked blob ids of this superfile's FTS index as ascending rows through the held doc-id
-    /// map; `None` while none is held. Delegates to [`FtsReader::held_ids_to_rows`].
-    pub(crate) fn held_ids_to_rows(
-        &self,
-        ids: &[FtsDocId],
-    ) -> Result<Option<Vec<RowId>>, ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.held_ids_to_rows(ids)?)
-    }
-
-    /// Unranked blob ids as ascending rows through the doc-id map's pages, keeping nothing.
-    /// Delegates to [`FtsReader::ids_to_rows_in_pages`].
-    pub(crate) async fn ids_to_rows_in_pages(
-        &self,
-        ids: Vec<FtsDocId>,
-        set: &OrCursorSet,
-    ) -> Result<Vec<RowId>, ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.ids_to_rows_in_pages(ids, set).await?)
+        Ok(fts.token_match_range_prebuilt(set, start, end)?)
     }
 
     /// Widen the tokens of one `LIKE` leaf to the indexed terms of
@@ -3231,21 +2440,12 @@ impl SuperfileReader {
         max_terms: usize,
         allow_full_walk: bool,
         pool: Option<&ThreadPool>,
-        dict: &QueryDict,
     ) -> Result<(Vec<Option<Vec<String>>>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .expand_terms(
-                column,
-                patterns,
-                fold,
-                max_terms,
-                allow_full_walk,
-                pool,
-                dict,
-            )
+            .expand_terms(column, patterns, fold, max_terms, allow_full_walk, pool)
             .await?)
     }
 
@@ -3265,76 +2465,6 @@ impl SuperfileReader {
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts.contains_rows(column, needles, pool, budget).await?)
-    }
-
-    /// For each of `patterns`, the rows of `column` holding a term the word
-    /// pattern matches, decided from the dictionary and postings in one walk but
-    /// for the rows it marks doubtful. Delegates to [`FtsReader::word_rows`].
-    pub(crate) async fn word_rows(
-        &self,
-        column: &str,
-        patterns: &[&WordPattern],
-        pool: Option<&ThreadPool>,
-        budget: Option<&Arc<ConnectionMemoryBudget>>,
-    ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.word_rows(column, patterns, pool, budget).await?)
-    }
-
-    /// For each of `fuzzy`, the rows of `column` holding a term with a word within its edits of
-    /// its target, decided from the dictionary and postings in one walk but for the rows it marks
-    /// doubtful. Delegates to [`FtsReader::fuzzy_rows`].
-    pub(crate) async fn fuzzy_rows(
-        &self,
-        column: &str,
-        fuzzy: &[&FuzzyWord],
-        pool: Option<&ThreadPool>,
-        budget: Option<&Arc<ConnectionMemoryBudget>>,
-    ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.fuzzy_rows(column, fuzzy, pool, budget).await?)
-    }
-
-    /// For each of `terms`, the rows of `column` that hold the term as one
-    /// of their tokens under `analyzer`, from the postings alone: every row
-    /// proven, none doubtful. Delegates to [`FtsReader::term_rows`].
-    pub(crate) async fn term_rows(
-        &self,
-        column: &str,
-        analyzer: &'static str,
-        terms: &[&str],
-        prefetched: Option<&FetchedTermMemo>,
-        dict: &QueryDict,
-    ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts
-            .term_rows(column, analyzer, terms, prefetched, dict)
-            .await?)
-    }
-
-    /// See [`FtsReader::text_rows`].
-    pub(crate) async fn text_rows(
-        &self,
-        column: &str,
-        analyzer: &'static str,
-        words: &[&str],
-        phrases: &[Phrase<String>],
-        mode: BoolMode,
-        prefetched: Option<&FetchedTermMemo>,
-        pool: Option<&ThreadPool>,
-    ) -> Result<(ContainsRows, MatchWork), ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts
-            .text_rows(column, analyzer, words, phrases, mode, prefetched, pool)
-            .await?)
     }
 
     /// Unranked token-match **count**: the number of `local_doc_id`s
@@ -3382,26 +2512,10 @@ impl SuperfileReader {
         phrases: &[Phrase<String>],
         mode: BoolMode,
     ) -> Result<(Vec<RowId>, MatchWork), ReadError> {
-        self.atoms_match_ids_prefetched(column, terms, phrases, mode, None)
-            .await
-    }
-
-    /// [`Self::atoms_match_ids`] with a memo of located postings: a term or
-    /// phrase member the memo holds is not looked up in the dictionary.
-    pub(crate) async fn atoms_match_ids_prefetched(
-        &self,
-        column: &str,
-        terms: &[&str],
-        phrases: &[Phrase<String>],
-        mode: BoolMode,
-        prefetched: Option<&FetchedTermMemo>,
-    ) -> Result<(Vec<RowId>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts
-            .atoms_match_ids_prefetched(column, terms, phrases, mode, prefetched, None)
-            .await?)
+        Ok(fts.atoms_match_ids(column, terms, phrases, mode).await?)
     }
 
     /// Phrase-aware unranked match **count** — the phrase sibling of
@@ -3418,44 +2532,11 @@ impl SuperfileReader {
         neg_terms: &[&str],
         neg_phrases: &[Phrase<String>],
     ) -> Result<(u64, MatchWork), ReadError> {
-        self.atoms_match_count_prefetched(
-            column,
-            terms,
-            phrases,
-            mode,
-            neg_terms,
-            neg_phrases,
-            None,
-        )
-        .await
-    }
-
-    /// [`Self::atoms_match_count`] with a memo of located postings: a term or
-    /// phrase member the memo holds is not looked up in the dictionary.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn atoms_match_count_prefetched(
-        &self,
-        column: &str,
-        terms: &[&str],
-        phrases: &[Phrase<String>],
-        mode: BoolMode,
-        neg_terms: &[&str],
-        neg_phrases: &[Phrase<String>],
-        prefetched: Option<&FetchedTermMemo>,
-    ) -> Result<(u64, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .atoms_match_count_prefetched(
-                column,
-                terms,
-                phrases,
-                mode,
-                neg_terms,
-                neg_phrases,
-                prefetched,
-            )
+            .atoms_match_count(column, terms, phrases, mode, neg_terms, neg_phrases)
             .await?)
     }
 
@@ -3511,19 +2592,6 @@ impl SuperfileReader {
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts.term_dfs(column, tokens).await?)
-    }
-
-    /// [`Self::term_dfs`] with the dictionary read through `dict`, which may already hold it.
-    pub(crate) async fn term_dfs_with_dict(
-        &self,
-        column: &str,
-        tokens: &[&str],
-        dict: &QueryDict,
-    ) -> Result<(Vec<u64>, MatchWork), ReadError> {
-        let fts = self
-            .fts()
-            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.term_dfs_with_dict(column, tokens, dict).await?)
     }
 
     /// Open-wave fetch of `terms`' dictionary slots + postings ranges
@@ -3708,15 +2776,7 @@ impl SuperfileReader {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        // A poisoned memo is read through: it holds one pair, replaced
-        // whole, so a panic while it was held leaves it a valid pair, and
-        // failing every later search on this reader would be worse.
-        if let Some((cached, view)) = self
-            .scored_fts
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            && scoring.norms.is_none()
+        if let Some((cached, view)) = self.scored_fts.read().expect("scored fts memo").as_ref()
             && cached.matches(scoring)
         {
             return Ok(ScoredFts::Derived(Arc::clone(view)));
@@ -3725,18 +2785,11 @@ impl SuperfileReader {
             return Ok(ScoredFts::Baked(fts));
         };
         let view = Arc::new(view);
-        if scoring.norms.is_some() {
-            return Ok(ScoredFts::Derived(view));
-        }
         // Last writer wins. Two queries racing here derive the same view
         // from the same inputs — `with_scoring` is deterministic — so which
         // one lands is immaterial.
-        *self
-            .scored_fts
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) =
+        *self.scored_fts.write().expect("scored fts memo") =
             Some((ScoringKey::of(scoring), Arc::clone(&view)));
-        self.loads.loaded();
         Ok(ScoredFts::Derived(view))
     }
 
@@ -4387,45 +3440,21 @@ fn gather_rows(
             Ok((batch, row - starts[batch]))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    interleave_rows(schema, batches, &at).map_err(|e| ReadError::Columnar(e.to_string()))
-}
-
-/// One batch of `schema` holding the rows `at` names, in its order: each
-/// entry is a batch of `batches` and a row of that batch. Only the batches
-/// `at` names are handed to the interleave, so a short run of rows drawn
-/// from a few of many batches costs in proportion to those few.
-pub(crate) fn interleave_rows(
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-    at: &[(usize, usize)],
-) -> Result<RecordBatch, ArrowError> {
-    // Each named batch's slot among the ones handed over, in first-use order.
-    let mut slot = vec![usize::MAX; batches.len()];
-    let mut used = Vec::new();
-    let at: Vec<(usize, usize)> = at
-        .iter()
-        .map(|&(batch, row)| {
-            if slot[batch] == usize::MAX {
-                slot[batch] = used.len();
-                used.push(batch);
-            }
-            (slot[batch], row)
-        })
-        .collect();
     let columns = (0..schema.fields().len())
         .map(|column| {
-            let arrays: Vec<&dyn Array> = used
+            let arrays: Vec<&dyn Array> = batches
                 .iter()
-                .map(|&batch| batches[batch].column(column).as_ref())
+                .map(|batch| batch.column(column).as_ref())
                 .collect();
-            interleave(&arrays, &at)
+            interleave(&arrays, &at).map_err(|e| ReadError::Columnar(e.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     RecordBatch::try_new_with_options(
         Arc::clone(schema),
         columns,
-        &RecordBatchOptions::new().with_row_count(Some(at.len())),
+        &RecordBatchOptions::new().with_row_count(Some(ids.len())),
     )
+    .map_err(|e| ReadError::Columnar(e.to_string()))
 }
 
 /// Rank-back `take` indices restoring the caller's id order (duplicates
@@ -4528,31 +3557,6 @@ impl fmt::Display for SuperfileSizeBreakdown {
     }
 }
 
-/// The label a file's blob gives the column `id` (`name` in the table now),
-/// or `None` when the file holds none of it.
-/// - A label with the id is the column, under its old name after a rename.
-/// - Labels that carry ids, none of them `id`, mean the file was written
-///   before the column was added, while it was dropped, or holds a dropped
-///   column of the same name: `None`.
-/// - Labels without ids (a file written before ids) keep `name`.
-fn file_label<'a>(
-    labels: impl Iterator<Item = (&'a str, Option<FieldId>)>,
-    id: Option<FieldId>,
-    name: &'a str,
-) -> Option<&'a str> {
-    let Some(id) = id else {
-        return Some(name);
-    };
-    let mut records_ids = false;
-    for (label, field_id) in labels {
-        if field_id == Some(id) {
-            return Some(label);
-        }
-        records_ids |= field_id.is_some();
-    }
-    (!records_ids).then_some(name)
-}
-
 /// An FTS read error surfaced by the size report is a read error of the
 /// file it was read from; any other FTS error stays typed under it.
 fn fts_reader_error_to_read(e: FtsError) -> ReadError {
@@ -4562,21 +3566,9 @@ fn fts_reader_error_to_read(e: FtsError) -> ReadError {
     }
 }
 
-/// Heap bytes an Arrow schema holds: its fields (names, types, field
-/// metadata) and its own key-value metadata.
-fn schema_heap_bytes(schema: &Schema) -> usize {
-    size_of::<Schema>()
-        + schema.fields().size()
-        + schema
-            .metadata()
-            .iter()
-            .map(|(k, v)| size_of::<(String, String)>() + k.capacity() + v.capacity())
-            .sum::<usize>()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, thread};
+    use std::collections::HashSet;
 
     use arrow::compute::cast;
     use arrow_array::{Decimal128Array, Int64Array, LargeStringArray, RecordBatch};
@@ -4591,7 +3583,6 @@ mod tests {
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             format::footer::with_forged_footer_kv,
             ids,
-            lazy_source::PrefetchedSource,
             vector::distance::normalize,
         },
         supertable::query::{
@@ -4599,28 +3590,6 @@ mod tests {
         },
         test_helpers::{capture_logs, decimal128_ids, default_vector_config},
     };
-
-    /// A file's label for a column follows its id, not its name.
-    /// - A rename keeps the id, so the old label is found.
-    /// - Labels with ids but not this one: the file holds none of it, even
-    ///   under a same-named dropped column.
-    /// - Labels without ids, no labels, or a caller without an id keep the
-    ///   name.
-    ///
-    /// So only a file that records ids can say it lacks the column.
-    #[test]
-    fn a_file_label_follows_the_column_id() {
-        let (old, new) = (Some(FieldId(1)), Some(FieldId(2)));
-        let label = |labels: &[(&'static str, Option<FieldId>)], id| {
-            file_label(labels.iter().copied(), id, "title")
-        };
-        assert_eq!(label(&[("headline", new)], new), Some("headline"));
-        assert_eq!(label(&[("title", old)], new), None);
-        assert_eq!(label(&[("body", old)], new), None);
-        assert_eq!(label(&[("title", None)], new), Some("title"));
-        assert_eq!(label(&[("title", old)], None), Some("title"));
-        assert_eq!(label(&[], new), Some("title"));
-    }
 
     fn schema_with_text() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -5168,45 +4137,6 @@ mod tests {
         assert_eq!(got, vec![2, 1, 2, 0]);
     }
 
-    /// Only the batches the rows name reach the interleave: a batch none
-    /// of them names is left alone even when it could not be interleaved
-    /// with the rest, and the rows come back in the order given.
-    #[test]
-    fn interleave_rows_hands_over_only_the_batches_it_names() {
-        let schema: SchemaRef =
-            Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
-        let ints = |rows: std::ops::Range<i64>| {
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(Int64Array::from_iter_values(rows)) as ArrayRef],
-            )
-            .expect("batch")
-        };
-        // The middle batch's column is a different type, so interleaving it
-        // with the others fails.
-        let odd = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                "n",
-                DataType::LargeUtf8,
-                false,
-            )])),
-            vec![Arc::new(LargeStringArray::from(vec!["x"])) as ArrayRef],
-        )
-        .expect("batch");
-        let batches = vec![ints(0..3), odd, ints(10..14)];
-        let gathered =
-            interleave_rows(&schema, &batches, &[(2, 3), (0, 1), (2, 0)]).expect("interleave");
-        let got = gathered
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("Int64")
-            .values()
-            .to_vec();
-        assert_eq!(got, vec![13, 1, 10]);
-        assert!(interleave_rows(&schema, &batches, &[(1, 0), (0, 0)]).is_err());
-    }
-
     /// The whole-column gather takes rows from across the decoded batches,
     /// in the caller's order, repeats and the rows either side of a batch
     /// boundary included, and refuses a row past the file.
@@ -5525,36 +4455,6 @@ mod tests {
     // ── Additional coverage ───────────────────────────────────────────
 
     #[test]
-    fn a_poisoned_scored_view_memo_still_serves() {
-        // A reader whose scored-view memo a panicking thread held, then two
-        // searches under one parameter pair.
-        // - The first derives a view, the second reuses it.
-        // This test pins that one panic does not fail every later search on
-        // the reader.
-        let r = SuperfileReader::open(build_simple_fts_only_superfile()).expect("open");
-        let poisoner = thread::scope(|s| {
-            s.spawn(|| {
-                let _held = r.scored_fts.write();
-                panic!("poison the memo");
-            })
-            .join()
-        });
-        assert!(poisoner.is_err() && r.scored_fts.is_poisoned());
-        let at = ScoringView {
-            norms: None,
-            params: Some(Bm25Params::new(1.4, 0.6)),
-            avgdl: None,
-        };
-        let derived = |out: Result<ScoredFts<'_>, ReadError>| match out.expect("search") {
-            ScoredFts::Derived(v) => v,
-            ScoredFts::Baked(_) => panic!("an override must derive a view"),
-        };
-        let first = derived(r.fts_scored(&at));
-        let again = derived(r.fts_scored(&at));
-        assert!(Arc::ptr_eq(&first, &again), "the memo still reuses a view");
-    }
-
-    #[test]
     fn a_scored_view_is_memoized_per_parameter_pair() {
         // No override borrows the baked reader; an override derives a view
         // once and hands the same one back while the pair is unchanged,
@@ -5568,7 +4468,6 @@ mod tests {
         let a = Bm25Params::new(1.4, 0.6);
         let b = Bm25Params::new(0.9, 0.4);
         let at = |params| ScoringView {
-            norms: None,
             params: Some(params),
             avgdl: None,
         };
@@ -5609,7 +4508,6 @@ mod tests {
         let column = fts.fts_columns_config().next().expect("column");
         let (name, baked) = (column.name.clone(), column.avgdl());
         let at = |avgdl| ScoringView {
-            norms: None,
             params: None,
             avgdl: Some((name.as_str(), avgdl)),
         };
@@ -5651,133 +4549,6 @@ mod tests {
         let meta = r.parquet_metadata();
         let total: i64 = meta.row_groups().iter().map(|rg| rg.num_rows()).sum();
         assert_eq!(total, 4);
-    }
-
-    /// A lazy reader counts the open batch its source keeps, as the
-    /// storage-only tier builds it: the file's tail in an overlay. The FTS
-    /// reader's own overlay holds slices of that tail, which count once.
-    #[tokio::test]
-    async fn a_lazy_reader_counts_the_tail_it_keeps_once() {
-        let bytes = build_simple_fts_only_superfile();
-        let total = bytes.len() as u64;
-        let tail_len = DEFAULT_TAIL_SPECULATIVE_BYTES.min(total);
-        let plain: Arc<dyn LazyByteSource> = Arc::new(BytesLazyByteSource::new(bytes.clone()));
-        let mut tailed = PrefetchedSource::new(Arc::clone(&plain));
-        tailed.install(
-            total - tail_len,
-            Bytes::copy_from_slice(&bytes[(total - tail_len) as usize..]),
-        );
-        let opts = OpenOptions { verify_crc: false };
-        let tailed = SuperfileReader::open_lazy_with(Arc::new(tailed), opts)
-            .await
-            .expect("open over the tail");
-        let bare = SuperfileReader::open_lazy_with(plain, opts)
-            .await
-            .expect("open bare");
-
-        let fts_overlay = {
-            let mut buffers = Vec::new();
-            bare.fts.as_ref().expect("fts").held_buffers(&mut buffers);
-            held_buffer_bytes(&mut buffers)
-        };
-        assert!(fts_overlay > 0, "the FTS open keeps what it read");
-        // The tail overlay's own table of installed ranges counts too.
-        let tables = |reader: &SuperfileReader| {
-            let mut tables = Vec::new();
-            reader
-                .source
-                .as_ref()
-                .expect("lazy")
-                .held_tables(&mut tables);
-            reader.fts.as_ref().expect("fts").held_tables(&mut tables);
-            held_table_bytes(&mut tables)
-        };
-        let tail_table = tables(&tailed) - tables(&bare);
-        assert!(tail_table > 0, "the tail overlay keeps a table");
-        assert_eq!(
-            tailed.held_bytes(),
-            bare.held_bytes() - fts_overlay + tail_len as usize + tail_table,
-            "the tail counts, and the FTS overlay's slices of it do not again"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_lazy_reader_counts_its_schema() {
-        // A wide table, where the schema's field names and metadata rival
-        // the parsed footer.
-        let mut fields = vec![
-            Field::new("doc_id", DataType::Decimal128(38, 0), false),
-            Field::new("title", DataType::LargeUtf8, false),
-        ];
-        fields.extend((0..100).map(|i| {
-            Field::new(
-                format!("event.attributes.field_{i:03}"),
-                DataType::Int64,
-                true,
-            )
-        }));
-        let schema = Arc::new(Schema::new(fields));
-        let opts = BuilderOptions::new(
-            schema.clone(),
-            "doc_id",
-            vec![FtsConfig::new("title")],
-            vec![],
-        );
-        let mut builder = SuperfileBuilder::new(opts).expect("builder");
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::new(decimal128_ids(0..4u64)),
-            Arc::new(LargeStringArray::from(vec!["a b", "c d", "e f", "g h"])),
-        ];
-        columns.extend((0..100).map(|_| Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef));
-        let batch = RecordBatch::try_new(schema, columns).expect("batch");
-        builder.add_batch(&batch, &[]).expect("add_batch");
-        let bytes = Bytes::from(builder.finish().expect("finish"));
-
-        let source: Arc<dyn LazyByteSource> = Arc::new(BytesLazyByteSource::new(bytes));
-        let reader = SuperfileReader::open_lazy_with(source, OpenOptions { verify_crc: false })
-            .await
-            .expect("open");
-        let schema_bytes = schema_heap_bytes(reader.schema());
-        let names: usize = reader
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().len())
-            .sum();
-        let kv: usize = reader
-            .schema()
-            .metadata()
-            .iter()
-            .map(|(k, v)| k.len() + v.len())
-            .sum();
-        assert!(
-            schema_bytes >= names + kv,
-            "the schema's names and metadata are counted"
-        );
-
-        let mut buffers = Vec::new();
-        reader
-            .source
-            .as_ref()
-            .expect("lazy")
-            .held_buffers(&mut buffers);
-        reader.fts.as_ref().expect("fts").held_buffers(&mut buffers);
-        let mut tables = Vec::new();
-        reader
-            .source
-            .as_ref()
-            .expect("lazy")
-            .held_tables(&mut tables);
-        reader.fts.as_ref().expect("fts").held_tables(&mut tables);
-        let without_schema = reader.parquet_metadata().memory_size()
-            + held_buffer_bytes(&mut buffers)
-            + held_table_bytes(&mut tables)
-            + reader.fts.as_ref().map_or(0, FtsReader::held_bytes);
-        assert_eq!(
-            reader.held_bytes(),
-            without_schema + schema_bytes,
-            "the schema counts on top of the footer, the buffers and the FTS reader"
-        );
     }
 
     #[tokio::test]

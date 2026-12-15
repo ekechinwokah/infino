@@ -4,18 +4,8 @@
 //! Shared test fixtures for the `reader/` submodule tests: blob builders that
 //! plant small, known corpora so each test asserts against a fixed layout.
 
-use std::{
-    ops::Range,
-    sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
-
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::{sync::RwLock, time::sleep};
 
 use crate::superfile::{
     fts::builder::FtsBuilder,
@@ -134,7 +124,7 @@ pub(super) fn xorshift(mut x: u64) -> impl FnMut() -> u64 {
 /// the omission never shows. This one refuses, which is what turns
 /// "the prefetch is missing a region the open needs" into a failure
 /// rather than a slower path.
-pub(crate) struct AsyncOnlySource(pub(crate) Bytes);
+pub(super) struct AsyncOnlySource(pub(super) Bytes);
 
 #[async_trait]
 impl LazyByteSource for AsyncOnlySource {
@@ -157,88 +147,5 @@ impl LazyByteSource for AsyncOnlySource {
 
     fn try_get_range_sync(&self, _start: u64, _len: u64) -> Option<Bytes> {
         None
-    }
-}
-
-/// [`AsyncOnlySource`] whose reads wait while a test holds `gate` for writing: a query can be
-/// held mid-read, then let go or dropped. `started` counts the reads begun.
-pub(super) struct GatedSource {
-    pub(super) blob: Bytes,
-    pub(super) gate: RwLock<()>,
-    pub(super) started: AtomicUsize,
-}
-
-impl GatedSource {
-    pub(super) fn new(blob: Bytes) -> Self {
-        Self {
-            blob,
-            gate: RwLock::new(()),
-            started: AtomicUsize::new(0),
-        }
-    }
-}
-
-#[async_trait]
-impl LazyByteSource for GatedSource {
-    fn size(&self) -> u64 {
-        self.blob.len() as u64
-    }
-
-    async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
-        self.started.fetch_add(1, Ordering::Relaxed);
-        let _open = self.gate.read().await;
-        AsyncOnlySource(self.blob.clone()).range(start, len).await
-    }
-}
-
-/// [`AsyncOnlySource`] that refuses any read overlapping `refused` once a
-/// test sets it, so a query that must not touch a region (such as the
-/// dictionary) fails if it does.
-pub(super) struct RefusingSource {
-    pub(super) blob: Bytes,
-    pub(super) refused: OnceLock<Range<usize>>,
-}
-
-#[async_trait]
-impl LazyByteSource for RefusingSource {
-    fn size(&self) -> u64 {
-        self.blob.len() as u64
-    }
-
-    async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
-        let (s, e) = (start as usize, (start + len) as usize);
-        if let Some(refused) = self.refused.get()
-            && s < refused.end
-            && e > refused.start
-        {
-            // Reported as out of bounds: the region is outside what the
-            // test lets the query read.
-            return Err(LazyByteSourceError::OutOfBounds {
-                start,
-                len,
-                size: self.size(),
-            });
-        }
-        AsyncOnlySource(self.blob.clone()).range(start, len).await
-    }
-
-    fn try_get_range_sync(&self, _start: u64, _len: u64) -> Option<Bytes> {
-        None
-    }
-}
-
-/// [`AsyncOnlySource`] whose reads take longer the earlier they start in the blob, so reads in
-/// flight together come back last first.
-pub(super) struct LaterFirstSource(pub(super) Bytes);
-
-#[async_trait]
-impl LazyByteSource for LaterFirstSource {
-    fn size(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
-        sleep(Duration::from_micros(self.size().saturating_sub(start))).await;
-        AsyncOnlySource(self.0.clone()).range(start, len).await
     }
 }

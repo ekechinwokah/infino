@@ -75,7 +75,7 @@ docs.append(&RecordBatch::try_new(
         ])),
         Arc::new(FixedSizeListArray::new(item, 16, Arc::new(Float32Array::from(flat)), None)),
     ],
-)?, None)?;
+)?)?;
 
 // Retrieve context to ground the agent's next answer:
 let keyword =
@@ -118,7 +118,6 @@ live on the [`Connection`] and [`Supertable`] pages:
   [`query_sql`](Connection::query_sql).
 - [`Supertable`] — a single table:
   - **Search** — [`bm25_search`](Supertable::bm25_search),
-    [`bm25_search_fields`](Supertable::bm25_search_fields),
     [`vector_search`](Supertable::vector_search),
     [`hybrid_search`](Supertable::hybrid_search),
     [`token_match`](Supertable::token_match),

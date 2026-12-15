@@ -46,22 +46,15 @@ use napi_derive::napi;
 use datafusion::common::DFSchema;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::Expr;
-use infino::hosted::{
-    FindOptions, LoadRequest, PromptCardsOptions, SubAgentOptions, TableCardOptions,
-};
 use infino::{
-    Bm25FieldsOptions, Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, GcError, IdempotencyToken, InfinoError, Metric, OptimizeError, OptimizeOptions as InfinoOptimizeOptions, RecalibratePolicy, ReindexError, ReindexMode, ReindexOptions as InfinoReindexOptions, SchemaPatch, Stemmer, Stopwords, TokenStatus,
+    Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, GcError, InfinoError, Metric,
+    OptimizeError, OptimizeOptions as InfinoOptimizeOptions, RecalibratePolicy, ReindexError,
+    ReindexMode, ReindexOptions as InfinoReindexOptions, SchemaPatch, Stemmer, Stopwords,
 };
 
 // ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
-
-/// The rows a JSON array text carries.
-fn parse_rows(rows_json: &str) -> Result<Vec<serde_json::Value>> {
-    serde_json::from_str::<Vec<serde_json::Value>>(rows_json)
-        .map_err(|e| Error::new(Status::InvalidArg, format!("rows: {e}")))
-}
 
 /// Map a core [`InfinoError`] to a JS error, mirroring the Python
 /// bindings' grouping: not-found vs. bad-argument vs. runtime, plus the
@@ -72,6 +65,12 @@ fn parse_rows(rows_json: &str) -> Result<Vec<serde_json::Value>> {
 //
 // TODO: refine into distinct JS `Error` subclasses once the surface settles,
 // matching Python's `InfinoError` base + `ConnectionMemoryBudgetError`.
+/// The rows a JSON array text carries.
+fn parse_rows(rows_json: &str) -> Result<Vec<serde_json::Value>> {
+    serde_json::from_str::<Vec<serde_json::Value>>(rows_json)
+        .map_err(|e| Error::new(Status::InvalidArg, format!("rows: {e}")))
+}
+
 fn map_err(e: InfinoError) -> Error {
     match e {
         InfinoError::NotFound(m) => Error::new(Status::GenericFailure, format!("NotFound: {m}")),
@@ -99,13 +98,6 @@ fn map_err(e: InfinoError) -> Error {
         // tell it apart and reissue the operation.
         InfinoError::Conflict(m) => {
             Error::new(Status::GenericFailure, format!("ConflictError: {m}"))
-        }
-        // The hosted service could not be reached or did not answer in time
-        // (a broken connection, a request past `requestTimeoutMs`, or a 502,
-        // 503 or 504). Transient, and prefixed so a caller can tell it apart
-        // and retry.
-        InfinoError::Unavailable(m) => {
-            Error::new(Status::GenericFailure, format!("Unavailable: {m}"))
         }
         // A valid query using something the engine does not support yet.
         // Prefixed with the variant name, as `NotFound:` is, so a caller can
@@ -314,18 +306,6 @@ fn read_batches_ipc_strict(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
 const IPC_CONTINUATION: u32 = 0xFFFF_FFFF;
 /// Byte width of one flatbuffer `Buffer` entry (i64 offset + i64 length).
 const IPC_BUFFER_ENTRY_BYTES: usize = 16;
-
-/// Native memory each live [`Connection`] reports to V8. An open handle owns
-/// engine memory the JS heap does not see — a bare connection measured about
-/// 24 KiB; this rounds it up.
-const CONNECTION_EXTERNAL_BYTES: i64 = 32 * 1024;
-/// Native memory each live [`Table`] reports to V8. An open table holds its
-/// manifest, schema and index metadata: small hybrid tables measured about
-/// 0.3 MiB (500 rows) to 0.7 MiB (2 000 rows, optimized), and it grows with
-/// the table. V8 collects once reported external memory has grown by a fixed
-/// amount since its last collection, so this sets how many dropped handles
-/// can wait for a collection, not a limit on what a table may hold.
-const TABLE_EXTERNAL_BYTES: i64 = 512 * 1024;
 
 /// Repair an IPC stream whose all-null Boolean columns arrived with a
 /// zero-length values buffer, returning the patched bytes.
@@ -567,13 +547,6 @@ pub struct ConnectOptions {
     /// bearer credential. Ignored by local backends; falls back to the
     /// `INFINO_API_KEY` environment variable when omitted.
     pub api_key: Option<String>,
-    /// Deadline for each request on a hosted connection, in milliseconds,
-    /// from connecting to the last byte of the answer. Default 620000.
-    pub request_timeout_ms: Option<f64>,
-    /// Allow a hosted connect target over plaintext `http://` to a remote
-    /// host (default `false`: only loopback). The API key is then sent
-    /// unencrypted.
-    pub allow_http: Option<bool>,
 }
 
 /// Tuning for `optimize`; all fields optional (omitted ⇒ engine default).
@@ -596,113 +569,6 @@ pub struct OptimizeOptions {
     /// rerank pool lags), `"force"` (always), or `"skip"` (never; storage
     /// compaction still runs). Omit for `"auto"`.
     pub recalibrate: Option<String>,
-}
-
-/// One clause of `bm25SearchFields`: a query text and the full-text columns
-/// it searches.
-#[napi(object)]
-pub struct FieldClause {
-    /// The clause's query text, read as `bm25Search` reads a query.
-    pub query: String,
-    /// The full-text columns the clause searches.
-    pub fields: Vec<String>,
-}
-
-/// An idempotency token: `key` alone, or `scope` with `seq` for the
-/// `seq`th commit of the writer `scope`.
-#[napi(object)]
-pub struct IdempotencyTokenInput {
-    /// One write, named by an opaque string the caller chooses.
-    pub key: Option<String>,
-    /// The writer a sequence token belongs to.
-    pub scope: Option<String>,
-    /// The writer's commit number (a non-negative JS integer, up to 2^53).
-    pub seq: Option<i64>,
-}
-
-impl IdempotencyTokenInput {
-    fn as_token(&self) -> Result<IdempotencyToken<'_>> {
-        match (&self.key, &self.scope, self.seq) {
-            (Some(key), None, None) => Ok(IdempotencyToken::Key(key)),
-            (None, Some(scope), Some(seq)) => {
-                let seq = u64::try_from(seq).map_err(|_| {
-                    Error::new(
-                        Status::InvalidArg,
-                        "idempotencyToken: seq must not be negative",
-                    )
-                })?;
-                Ok(IdempotencyToken::Sequence { scope, seq })
-            }
-            _ => Err(Error::new(
-                Status::InvalidArg,
-                "idempotencyToken: pass key alone, or scope with seq",
-            )),
-        }
-    }
-}
-
-fn token_of(input: &Option<IdempotencyTokenInput>) -> Result<Option<IdempotencyToken<'_>>> {
-    input
-        .as_ref()
-        .map(IdempotencyTokenInput::as_token)
-        .transpose()
-}
-
-/// Whether the write that carried a token committed.
-#[napi(object)]
-pub struct IdempotencyTokenStatus {
-    /// `"committed"`, `"absent"` (never held, held before `sinceMs`, or the
-    /// scope is held at an earlier number), or `"expired"` (retention may
-    /// have dropped it after `sinceMs`, so whether it committed is unknown).
-    pub status: String,
-    /// The manifest the token was recorded in, when committed.
-    pub manifest_id: Option<i64>,
-    /// When it committed, in milliseconds since the Unix epoch.
-    pub committed_ms: Option<i64>,
-    /// For a sequence token, the scope's latest committed number, at or
-    /// past the one asked about.
-    pub seq: Option<i64>,
-}
-
-fn status_number(value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_| {
-        Error::new(
-            Status::GenericFailure,
-            "idempotency status: value out of range",
-        )
-    })
-}
-
-impl TryFrom<TokenStatus> for IdempotencyTokenStatus {
-    type Error = Error;
-
-    fn try_from(status: TokenStatus) -> Result<Self> {
-        Ok(match status {
-            TokenStatus::Committed {
-                manifest_id,
-                committed_ms,
-                seq,
-            } => IdempotencyTokenStatus {
-                status: "committed".to_owned(),
-                manifest_id: Some(status_number(manifest_id)?),
-                committed_ms: Some(status_number(committed_ms)?),
-                seq: seq.map(status_number).transpose()?,
-            },
-            TokenStatus::Absent => IdempotencyTokenStatus::without_entry("absent"),
-            TokenStatus::Expired => IdempotencyTokenStatus::without_entry("expired"),
-        })
-    }
-}
-
-impl IdempotencyTokenStatus {
-    fn without_entry(status: &str) -> Self {
-        IdempotencyTokenStatus {
-            status: status.to_owned(),
-            manifest_id: None,
-            committed_ms: None,
-            seq: None,
-        }
-    }
 }
 
 /// Row counts from an `update` / `delete`.
@@ -902,13 +768,7 @@ struct FtsDecl {
 #[napi(object)]
 #[derive(Clone, Default)]
 pub struct FtsOptions {
-    /// Base tokenizer: `"standard"` (the default); `"keyword"`, which
-    /// keeps each value as one whole term; `"pattern"`, which splits at
-    /// every run of characters outside `[A-Za-z0-9_]` and lowercases, as
-    /// Lucene's pattern tokenizer with its default `\W+` does; or
-    /// `"split_by_non_alpha"`, for log text, which splits at every ASCII
-    /// character outside `[A-Za-z0-9]`, underscore included, and lowercases
-    /// ASCII letters, as ClickHouse's `splitByNonAlpha` does.
+    /// Base tokenizer: `"standard"`, the default, is the only one.
     pub analyzer: Option<String>,
     /// Remove this column's stopwords — the very common words whose
     /// presence says almost nothing about what a document is about.
@@ -1042,7 +902,7 @@ impl IndexSpec {
 /// to probe object stores at connect (off by default) so bad credentials fail
 /// there rather than on the first table operation.
 #[napi]
-pub fn connect(env: Env, uri: String, options: Option<ConnectOptions>) -> Result<Connection> {
+pub fn connect(uri: String, options: Option<ConnectOptions>) -> Result<Connection> {
     let inner = match options {
         None => infino::connect(&uri),
         Some(o) => {
@@ -1070,26 +930,11 @@ pub fn connect(env: Env, uri: String, options: Option<ConnectOptions>) -> Result
             if let Some(key) = o.api_key {
                 opts = opts.with_api_key(key);
             }
-            if let Some(v) = o.allow_http {
-                opts = opts.with_allow_http(v);
-            }
-            if let Some(ms) = o.request_timeout_ms {
-                let timeout = Duration::try_from_secs_f64(ms / 1000.0)
-                    .ok()
-                    .filter(|d| !d.is_zero())
-                    .ok_or_else(|| {
-                        Error::new(
-                            Status::InvalidArg,
-                            format!("requestTimeoutMs must be a positive number, got {ms}"),
-                        )
-                    })?;
-                opts = opts.with_request_timeout(timeout);
-            }
             infino::connect_with(&uri, opts)
         }
     }
     .map_err(map_err)?;
-    Connection::new(env, inner)
+    Ok(Connection { inner })
 }
 
 /// Infino's build identifier (version + build hash) from the core crate.
@@ -1100,30 +945,9 @@ pub fn builder_id() -> String {
 }
 
 /// A catalog connection. `const db = connect(uri)`.
-///
-/// The engine connection is freed when V8 collects this object, and V8
-/// schedules collections by the memory it can see: the native size is
-/// reported to it on creation and released on finalize, so dropped handles
-/// are collected as their native memory grows, not only when the JS heap
-/// does. Node runs the finalizer from the event loop, so a loop that never
-/// yields holds every handle it dropped until it does.
-#[napi(custom_finalize)]
+#[napi]
 pub struct Connection {
     inner: infino::Connection,
-}
-
-impl Connection {
-    fn new(mut env: Env, inner: infino::Connection) -> Result<Self> {
-        env.adjust_external_memory(CONNECTION_EXTERNAL_BYTES)?;
-        Ok(Connection { inner })
-    }
-}
-
-impl ObjectFinalize for Connection {
-    fn finalize(self, mut env: Env) -> Result<()> {
-        env.adjust_external_memory(-CONNECTION_EXTERNAL_BYTES)?;
-        Ok(())
-    }
 }
 
 #[napi]
@@ -1141,27 +965,21 @@ impl Connection {
     /// an empty `apache-arrow` table built with the schema) and an
     /// `IndexSpec`.
     #[napi]
-    pub fn create_table(
-        &self,
-        env: Env,
-        name: String,
-        schema: Buffer,
-        indexes: &IndexSpec,
-    ) -> Result<Table> {
+    pub fn create_table(&self, name: String, schema: Buffer, indexes: &IndexSpec) -> Result<Table> {
         let schema = read_schema_ipc(&schema)?;
         let spec = indexes.to_rust()?;
         let inner = self
             .inner
             .create_table(&name, Arc::new(schema), spec)
             .map_err(map_err)?;
-        Table::new(env, inner)
+        Ok(Table { inner })
     }
 
     /// Open an existing table by name.
     #[napi]
-    pub fn open_table(&self, env: Env, name: String) -> Result<Table> {
+    pub fn open_table(&self, name: String) -> Result<Table> {
         let inner = self.inner.open_table(&name).map_err(map_err)?;
-        Table::new(env, inner)
+        Ok(Table { inner })
     }
 
     /// The table's schema document as JSON text, or — with `patch_json`, a
@@ -1218,203 +1036,12 @@ impl Connection {
         let batches = self.inner.query_sql(&sql).map_err(map_err)?;
         batches_to_ipc(&batches)
     }
-
-    // --- Preview operations of Infino Cloud -------------------------------
-    //
-    // Experimental: the signatures may change. Each is available on an
-    // Infino Cloud connection only and throws `Unsupported` on a local one.
-    // Options, rows and requests arrive as JSON text. Each answer leaves as
-    // the JSON text of the service's own body, unchanged: fields this version
-    // does not name are kept and fields the service left out are absent. The
-    // JS wrapper stringifies and parses.
-
-    /// Find every line of a full-text-indexed column that holds `literal`.
-    /// The account needs the agent APIs enabled (403 otherwise).
-    #[napi]
-    pub fn find(
-        &self,
-        table: String,
-        field: String,
-        literal: String,
-        options_json: String,
-    ) -> Result<String> {
-        let options: FindOptions =
-            serde_json::from_str(&options_json).map_err(bad_json("find options"))?;
-        let found = self
-            .inner
-            .find_raw(&table, &field, &literal, &options)
-            .map_err(map_err)?;
-        json_text(serde_json::to_string(&found))
-    }
-
-    /// Ask whether rows a statement returned answer a question. The account
-    /// needs the agent APIs enabled (403 otherwise).
-    #[napi]
-    pub fn validate(
-        &self,
-        table: String,
-        field: String,
-        statement: String,
-        rows_json: String,
-        question: Option<String>,
-    ) -> Result<String> {
-        let rows = parse_rows(&rows_json)?;
-        let verdict = self
-            .inner
-            .validate_raw(&table, &field, &statement, &rows, question.as_deref())
-            .map_err(map_err)?;
-        json_text(serde_json::to_string(&verdict))
-    }
-
-    /// Every join among `tables`, each as a predicate ready for `ON`. The
-    /// account needs the agent APIs enabled (403 otherwise).
-    #[napi]
-    pub fn join_keys(&self, tables: Vec<String>) -> Result<String> {
-        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
-        let keys = self.inner.join_keys_raw(&names).map_err(map_err)?;
-        json_text(serde_json::to_string(&keys))
-    }
-
-    /// Read one table's card. The account needs the agent APIs enabled (403
-    /// otherwise).
-    #[napi]
-    pub fn table_card(&self, table: String, options_json: String) -> Result<String> {
-        let options: TableCardOptions =
-            serde_json::from_str(&options_json).map_err(bad_json("tableCard options"))?;
-        let record = self
-            .inner
-            .table_card_raw(&table, &options)
-            .map_err(map_err)?;
-        json_text(serde_json::to_string(&record))
-    }
-
-    /// Render several tables' cards as one text for a prompt. The account
-    /// needs the agent APIs enabled (403 otherwise).
-    #[napi]
-    pub fn prompt_cards(&self, tables: Vec<String>, options_json: String) -> Result<String> {
-        let options: PromptCardsOptions =
-            serde_json::from_str(&options_json).map_err(bad_json("promptCards options"))?;
-        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
-        let cards = self
-            .inner
-            .prompt_cards_raw(&names, &options)
-            .map_err(map_err)?;
-        json_text(serde_json::to_string(&cards))
-    }
-
-    /// Hand a question to the service's retrieval sub-agent. Each call runs
-    /// a model loop billed to the account. The account needs the agent APIs
-    /// enabled (403 otherwise).
-    #[napi]
-    pub fn sub_agent(&self, question: String, options_json: String) -> Result<String> {
-        let options: SubAgentOptions =
-            serde_json::from_str(&options_json).map_err(bad_json("subAgent options"))?;
-        let answer = self
-            .inner
-            .sub_agent_raw(&question, &options)
-            .map_err(map_err)?;
-        json_text(serde_json::to_string(&answer))
-    }
-
-    /// Expand rows of `table` to the rows of other tables they point at.
-    /// Returns results only where the service has a graph for the database.
-    /// The account needs the agent APIs enabled (403 otherwise).
-    #[napi]
-    pub fn graph_expand(
-        &self,
-        table: String,
-        rows_json: String,
-        query: Option<String>,
-        statement: Option<String>,
-    ) -> Result<String> {
-        let rows = parse_rows(&rows_json)?;
-        let expansion = self
-            .inner
-            .graph_expand_raw(&table, &rows, query.as_deref(), statement.as_deref())
-            .map_err(map_err)?;
-        json_text(serde_json::to_string(&expansion))
-    }
-
-    /// Run one SQL statement over `facts`. Returns rows only where the
-    /// service has a graph for the database. The account needs the agent
-    /// APIs enabled (403 otherwise).
-    #[napi]
-    pub fn graph_facts(&self, sql: String) -> Result<String> {
-        let facts = self.inner.graph_facts_raw(&sql).map_err(map_err)?;
-        json_text(serde_json::to_string(&facts))
-    }
-
-    /// Start a load from a request in the service's shape.
-    #[napi]
-    pub fn load(&self, request_json: String) -> Result<String> {
-        let request: LoadRequest =
-            serde_json::from_str(&request_json).map_err(bad_json("load request"))?;
-        let submitted = self.inner.load_raw(&request).map_err(map_err)?;
-        json_text(serde_json::to_string(&submitted))
-    }
-
-    /// Where `table`'s load stands.
-    #[napi]
-    pub fn load_status(&self, table: String) -> Result<String> {
-        let status = self.inner.load_status_raw(&table).map_err(map_err)?;
-        json_text(serde_json::to_string(&status))
-    }
-
-    /// Where the plan of a load that named no table stands.
-    #[napi]
-    pub fn load_plan_status(&self, plan: String) -> Result<String> {
-        let status = self.inner.load_plan_status_raw(&plan).map_err(map_err)?;
-        json_text(serde_json::to_string(&status))
-    }
-
-    /// Cancel a running load, or clear the record of one that ended. The
-    /// answer is JSON `null` when a record was cleared.
-    #[napi]
-    pub fn cancel_load(&self, table: String) -> Result<String> {
-        let cancelled = self.inner.cancel_load_raw(&table).map_err(map_err)?;
-        json_text(serde_json::to_string(&cancelled))
-    }
-
-    /// Run a sync pass now on a table loaded with `sync`.
-    #[napi]
-    pub fn sync(&self, table: String, dry_run: Option<bool>) -> Result<String> {
-        let pass = self
-            .inner
-            .sync_raw(&table, dry_run.unwrap_or(false))
-            .map_err(map_err)?;
-        json_text(serde_json::to_string(&pass))
-    }
 }
 
-/// The `InvalidArg` error for JSON an argument's type refuses: a field it
-/// does not name, or a value of the wrong kind.
-fn bad_json(what: &'static str) -> impl Fn(serde_json::Error) -> Error {
-    move |e| Error::new(Status::InvalidArg, format!("{what}: {e}"))
-}
-
-/// The service's answer as the JSON text handed to the JS wrapper.
-fn json_text(text: serde_json::Result<String>) -> Result<String> {
-    text.map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
-}
-
-/// A single-table handle. Reports its native size to V8 like [`Connection`].
-#[napi(custom_finalize)]
+/// A single-table handle.
+#[napi]
 pub struct Table {
     inner: infino::Supertable,
-}
-
-impl Table {
-    fn new(mut env: Env, inner: infino::Supertable) -> Result<Self> {
-        env.adjust_external_memory(TABLE_EXTERNAL_BYTES)?;
-        Ok(Table { inner })
-    }
-}
-
-impl ObjectFinalize for Table {
-    fn finalize(self, mut env: Env) -> Result<()> {
-        env.adjust_external_memory(-TABLE_EXTERNAL_BYTES)?;
-        Ok(())
-    }
 }
 
 #[napi]
@@ -1424,18 +1051,13 @@ impl Table {
     /// one sealed segment, so batch rows per call. Multi-batch streams are
     /// concatenated into one commit; an empty stream is a no-op.
     #[napi]
-    pub fn append(
-        &self,
-        data: Buffer,
-        idempotency_token: Option<IdempotencyTokenInput>,
-    ) -> Result<()> {
-        let token = token_of(&idempotency_token)?;
+    pub fn append(&self, data: Buffer) -> Result<()> {
         let batches = read_batches_ipc(&data)?;
         if batches.is_empty() {
             return Ok(());
         }
         self.inner
-            .append(&self.merge_batches(batches)?, token)
+            .append(&self.merge_batches(batches)?)
             .map_err(map_err)
     }
 
@@ -1445,35 +1067,24 @@ impl Table {
     /// column typed from its values, and a value whose type disagrees with
     /// the column's is refused.
     #[napi]
-    pub fn append_rows(
-        &self,
-        rows_json: String,
-        idempotency_token: Option<IdempotencyTokenInput>,
-    ) -> Result<()> {
-        let token = token_of(&idempotency_token)?;
+    pub fn append_rows(&self, rows_json: String) -> Result<()> {
         let rows = parse_rows(&rows_json)?;
         if rows.is_empty() {
             return Ok(());
         }
-        self.inner.append_rows(&rows, token).map_err(map_err)
+        self.inner.append_rows(&rows).map_err(map_err)
     }
 
     /// `appendRows`, naming the source the rows came from as `appendNamed`
     /// does.
     #[napi]
-    pub fn append_rows_named(
-        &self,
-        rows_json: String,
-        source_name: String,
-        idempotency_token: Option<IdempotencyTokenInput>,
-    ) -> Result<()> {
-        let token = token_of(&idempotency_token)?;
+    pub fn append_rows_named(&self, rows_json: String, source_name: String) -> Result<()> {
         let rows = parse_rows(&rows_json)?;
         if rows.is_empty() {
             return Ok(());
         }
         self.inner
-            .append_rows_named(&rows, &source_name, token)
+            .append_rows_named(&rows, &source_name)
             .map_err(map_err)
     }
 
@@ -1492,37 +1103,14 @@ impl Table {
     /// listing shows where each came from. The table behaves exactly as
     /// after `append`; the name is a label on the object key.
     #[napi]
-    pub fn append_named(
-        &self,
-        data: Buffer,
-        source_name: String,
-        idempotency_token: Option<IdempotencyTokenInput>,
-    ) -> Result<()> {
-        let token = token_of(&idempotency_token)?;
+    pub fn append_named(&self, data: Buffer, source_name: String) -> Result<()> {
         let batches = read_batches_ipc(&data)?;
         if batches.is_empty() {
             return Ok(());
         }
         self.inner
-            .append_named(&self.merge_batches(batches)?, &source_name, token)
+            .append_named(&self.merge_batches(batches)?, &source_name)
             .map_err(map_err)
-    }
-
-    /// Whether the write that carried `token` committed, as the table holds
-    /// it now. `since_ms` is a time, in milliseconds since the Unix epoch,
-    /// before the write was first tried.
-    #[napi]
-    pub fn idempotency_token_status(
-        &self,
-        token: IdempotencyTokenInput,
-        since_ms: i64,
-    ) -> Result<IdempotencyTokenStatus> {
-        let since_ms = u64::try_from(since_ms)
-            .map_err(|_| Error::new(Status::InvalidArg, "sinceMs must not be negative"))?;
-        self.inner
-            .idempotency_token_status(token.as_token()?, since_ms)
-            .map_err(map_err)?
-            .try_into()
     }
 
     /// BM25 search over one FTS column. Returns matching rows as an Arrow
@@ -1567,44 +1155,6 @@ impl Table {
         let batches = self
             .inner
             .bm25_search(&column, &query, k as usize, opts, proj.as_deref())
-            .map_err(map_err)?;
-        batches_to_ipc(&batches)
-    }
-
-    /// BM25 over several full-text columns at once, scored *best fields*.
-    /// Each clause scores a row by its best column (the largest
-    /// `weight × BM25` among the clause's `fields`), and the row's score is
-    /// the sum over the clauses it matches: one `dis_max` (tie breaker 0)
-    /// per clause, summed, as a multi-field `query_string` or `multi_match`
-    /// of type `best_fields` ranks. `mode` is `"or"` (default: a row
-    /// matching any clause is a hit) or `"and"` (it must match every
-    /// clause), and is also the mode of each clause's bare terms.
-    /// `weights` multiplies each named column's scores (1 for a column it
-    /// does not name). Returns rows like `bm25Search`, best first, ties by
-    /// ascending `_id`.
-    #[napi]
-    pub fn bm25_search_fields(
-        &self,
-        clauses: Vec<FieldClause>,
-        k: u32,
-        mode: Option<String>,
-        weights: Option<HashMap<String, f64>>,
-        projection: Option<Vec<String>>,
-    ) -> Result<Buffer> {
-        let mut opts = Bm25FieldsOptions::new().with_mode(parse_mode(mode.as_deref())?);
-        for (column, weight) in weights.unwrap_or_default() {
-            opts = opts.with_weight(column, weight as f32);
-        }
-        let clauses: Vec<infino::FieldClause> = clauses
-            .into_iter()
-            .map(|c| infino::FieldClause::new(c.query, c.fields))
-            .collect();
-        let proj: Option<Vec<&str>> = projection
-            .as_ref()
-            .map(|v| v.iter().map(String::as_str).collect());
-        let batches = self
-            .inner
-            .bm25_search_fields(&clauses, k as usize, &opts, proj.as_deref())
             .map_err(map_err)?;
         batches_to_ipc(&batches)
     }
@@ -1799,8 +1349,8 @@ impl Table {
     /// returning the mutation counts. Requires durable storage — a `memory://`
     /// table surfaces a clear error.
     ///
-    /// Runs beside appends in flight; waits for another update or delete on
-    /// the table to finish, which blocks the JS thread for that long.
+    /// Waits for appends already in flight on the table to commit, which
+    /// blocks the JS thread for that long.
     #[napi]
     pub fn delete(&self, predicate: String) -> Result<MutationStats> {
         let expr = self.parse_predicate(&predicate)?;
@@ -1811,8 +1361,8 @@ impl Table {
     /// `Buffer`, like `append`), 1:1 — the matched count must equal the
     /// replacement-row count or the engine errors. Requires durable storage.
     ///
-    /// Runs beside appends in flight; waits for another update or delete on
-    /// the table to finish, which blocks the JS thread for that long.
+    /// Waits for appends already in flight on the table to commit, which
+    /// blocks the JS thread for that long.
     #[napi]
     pub fn update(&self, predicate: String, rows: Buffer) -> Result<MutationStats> {
         let expr = self.parse_predicate(&predicate)?;

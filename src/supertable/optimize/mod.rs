@@ -21,7 +21,7 @@ use crate::{
     config::OptimizeOptions,
     supertable::{
         Supertable,
-        error::{BuildError, GcError, OptimizeError},
+        error::{GcError, OptimizeError},
         wal::gc::GcError as WalGcError,
     },
 };
@@ -59,21 +59,9 @@ impl Supertable {
                 .map_err(OptimizeError::from)?;
         }
 
-        self.ensure_fresh_strong()
-            .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
-
         if opts.steps.drain_hidden_cells {
-            match self.drain_hidden_vector_cells_sync() {
-                Ok(()) => {}
-                // A drain whose table's disk budget has no room for its temp
-                // files keeps what it has spilled and goes on in a later
-                // pass. The steps below do not need it. A drain stopped by a
-                // full disk is an error, like any other.
-                Err(BuildError::ScratchFull(reason)) => {
-                    tracing::warn!("{reason}; optimize goes on without this drain");
-                }
-                Err(e) => return Err(OptimizeError::from(e)),
-            }
+            self.drain_hidden_vector_cells_sync()
+                .map_err(OptimizeError::from)?;
             if phase_timers {
                 tracing::info!(secs = __t.elapsed().as_secs_f64(), "[optphase] drain");
                 __t = Instant::now();

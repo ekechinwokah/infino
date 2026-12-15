@@ -33,7 +33,6 @@ INFINO_BENCH_SUPERFILE_DOCS=100000 \
 cargo bench -- diagnostic                # optional diagnostics
 cargo bench -- tombstone
 cargo bench -- wide-sparse               # compaction of a wide, sparse table (by name only)
-cargo bench -- hybrid-optimize           # optimize after a small hybrid build (by name only)
 ```
 
 Positional args after `--`: `[tier] [modality] [phase...] [corpus=…]`.
@@ -944,41 +943,3 @@ Which terms get the second sub-block, each policy its own build and run, latency
 | previous format (none) | +5.3% | +8.3% | — |
 
 The order is the same on the held-out set and on every shape: the gain lives in the common terms, the ones a walk meets in every block it visits; keeping the rare and mid terms narrow costs nothing measurable (a run's noise is ±1–2%) and keeps their pruning at the finer grain. The default is one document in a thousand: the same speed as every term wide, the second-smallest data growth, and a density rather than a count so it carries across corpus sizes. The halved skip entries and block headers pay for most of the one-width-per-256-lanes cost of the doc-id and tf streams.
-
-<!-- BEGIN: bench/diagnostic/hybrid-optimize -->
-### Optimize after building a small hybrid table
-
-_Host: Intel(R) Xeon(R) CPU @ 2.80GHz · 8C/16T · 31 GiB RAM · linux/x86_64_
-
-One append of N rows (a 12-word BM25 column and a cosine vector column clustered around 32 centres), then one default `optimize()`, which drains the rows into the hidden vector-cell index and recalibrates its probe laws. Median of 3 fresh tables per shape, local filesystem.
-
-| Rows | Dim | Optimize p50 |
-| --- | --- | --- |
-| 600 | 64 | 1.32 s |
-| 2.4K | 64 | 1.82 s |
-| 6K | 64 | 1.95 s |
-| 6K | 384 | 2.27 s |
-<!-- END: bench/diagnostic/hybrid-optimize -->
-
-<!-- BEGIN: bench/diagnostic/fts-fields -->
-### Multi-field BM25 against single-column searches merged in the client
-
-_Host: unknown CPU · 11C/11T · macos/aarch64_
-
-500000 rows in 10 commits; full-text columns title (8 terms), body (60) and tags (3) over a 20000-term Zipfian vocabulary, and labels (one of 8 words, so a label's every match ties); every clause searches the three Zipfian columns, a label clause labels alone. Warm median and p95 of 20 runs. `client, every match` fetches each (clause, column) pair's every match and is exact; `client, top k` fetches each pair's top k, and `overlap` is the share of the exact top k it returns.
-
-| Query | k | fields p50 | fields p95 | client, every match p50 | client, every match p95 | client, top k p50 | client, top k p95 | overlap |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| one rare term | 10 | 159.58 µs | 199.21 µs | 221.25 µs | 249.96 µs | 158.08 µs | 173.88 µs | 1.000 |
-| one rare term | 100 | 183.96 µs | 197.21 µs | 225.33 µs | 235.46 µs | 151.46 µs | 165.00 µs | 1.000 |
-| two mid terms | 10 | 215.50 µs | 237.75 µs | 3.13 ms | 3.32 ms | 221.08 µs | 263.62 µs | 1.000 |
-| two mid terms | 100 | 417.83 µs | 476.88 µs | 3.08 ms | 3.19 ms | 348.12 µs | 404.04 µs | 1.000 |
-| one common term | 10 | 620.04 µs | 717.46 µs | 86.39 ms | 90.12 ms | 409.42 µs | 448.67 µs | 1.000 |
-| one common term | 100 | 1.04 ms | 1.21 ms | 86.54 ms | 89.71 ms | 630.88 µs | 706.08 µs | 1.000 |
-| two clauses, mid + rare | 10 | 5.01 ms | 5.27 ms | 1.95 ms | 2.06 ms | 305.83 µs | 345.46 µs | 0.000 |
-| two clauses, mid + rare | 100 | 3.25 ms | 3.47 ms | 1.99 ms | 2.12 ms | 501.21 µs | 618.42 µs | 0.780 |
-| one label (tied) | 10 | 101.75 µs | 113.58 µs | 10.15 ms | 10.40 ms | 99.46 µs | 122.58 µs | 1.000 |
-| one label (tied) | 100 | 165.46 µs | 176.62 µs | 10.05 ms | 10.21 ms | 161.50 µs | 174.88 µs | 1.000 |
-| two clauses, label + mid | 10 | 4.70 ms | 5.17 ms | 11.92 ms | 12.33 ms | 264.62 µs | 310.42 µs | 0.100 |
-| two clauses, label + mid | 100 | 4.48 ms | 4.76 ms | 11.94 ms | 12.14 ms | 426.46 µs | 509.12 µs | 0.190 |
-<!-- END: bench/diagnostic/fts-fields -->

@@ -136,7 +136,7 @@ src/
 │   ├── vector/            ← IVF + rotation + quantization codecs
 │   └── lazy_source.rs     ← byte-source abstraction for object-store reads
 ├── supertable/            ← table layer (composes many superfiles)
-│   ├── handle.rs          ← Supertable, ArcSwap<Manifest>, writer slot
+│   ├── handle.rs          ← Supertable, ArcSwap<Manifest>, single-writer slot
 │   ├── writer.rs          ← append + commit
 │   ├── manifest/          ← superfile list + Bloom + min/max + partition strategies
 │   ├── query/             ← cross-superfile fanout (fts, vector, sql)
@@ -235,8 +235,7 @@ storage/superfile/supertable layers, which are themselves internal.
 
 - **Entry points** — `connect(uri)` and `connect_with(uri, ConnectOptions)`, returning a `Connection`.
 - `**Connection`** — `create_table`, `open_table`, `drop_table` (purges the table's storage by default; `purge = false` only unregisters it from the catalog and leaves the bytes), `list_tables`, `query_sql`.
-- `**Connection`** (hosted preview, experimental): the operations only Infino Cloud serves, in `src/catalog/hosted.rs` with their request and response types (reached as `infino::hosted::*`): the agent operations `find`, `validate`, `join_keys`, `table_card`, `prompt_cards`, `sub_agent`, `graph_expand`, `graph_facts`, and the load operations `load`, `load_status`, `load_plan_status`, `cancel_load`, `sync`. On a local connection each returns `InfinoError::Unsupported`. The connection-level `load` is the service reading files from a source; it is unrelated to `Supertable::hydrate`.
-- `**Supertable`** (the table handle) — `append`, `update`, `delete`, `schema`, the experimental SQL-only bulk load `hydrate` (takes a `RecordBatchReader`; no-index tables only), plus the sync search surface. All six search methods (`bm25_search`, `bm25_search_fields`, `vector_search`, `hybrid_search`, and the unranked `token_match` / `exact_match`) return Arrow rows (`Vec<RecordBatch>`) and take a `projection: Option<&[&str]>` naming the output columns (`_id`, any visible scalar column, or the trailing `score`); `None` returns the engine-native `_id` + `score` pair (no scalar decode — `_id` reads from its dedicated id pages), and materializing row data is an explicit opt-in by naming the columns to decode. The async kernels and the superfile-local hit representation stay on the internal `SupertableReader`; the public methods resolve to the stable `_id` before returning.
+- `**Supertable`** (the table handle) — `append`, `update`, `delete`, `schema`, the experimental SQL-only bulk load `hydrate` (takes a `RecordBatchReader`; no-index tables only), plus the sync search surface. All five search methods (`bm25_search`, `vector_search`, `hybrid_search`, and the unranked `token_match` / `exact_match`) return Arrow rows (`Vec<RecordBatch>`) and take a `projection: Option<&[&str]>` naming the output columns (`_id`, any visible scalar column, or the trailing `score`); `None` returns the engine-native `_id` + `score` pair (no scalar decode — `_id` reads from its dedicated id pages), and materializing row data is an explicit opt-in by naming the columns to decode. The async kernels and the superfile-local hit representation stay on the internal `SupertableReader`; the public methods resolve to the stable `_id` before returning.
 - `**Supertable`** (maintenance) — `optimize`, `gc`, and the index-repair trio: `reindex`, `reindex_plan` (what a run would repair, without repairing it), and `index_staleness` (what is behind, and what repairing it would cost). All three take `&ReindexOptions`; the latter two write nothing and take no writer slot.
 - **Supporting types** — `ConnectOptions`, `ColdFetchMode`, `IndexSpec`, `Metric`, `BoolMode`, `VectorSearchOptions`, `MutationStats`, `BUILDER_ID`, the `InfinoError` enum returned by the read and write surface, and the per-operation error enums the maintenance surface returns instead (`OptimizeError`, `GcError`, `ReindexError`).
 - **Repair types** — `ReindexOptions` (with `ReindexMode`, `ReindexTarget` and `SuperfileIndex`), and the reports `ReindexReport`, `StalenessReport` and `PlannedRepair`. The option and report types are `#[non_exhaustive]`, so they grow without breaking a caller; build options with `ReindexOptions::rewriting()` / `::reanalyzing()` and the `with_*` setters rather than a struct literal.
@@ -262,7 +261,7 @@ surface.
 When this file and a config file disagree, the config file wins. Authoritative sources:
 
 - `**Cargo.toml`** — dependencies, lint config (`#![deny(clippy::unwrap_used)]` lives in `lib.rs`), test/bench target declarations (`[[test]]` / `[[bench]]` stanzas), feature flags.
-- `**Makefile`** — canonical command set (`check`, `test`, `ci`, `coverage`, `miri`, `asan`, `kani`, `bench`, `bench-quick`, `clean`).
+- `**Makefile`** — canonical command set (`check`, `test`, `ci`, `coverage`, `miri`, `asan`, `bench`, `bench-quick`, `clean`).
 - `**rust-toolchain.toml`** — the exact stable Rust version pinned for this crate.
 - `**.github/workflows/**` — what CI actually runs and fails on.
 - `**docs/architecture/superfile.md**` + `**docs/architecture/supertable.md**` — design-level invariants and the rationale behind major choices.

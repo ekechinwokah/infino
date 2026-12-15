@@ -53,79 +53,50 @@
 //! output and never reaches a caller — a `SELECT`, `GROUP BY` key, or
 //! `MIN`/`MAX` over a string column always comes back `LargeUtf8`.
 
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    mem,
-    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
-    time::Instant,
-};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 
 use arrow::{
     compute::{cast, concat_batches},
     record_batch::RecordBatch,
 };
-use arrow_array::{
-    Array, Decimal128Array, Int64Array, builder::LargeStringBuilder, new_empty_array,
-};
+use arrow_array::{Array, Decimal128Array, Int64Array, new_empty_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
-    catalog::{CatalogProviderList, MemoryCatalogProviderList},
-    common::{
-        Column, DFSchema, ScalarValue,
-        runtime::SpawnedTask,
-        tree_node::{Transformed, TreeNode, TreeNodeRecursion},
-    },
+    common::{Column, DFSchema, ScalarValue, tree_node::TreeNode},
     dataframe::DataFrame,
-    datasource::{DefaultTableSource, provider_as_source},
+    datasource::DefaultTableSource,
     error::DataFusionError,
-    execution::{
-        SessionStateDefaults, TaskContext,
-        context::{SessionContext, SessionState},
-        object_store::ObjectStoreUrl,
-        runtime_env::RuntimeEnv,
-    },
+    execution::{TaskContext, context::SessionContext},
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalTableSource, TableScan, lit,
-        simplify::SimplifyContext, utils::split_conjunction,
+        Expr, ExprFunctionExt, LogicalPlan, lit, simplify::SimplifyContext,
+        utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
 };
 use futures::future::try_join_all;
+use tokio::runtime::Handle;
 use uuid::Uuid;
 
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
     InfinoError,
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context},
+    memory::{ConnectionMemoryBudget, budgeted_session_context},
     runtime_metrics::op_stats::{self, OpStatsCollector},
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
         manifest::ManifestSnapshot,
         query::{
-            covered_agg::{
-                CoveredAggregateRewrite, LiveTermCounts, is_keyword_column, lone_not_null_column,
-                non_null_count, prepare_aggregate_inputs, term_count_inputs,
-                term_counts_worth_reading, value_counts_from_statistics,
-            },
+            covered_agg::{CoveredAggregateRewrite, value_counts_nulls},
             exec::{
-                common::{collect_plan_metered, run_within_process_limit},
-                fields_exec::register_bm25_fields,
-                fts_exec::register_bm25,
-                hybrid_exec::register_hybrid_search,
-                match_exec::{MatchTopK, register_match},
+                common::collect_plan_metered, fts_exec::register_bm25,
+                hybrid_exec::register_hybrid_search, match_exec::register_match,
                 vector_exec::register_vector_search,
             },
-            json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
-            range_counts::RangeBucket,
             range_top_k::RangeTopK,
-            scalar_cache::ByteLru,
-            text_match::{BindTextMatch, register_text_match},
-            word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
         schema::sql_schema,
@@ -205,93 +176,8 @@ pub(crate) fn value_count_exprs(column: &str) -> (Vec<Expr>, Vec<Expr>) {
     )
 }
 
-/// Value-count rows of `schema`: each value with its count, then a null-keyed
-/// row counting `nulls` when there are any. `None` when a count is past what
-/// the count column holds.
-fn value_counts_batch(
-    schema: &SchemaRef,
-    counts: impl IntoIterator<Item = (ScalarValue, u64)>,
-    nulls: u64,
-) -> Result<Option<RecordBatch>, QueryError> {
-    let value_type = schema.field(0).data_type();
-    let mut values = Vec::new();
-    let mut tallies = Vec::new();
-    let null_group = (nulls > 0).then_some((ScalarValue::Null, nulls));
-    for (value, count) in counts.into_iter().chain(null_group) {
-        let Ok(count) = i64::try_from(count) else {
-            return Ok(None);
-        };
-        let value = match value.is_null() {
-            true => ScalarValue::try_from(value_type),
-            false => value.cast_to(value_type),
-        };
-        values.push(value.map_err(QueryError::DataFusion)?);
-        tallies.push(count);
-    }
-    // A table with no rows has neither a value nor a null.
-    let values = if values.is_empty() {
-        new_empty_array(value_type)
-    } else {
-        ScalarValue::iter_to_array(values).map_err(QueryError::DataFusion)?
-    };
-    RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![values, Arc::new(Int64Array::from(tallies))],
-    )
-    .map(Some)
-    .map_err(QueryError::internal)
-}
-
-/// [`value_counts_batch`] for values held as UTF-8 bytes, as terms are:
-/// each value of `counts` above zero, then a null-keyed row counting `nulls`
-/// when there are any. Each column is built in one pass, not one scalar per
-/// value, which is slow with many distinct values.
-/// `None` when a value is not UTF-8 or a count is past what the count column
-/// holds.
-pub(crate) fn term_counts_batch(
-    schema: &SchemaRef,
-    counts: &HashMap<Vec<u8>, u64>,
-    nulls: u64,
-) -> Result<Option<RecordBatch>, QueryError> {
-    let held = || counts.iter().filter(|(_, count)| **count > 0);
-    let (terms, bytes) = held().fold((0, 0), |(terms, bytes), (term, _)| {
-        (terms + 1, bytes + term.len())
-    });
-    let rows = terms + usize::from(nulls > 0);
-    let mut values = LargeStringBuilder::with_capacity(rows, bytes);
-    let mut tallies = Vec::with_capacity(rows);
-    for (term, &count) in held() {
-        let (Ok(text), Ok(count)) = (str::from_utf8(term), i64::try_from(count)) else {
-            return Ok(None);
-        };
-        values.append_value(text);
-        tallies.push(count);
-    }
-    if nulls > 0 {
-        let Ok(count) = i64::try_from(nulls) else {
-            return Ok(None);
-        };
-        values.append_null();
-        tallies.push(count);
-    }
-    let value_type = schema.field(0).data_type();
-    // A table with no rows has neither a value nor a null.
-    let values = if rows == 0 {
-        new_empty_array(value_type)
-    } else {
-        cast(&values.finish(), value_type).map_err(QueryError::internal)?
-    };
-    RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![values, Arc::new(Int64Array::from(tallies))],
-    )
-    .map(Some)
-    .map_err(QueryError::internal)
-}
-
 /// The rows of a `GROUP BY column, COUNT(*)` as one batch of `schema`
-/// ([`value_count_schema`]): each column found by its name, since a hosted
-/// table answers the count first, and cast to its type there, so a string
+/// ([`value_count_schema`]): each column cast to its type there, so a string
 /// the scan read as a view comes back as the table holds it.
 pub(crate) fn conform_value_counts(
     batches: &[RecordBatch],
@@ -300,13 +186,11 @@ pub(crate) fn conform_value_counts(
     let conformed = batches
         .iter()
         .map(|batch| {
-            let columns = schema
-                .fields()
+            let columns = batch
+                .columns()
                 .iter()
-                .map(|field| {
-                    let column = batch.column(batch.schema_ref().index_of(field.name())?);
-                    cast(column, field.data_type())
-                })
+                .zip(schema.fields())
+                .map(|(column, field)| cast(column, field.data_type()))
                 .collect::<Result<Vec<_>, _>>()?;
             RecordBatch::try_new(Arc::clone(schema), columns)
         })
@@ -318,380 +202,48 @@ pub(crate) fn conform_value_counts(
 /// Maximum distinct scalar SQL statements cached per manifest snapshot.
 const SQL_LOGICAL_PLAN_CACHE_ENTRIES: usize = 64;
 
-/// Cache only plans that scan at least one table and whose table scans,
-/// subqueries' included, all use [`SupertableProvider`].
+/// Cache only plans whose table scans all use [`SupertableProvider`].
 ///
 /// Search TVF providers hold a live reader in their logical plan. Caching
 /// those plans on `SupertableInner` would create a reference cycle; scalar
 /// providers own only the pinned manifest and storage/cache handles.
 fn cacheable_scalar_plan(plan: &LogicalPlan) -> bool {
-    let mut catalog_tables_only = true;
-    let mut found_scan = false;
-    let walked = plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::TableScan(scan) = node {
-            found_scan = true;
-            let catalog_table = scan
-                .source
-                .downcast_ref::<DefaultTableSource>()
-                .is_some_and(|s| {
-                    s.table_provider
-                        .downcast_ref::<SupertableProvider>()
-                        .is_some()
-                });
-            if !catalog_table {
-                catalog_tables_only = false;
-                return Ok(TreeNodeRecursion::Stop);
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    walked.is_ok() && catalog_tables_only && found_scan
-}
-
-/// Most bytes a connection's kept statements hold together, when its memory
-/// budget has room for them; past it the least recently run go first.
-const STATEMENT_PLANS_BYTES: usize = 16 * 1024 * 1024;
-
-/// Most bytes one kept statement may hold: a statement past it, a long `IN`
-/// list say, is parsed again each time it runs rather than kept.
-pub(crate) const STATEMENT_PLAN_MAX_BYTES: usize = 1024 * 1024;
-
-/// The share of the connection's memory budget, in percent, past which no
-/// statement is kept: a kept plan only saves parsing, so it never takes the
-/// room a query needs.
-const STATEMENT_PLANS_BUDGET_SHARE_PERCENT: usize = 10;
-
-/// What a kept statement's parse found about its tables, for a later run to
-/// register them as the parse would have: the catalog tables it names,
-/// whether running it reads their data, whether it can use their column
-/// statistics, and whether it shows their columns' declared types.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct KeptTables {
-    pub(crate) names: Vec<String>,
-    pub(crate) reads_data: bool,
-    pub(crate) statistics: bool,
-    pub(crate) declared_types: bool,
-}
-
-/// A kept statement: what its parse found about its tables, its parsed
-/// plan, and the bytes it holds against the connection's budget, given back
-/// when it is dropped.
-struct KeptStatement {
-    tables: KeptTables,
-    plan: LogicalPlan,
-    _reservation: Reservation,
-}
-
-/// A connection's parsed statements, by their text: the logical plan a
-/// statement parses to, before any optimization, and the catalog tables it
-/// names. Parsing and building that plan is a fifth of a small statement's
-/// planning; the optimizer and the physical planner still run for every
-/// statement, on its own snapshot of each table.
-///
-/// A plan is kept only when every table it scans, its subqueries' included,
-/// is a catalog table ([`cacheable_scalar_plan`]'s rule): a search function's
-/// relation holds a live reader. A kept plan scans a placeholder carrying
-/// only the table's schema, so it pins no snapshot; [`Self::bind`] puts the
-/// statement's own tables back.
-///
-/// Bounded by bytes ([`statement_bytes`]): at most
-/// [`STATEMENT_PLANS_BYTES`] together, the least recently run statement
-/// dropped first to make room, and no statement past
-/// [`STATEMENT_PLAN_MAX_BYTES`]. Each kept statement's bytes are reserved
-/// against the connection's memory budget, within
-/// [`STATEMENT_PLANS_BUDGET_SHARE_PERCENT`] of it, and every kept statement
-/// is given back when the budget needs room for something else.
-pub(crate) struct StatementPlans {
-    budget: Arc<ConnectionMemoryBudget>,
-    plans: ByteLru<String, Arc<KeptStatement>>,
-}
-
-impl StatementPlans {
-    /// An empty cache charging `budget`, registered to give its plans back
-    /// when the budget needs the room.
-    pub(crate) fn new(budget: &Arc<ConnectionMemoryBudget>) -> Arc<Self> {
-        Self::with_max_bytes(budget, STATEMENT_PLANS_BYTES)
-    }
-
-    /// [`Self::new`], holding at most `max_bytes` of statements together.
-    pub(crate) fn with_max_bytes(
-        budget: &Arc<ConnectionMemoryBudget>,
-        max_bytes: usize,
-    ) -> Arc<Self> {
-        let plans = Arc::new(Self {
-            budget: Arc::clone(budget),
-            plans: ByteLru::new(max_bytes),
-        });
-        let holder: Weak<Self> = Arc::downgrade(&plans);
-        budget.register_reclaim(holder);
-        plans
-    }
-
-    /// What `sql`'s parse found about its tables, and its parsed plan, when
-    /// kept.
-    pub(crate) fn get(&self, sql: &str) -> Option<(KeptTables, LogicalPlan)> {
-        let kept = self.plans.get(&sql.to_owned())?;
-        Some((kept.tables.clone(), kept.plan.clone()))
-    }
-
-    /// Keep `plan`, what `sql` parses to, with what the parse found about
-    /// its `tables`, when every table it scans is a catalog table, it holds
-    /// no more than [`STATEMENT_PLAN_MAX_BYTES`], and the connection's budget
-    /// has room.
-    pub(crate) fn keep(&self, sql: &str, tables: KeptTables, plan: &LogicalPlan) {
-        if !cacheable_scalar_plan(plan) {
-            return;
-        }
-        let bytes = statement_bytes(sql, &tables.names, plan);
-        if bytes > STATEMENT_PLAN_MAX_BYTES {
-            return;
-        }
-        let Ok(stripped) = plan
-            .clone()
-            .transform_up_with_subqueries(|node| match node {
-                LogicalPlan::TableScan(scan) => {
-                    let source = Arc::new(LogicalTableSource::new(scan.source.schema()));
-                    Ok(Transformed::yes(LogicalPlan::TableScan(TableScan {
-                        source,
-                        ..scan
-                    })))
-                }
-                other => Ok(Transformed::no(other)),
-            })
-        else {
-            return;
-        };
-        let Some(reservation) = self
-            .budget
-            .try_reserve_within_share(bytes, STATEMENT_PLANS_BUDGET_SHARE_PERCENT)
-        else {
-            return;
-        };
-        let kept = KeptStatement {
-            tables,
-            plan: stripped.data,
-            _reservation: reservation,
-        };
-        self.plans.insert(sql.to_owned(), Arc::new(kept), bytes);
-    }
-
-    /// How many statements are kept.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.plans.len()
-    }
-
-    /// The bytes the kept statements hold against the budget.
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.plans.bytes()
-    }
-
-    /// `plan`, a kept one, scanning the tables registered in `ctx` in place of
-    /// its placeholders, or `None` when a table is missing from `ctx` or its
-    /// schema is no longer the one the plan was parsed against: the
-    /// statement is then parsed again.
-    pub(crate) async fn bind(
-        plan: LogicalPlan,
-        ctx: &SessionContext,
-    ) -> Result<Option<LogicalPlan>, DataFusionError> {
-        let mut names = Vec::new();
-        plan.apply_with_subqueries(|node| {
-            if let LogicalPlan::TableScan(scan) = node {
-                names.push(scan.table_name.clone());
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        let mut tables = HashMap::new();
-        for name in names {
-            if tables.contains_key(&name) {
-                continue;
-            }
-            let Ok(provider) = ctx.table_provider(name.clone()).await else {
-                return Ok(None);
+    fn visit(plan: &LogicalPlan, found_scan: &mut bool) -> bool {
+        if let LogicalPlan::TableScan(scan) = plan {
+            let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+                return false;
             };
-            tables.insert(name, provider);
-        }
-        let mut stale = false;
-        let bound = plan.transform_up_with_subqueries(|node| match node {
-            LogicalPlan::TableScan(scan) => {
-                let provider = &tables[&scan.table_name];
-                if provider.schema() != scan.source.schema() {
-                    stale = true;
-                    return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-                }
-                let source = provider_as_source(Arc::clone(provider));
-                Ok(Transformed::yes(LogicalPlan::TableScan(TableScan {
-                    source,
-                    ..scan
-                })))
+            if source
+                .table_provider
+                .downcast_ref::<SupertableProvider>()
+                .is_none()
+            {
+                return false;
             }
-            other => Ok(Transformed::no(other)),
-        })?;
-        Ok((!stale).then_some(bound.data))
+            *found_scan = true;
+        }
+        plan.inputs()
+            .into_iter()
+            .all(|input| visit(input, found_scan))
     }
-}
 
-impl Reclaim for StatementPlans {
-    /// Drop every kept statement: each is parsed again the next time it runs.
-    fn reclaim(&self) {
-        self.plans.clear();
-    }
-}
-
-/// About the heap a kept statement holds: its text and table names, and for
-/// each node of its plan, subqueries' included, the node, its output
-/// schema's fields and its expressions, a literal with its own heap (a long
-/// string, a list). A schema a node shares with its input is counted again,
-/// so this errs high.
-pub(crate) fn statement_bytes(sql: &str, tables: &[String], plan: &LogicalPlan) -> usize {
-    let mut bytes = sql.len()
-        + tables
-            .iter()
-            .map(|t| size_of::<String>() + t.len())
-            .sum::<usize>();
-    let _ = plan.apply_with_subqueries(|node| {
-        bytes += size_of::<LogicalPlan>();
-        bytes += node
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| size_of::<Field>() + f.name().len())
-            .sum::<usize>();
-        node.apply_expressions(|expr| {
-            expr.apply(|e| {
-                bytes += size_of::<Expr>();
-                if let Expr::Literal(value, _) = e {
-                    bytes += value.size().saturating_sub(size_of::<ScalarValue>());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })
-    });
-    bytes
+    let mut found_scan = false;
+    visit(plan, &mut found_scan) && found_scan
 }
 
 /// The SQL context every entry point plans in: DataFusion's memory gated on `budget`, plus the
 /// covered-aggregate rewrite, which answers covered aggregates from manifest statistics and scans
 /// only the boundary segments. One constructor, so a query plans the same way whichever API
-/// (`Connection::query_sql` or a reader's) it arrives through. Its operators spill through
-/// `spill` when the connection has a disk cache folder.
+/// (`Connection::query_sql` or a reader's) it arrives through.
 pub(crate) fn sql_session_context(
     budget: &Arc<ConnectionMemoryBudget>,
-    spill: Option<&SqlSpill>,
 ) -> Result<SessionContext, DataFusionError> {
-    let ctx = budgeted_session_context(budget, spill)?;
+    let ctx = budgeted_session_context(budget)?;
     // Appended after the built-in rules, so they see pushed-down, normalized
     // plans: a `LIMIT` already folded into its sort as the fetch.
-    // A distinct over the words of a text near a target, read as a filter on its rows, ahead
-    // of the rules below and of the next pass's filter pushdown.
-    ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
-    ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
+    ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
-    ctx.add_optimizer_rule(Arc::new(MatchTopK));
-    // Each `text_match` call split by the analyzer of the column it reads,
-    // before the optimizer pushes it into a scan.
-    ctx.add_analyzer_rule(Arc::new(BindTextMatch));
-    // JSON accessors for text columns that hold a JSON document. Scalar
-    // functions belong to the session, not to a table, so every copy of a
-    // template carries them.
-    register_json_functions(&ctx);
     Ok(ctx)
-}
-
-/// [`sql_session_context`] built once and handed out as a copy per
-/// context: its configuration, its optimizer rules and DataFusion's
-/// function library are the same for every statement on a connection, so
-/// copying them skips rebuilding that setup for each statement. Each copy
-/// gets a catalog list of its own, so the tables and table functions one
-/// context registers are never seen by another.
-///
-/// The one way a SQL session is set up: a connection keeps one for its
-/// statements, and a table handle one for its readers' contexts (see
-/// [`SupertableReader::sql_session_context`]).
-#[derive(Default)]
-pub(crate) struct SessionTemplate(OnceLock<SessionState>);
-
-impl SessionTemplate {
-    /// A context for one statement, as [`sql_session_context`] builds it,
-    /// with an empty catalog of its own. `budget` and `spill` are the same
-    /// on every call to one template (its connection's, or its table's), so
-    /// the first call's build serves them all.
-    pub(crate) fn context(
-        &self,
-        budget: &Arc<ConnectionMemoryBudget>,
-        spill: Option<&SqlSpill>,
-    ) -> Result<SessionContext, DataFusionError> {
-        let template = match self.0.get() {
-            Some(template) => template,
-            None => {
-                let built = sql_session_context(budget, spill)?.state();
-                self.0.get_or_init(|| built)
-            }
-        };
-        // A copy of the template shares its catalog list: a fresh list, with
-        // the default catalog and schema the template was built with.
-        let mut state = template.clone();
-        let catalogs = MemoryCatalogProviderList::new();
-        let default_catalog = SessionStateDefaults::default_catalog(
-            state.config(),
-            state.table_factories(),
-            state.runtime_env(),
-        );
-        catalogs.register_catalog(
-            state.config().options().catalog.default_catalog.clone(),
-            Arc::new(default_catalog),
-        );
-        state.register_catalog_list(Arc::new(catalogs));
-        // It shares the template's runtime too, whose object-store registry
-        // keeps what a scan registers until it is removed.
-        let stores = StatementStores {
-            runtime: Arc::clone(state.runtime_env()),
-            urls: Mutex::default(),
-        };
-        state.config_mut().set_extension(Arc::new(stores));
-        Ok(SessionContext::new_with_state(state))
-    }
-
-    /// The session this template has built, if a context has been asked of it.
-    #[cfg(test)]
-    pub(crate) fn built(&self) -> Option<&SessionState> {
-        self.0.get()
-    }
-}
-
-/// The object stores one context's scans registered in the runtime it shares
-/// with every other copy of its [`SessionTemplate`], removed from it when the
-/// context's last session handle is dropped. A connection's statement drops
-/// its context when it returns, fails or is cancelled, and after a planning
-/// task it abandoned has stopped; a reader's cached context is dropped once
-/// a newer snapshot replaces it and the statements using it are done. Scans
-/// register under URLs unique to their provider, so removing them touches no
-/// other context's.
-pub(crate) struct StatementStores {
-    runtime: Arc<RuntimeEnv>,
-    urls: Mutex<HashSet<ObjectStoreUrl>>,
-}
-
-impl StatementStores {
-    /// Note that a scan of this statement registered `url`.
-    pub(crate) fn record(&self, url: &ObjectStoreUrl) {
-        self.urls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(url.clone());
-    }
-}
-
-impl Drop for StatementStores {
-    fn drop(&mut self) {
-        let urls = self.urls.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for url in urls.drain() {
-            // Every recorded URL was registered and only this removes it, so
-            // the store is always there to remove; the store is what drops.
-            drop(self.runtime.deregister_object_store(url.as_ref()));
-        }
-    }
 }
 
 impl SupertableReader {
@@ -711,23 +263,17 @@ impl SupertableReader {
             .sql_logical_plan_cache()
             .lock()
             .expect("sql logical-plan cache mutex poisoned");
-        // Plans hold their table's provider, so replaced ones are dropped after the lock, as in
-        // `sql_session_context`.
-        let mut replaced = None;
         if guard
             .as_ref()
             .is_none_or(|(manifest, _)| !Arc::ptr_eq(manifest, self.manifest()))
         {
-            replaced = guard.replace((Arc::clone(self.manifest()), Default::default()));
+            *guard = Some((Arc::clone(self.manifest()), Default::default()));
         }
         let (_, plans) = guard.as_mut().expect("cache initialized above");
-        let mut cleared = None;
         if plans.len() >= SQL_LOGICAL_PLAN_CACHE_ENTRIES && !plans.contains_key(&sql) {
-            cleared = Some(mem::take(plans));
+            plans.clear();
         }
-        let same_text = plans.insert(sql, plan);
-        drop(guard);
-        drop((replaced, cleared, same_text));
+        plans.insert(sql, plan);
     }
 
     /// Run a SQL query against this reader's pinned snapshot.
@@ -775,6 +321,7 @@ impl SupertableReader {
         // snapshot — the pushdown-aware SupertableProvider plus the
         // search TVFs. See [`SupertableReader::sql_session_context`].
         let ctx = self.sql_session_context()?;
+        let tombstone_prefetch = self.tombstone_prefetch();
         let cached_plan = self.cached_sql_logical_plan(sql);
         let cache_reader = self.clone();
         // Picked up on the caller's thread, like reader mint: the drive
@@ -783,13 +330,20 @@ impl SupertableReader {
         // context still report the plan's CPU — the meter rides the
         // wrapper below, not the context.
         let op_stats = op_stats::current();
-        let collector = op_stats.clone();
 
         let sql = sql.to_owned();
         let drive = async move {
             // The scan runs strings as `Utf8View`; `expand_views_at_output`
             // (set in `budgeted_session_context`) coerces them back to
             // `LargeUtf8` at the plan output, so the result carries no view.
+            // Exact manifest statistics can eliminate an unfiltered aggregate
+            // before `TableProvider::scan` runs, but only after every
+            // superfile's delete view is known. The ordinary scan performs the
+            // same prefetch; doing it before planning lets repeated aggregate
+            // queries avoid constructing a Parquet plan altogether.
+            if let Some((cache, ids)) = tombstone_prefetch {
+                cache.prefetch(&ids, Instant::now()).await;
+            }
             let df = match cached_plan {
                 Some(plan) => ctx
                     .execute_logical_plan(plan)
@@ -804,10 +358,6 @@ impl SupertableReader {
                     df
                 }
             };
-            // The plan is optimized when it is made physical, below: an
-            // aggregate's inputs (parts, deleted rows) are read first, so the
-            // rewrite can answer it from manifest statistics.
-            prepare_aggregate_inputs(df.logical_plan(), &ctx.state()).await?;
             // Meter the executed plan on the thread-CPU clock, the same
             // way the catalog path does. The context is cached and
             // deliberately carries no collector, so without this the
@@ -815,7 +365,11 @@ impl SupertableReader {
             Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await
         };
 
-        self.block_on_statement(collector, drive)
+        // Drive through the shared sync→async bridge: ambient
+        // runtime → block_in_place on the ambient handle; otherwise
+        // the lazily-built owned query_runtime. See
+        // [`SupertableReader::block_on`].
+        self.block_on(drive)
     }
 
     /// The tombstone cache and every superfile of a fully loaded snapshot,
@@ -835,10 +389,7 @@ impl SupertableReader {
     ///
     /// Read from the manifest's per-file value counts with no statement
     /// planned when those describe every live row
-    /// ([`Self::value_counts_from_stats`]), else, on a `keyword` column with
-    /// enough rows per value for its term counts to cost less than a scan
-    /// ([`term_counts_worth_reading`]), from the term index
-    /// ([`Self::value_counts_from_terms`]); otherwise the grouped count runs,
+    /// ([`Self::value_counts_from_stats`]); otherwise the grouped count runs,
     /// built as a plan.
     pub(crate) fn value_counts(&self, column: &str) -> Result<RecordBatch, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
@@ -851,14 +402,8 @@ impl SupertableReader {
         if let Some(batch) = self.value_counts_from_stats(column, &schema)? {
             return Ok(batch);
         }
-        if self.block_on(term_counts_worth_reading(self.manifest(), column))
-            && let Some(batch) = self.value_counts_from_terms(column, &schema)?
-        {
-            return Ok(batch);
-        }
         let ctx = self.sql_session_context()?;
         let op_stats = op_stats::current();
-        let collector = op_stats.clone();
         let (group, aggregate) = value_count_exprs(column);
         let drive = async move {
             let df = ctx
@@ -866,10 +411,9 @@ impl SupertableReader {
                 .await
                 .and_then(|table| table.aggregate(group, aggregate))
                 .map_err(QueryError::DataFusion)?;
-            prepare_aggregate_inputs(df.logical_plan(), &ctx.state()).await?;
             Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await
         };
-        conform_value_counts(&self.block_on_statement(collector, drive)?, &schema)
+        conform_value_counts(&self.block_on(drive)?, &schema)
     }
 
     /// [`Self::value_counts`] from the manifest's statistics alone, as rows
@@ -891,83 +435,46 @@ impl SupertableReader {
             self.block_on(cache.prefetch(&ids, Instant::now()));
         }
         let provider = op_stats::suppressed(|| self.sql_provider());
-        let Some((counts, nulls)) = value_counts_from_statistics(&provider, column) else {
+        let Some(Some(nulls)) = value_counts_nulls(&provider, column) else {
             return Ok(None);
         };
-        value_counts_batch(schema, counts, nulls)
-    }
-
-    /// [`Self::value_counts`] for a `keyword` column, from the term index:
-    /// there each term is one whole value, so a term's document count in a
-    /// superfile is the rows holding that value. The deleted rows' values
-    /// are taken off and the nulls added, both from the statistics. `None`
-    /// on another analyzer, when those statistics are not exact (see
-    /// [`term_count_inputs`]), or when the terms do not fit the connection
-    /// memory budget (see [`Self::term_doc_counts`]).
-    pub(crate) fn value_counts_from_terms(
-        &self,
-        column: &str,
-        schema: &SchemaRef,
-    ) -> Result<Option<RecordBatch>, QueryError> {
-        if !is_keyword_column(self.manifest(), column) {
-            return Ok(None);
-        }
-        let provider = op_stats::suppressed(|| self.sql_provider());
-        let state = self.sql_session_context()?.state();
-        let Some(live) = self.block_on(self.live_term_counts(&provider, &state, column))? else {
+        let Some(counts) = provider.exact_value_counts(column) else {
             return Ok(None);
         };
-        // The counts stay charged to the budget until the rows are built.
-        term_counts_batch(schema, live.counts.counts(), live.nulls)
-    }
-
-    /// A `keyword` column's live rows by value, from the term index, read
-    /// through `provider`: each term's document count, less what the deleted
-    /// rows held, and the live nulls from the statistics. What
-    /// [`Self::value_counts_from_terms`] and the covered-aggregate rewrite
-    /// answer from (see [`prepare_aggregate_inputs`]). `None` on another
-    /// analyzer, when the statistics are not exact (see
-    /// [`term_count_inputs`]), or when the terms do not fit the connection
-    /// memory budget (see [`Self::term_doc_counts`]).
-    pub(crate) async fn live_term_counts(
-        &self,
-        provider: &SupertableProvider,
-        state: &SessionState,
-        column: &str,
-    ) -> Result<Option<LiveTermCounts>, QueryError> {
-        if !is_keyword_column(self.manifest(), column) {
-            return Ok(None);
-        }
-        let Some(inputs) = term_count_inputs(provider, state, column).await else {
-            return Ok(None);
-        };
-        let Some(mut counts) = self.term_doc_counts(column, inputs.files).await? else {
-            return Ok(None);
-        };
-        for (value, deleted) in inputs.deleted {
-            let held = value.try_as_str().flatten();
-            let Some(count) = held.and_then(|text| counts.get_mut(text.as_bytes())) else {
+        let value_type = schema.field(0).data_type();
+        let mut values = Vec::with_capacity(counts.entries().len() + 1);
+        let mut tallies = Vec::with_capacity(counts.entries().len() + 1);
+        let null_group = (nulls > 0).then_some((ScalarValue::Null, nulls));
+        for (value, count) in counts.entries().iter().chain(null_group.as_ref()) {
+            let Ok(count) = i64::try_from(*count) else {
                 return Ok(None);
             };
-            let Some(live) = count.checked_sub(deleted) else {
-                return Ok(None);
+            let value = match value.is_null() {
+                true => ScalarValue::try_from(value_type),
+                false => value.cast_to(value_type),
             };
-            *count = live;
+            values.push(value.map_err(QueryError::DataFusion)?);
+            tallies.push(count);
         }
-        Ok(Some(LiveTermCounts {
-            counts,
-            nulls: inputs.nulls,
-            deleted_rows: inputs.deleted_rows,
-        }))
+        // A table with no rows has neither a value nor a null.
+        let values = if values.is_empty() {
+            new_empty_array(value_type)
+        } else {
+            ScalarValue::iter_to_array(values).map_err(QueryError::DataFusion)?
+        };
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![values, Arc::new(Int64Array::from(tallies))],
+        )
+        .map(Some)
+        .map_err(QueryError::internal)
     }
 
     /// The live rows each of `predicates` holds, in order, exactly as
     /// `SELECT COUNT(*) FILTER (WHERE p) ...` counts them.
     ///
     /// Counted with no statement planned when every predicate, simplified, is
-    /// `column IS NOT NULL` alone, which the manifest's null counts answer
-    /// for every superfile, or one interval on one range-indexed column
-    /// (perhaps beside `IS NOT NULL` on it), or the literal `true` (every
+    /// one interval on one range-indexed column, or the literal `true` (every
     /// live row), and every superfile it keeps carries that column's range
     /// index ([`Self::count_where_from_index`]). Otherwise the counts run as
     /// one aggregate, built as a plan; a predicate holding a subquery, which
@@ -984,31 +491,17 @@ impl SupertableReader {
                 .with_schema(Arc::new(schema))
                 .build(),
         );
-        // A predicate already one interval on a range-indexed column counts
-        // as it is: simplifying it, a pass of the optimizer's rules each,
-        // would cost a histogram of thousands of buckets more than counting.
-        let provider = op_stats::suppressed(|| self.sql_provider());
         let predicates = predicates
             .iter()
-            .map(|predicate| match provider.counted_range(predicate) {
-                Some(_) => Ok(predicate.clone()),
-                None => simplifier.simplify(predicate.clone()),
-            })
+            .map(|predicate| simplifier.simplify(predicate.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| QueryError::InvalidQuery(format!("count_where: {e}")))?;
-        if let Some(counts) = self.count_where_from_index(&provider, &predicates)? {
+        if let Some(counts) = self.count_where_from_index(&predicates)? {
             return Ok(counts);
         }
         // A FILTER clause cannot hold a subquery: a predicate that reads
-        // another relation is counted under its own WHERE. So is one with a
-        // `text_match`, which the scan answers from the postings under a
-        // WHERE but a FILTER clause would evaluate on every row, and a lone
-        // predicate, which a WHERE counts the same and lets the scan narrow.
-        if predicates.len() == 1
-            || predicates.iter().any(|p| {
-                holds_subquery(p) || crate::supertable::query::text_match::holds_text_match(p)
-            })
-        {
+        // another relation is counted under its own WHERE.
+        if predicates.iter().any(holds_subquery) {
             return predicates
                 .into_iter()
                 .map(|predicate| {
@@ -1032,7 +525,6 @@ impl SupertableReader {
     ) -> Result<Vec<RecordBatch>, QueryError> {
         let ctx = self.sql_session_context()?;
         let op_stats = op_stats::current();
-        let collector = op_stats.clone();
         let drive = async move {
             let df = ctx
                 .table(TABLE_NAME)
@@ -1045,55 +537,19 @@ impl SupertableReader {
                 .map_err(QueryError::DataFusion)?;
             Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await
         };
-        self.block_on_statement(collector, drive)
+        self.block_on(drive)
     }
 
-    /// [`Self::count_where`] from the manifest's statistics, the range index
-    /// and the tombstones alone. A lone `column IS NOT NULL` is the column's
-    /// non-null rows, from each superfile's null count when those answer
-    /// for every superfile ([`non_null_count`]), else from the range index
-    /// as any other predicate. `None` when a predicate is neither answered
-    /// so nor one interval on one range-indexed column nor the literal
-    /// `true`, or a superfile it keeps has no range index over the column.
-    /// `provider` is the caller's [`Self::sql_provider`], so one call builds
-    /// it once.
-    fn count_where_from_index(
-        &self,
-        provider: &SupertableProvider,
-        predicates: &[Expr],
-    ) -> Result<Option<Vec<u64>>, QueryError> {
+    /// [`Self::count_where`] from the range index, the manifest and the
+    /// tombstones alone. `None` when a predicate is not one interval on one
+    /// range-indexed column nor the literal `true`, or a superfile it keeps
+    /// has no range index over the column.
+    fn count_where_from_index(&self, predicates: &[Expr]) -> Result<Option<Vec<u64>>, QueryError> {
         // One read of each superfile's deleted rows for every predicate, so
         // the counts agree with each other as one aggregate's would.
-        let provider = op_stats::suppressed(|| provider.reading_tombstones_once());
-        // Each predicate's count when the statistics give it, else what the
-        // index counts it from.
-        let mut known = vec![None; predicates.len()];
-        if predicates
-            .iter()
-            .any(|predicate| lone_not_null_column(predicate).is_some())
-        {
-            // The statistics answer from the whole manifest in memory, each
-            // superfile's deleted rows and those rows' statistics; the count
-            // reads them anyway. Only fetching them waits on the runtime.
-            let state = self.sql_session_context()?.state();
-            self.block_on(async {
-                provider.load_every_part().await?;
-                if provider.may_have_deletes() {
-                    provider.prefetch_listed_tombstones().await;
-                }
-                for (predicate, count) in predicates.iter().zip(&mut known) {
-                    if let Some(column) = lone_not_null_column(predicate) {
-                        *count = non_null_count(&provider, &state, column).await;
-                    }
-                }
-                Ok::<_, QueryError>(())
-            })?;
-        }
+        let provider = op_stats::suppressed(|| self.sql_provider()).reading_tombstones_once();
         let mut counted = Vec::with_capacity(predicates.len());
-        for (predicate, count) in predicates.iter().zip(&known) {
-            if count.is_some() {
-                continue;
-            }
+        for predicate in predicates {
             if matches!(
                 predicate,
                 Expr::Literal(ScalarValue::Boolean(Some(true)), _)
@@ -1107,56 +563,20 @@ impl SupertableReader {
             let filters = split_conjunction(predicate).into_iter().cloned().collect();
             counted.push((Some(range), filters));
         }
-        // Intervals on one range-indexed column (a histogram's buckets) are
-        // counted in one pass, each superfile's range index read once for
-        // all of them; any other mix, one predicate at a time.
-        let buckets: Vec<RangeBucket> = counted
-            .into_iter()
-            .map(|(range, filters)| RangeBucket {
-                name: String::new(),
-                range,
-                filters,
-            })
-            .collect();
         let provider = &provider;
-        let batched = self
-            .block_on(provider.batched_range_counts(&buckets))
+        let counts = self
+            .block_on(try_join_all(counted.iter().map(|(range, filters)| {
+                provider.indexed_rows(range.as_ref(), filters)
+            })))
             .map_err(QueryError::DataFusion)?;
-        let mut indexed = match batched {
-            Some(counts) => counts.into_iter().map(Some).collect::<Vec<_>>(),
-            None => self
-                .block_on(try_join_all(buckets.iter().map(|bucket| {
-                    provider.indexed_rows(bucket.range.as_ref(), &bucket.filters)
-                })))
-                .map_err(QueryError::DataFusion)?,
-        }
-        .into_iter();
-        Ok(known
-            .into_iter()
-            .map(|count| count.or_else(|| indexed.next().flatten()))
-            .collect())
+        Ok(counts.into_iter().collect())
     }
 
     /// The pushdown-aware provider over this reader's pinned snapshot,
     /// merging value counts through the table's carried sums.
     fn sql_provider(&self) -> SupertableProvider {
-        self.sql_provider_over(self.sql_schemas().scan().clone())
-    }
-
-    /// [`Self::sql_provider`] planning against the column types the table
-    /// declares, not the string views the scan reads. For a statement that
-    /// shows the table's columns (`DESCRIBE`, `information_schema`), which
-    /// must report the declared types.
-    fn declared_sql_provider(&self) -> SupertableProvider {
-        self.sql_provider_over(self.sql_schemas().scalar().clone())
-    }
-
-    /// The provider over this reader's pinned snapshot, planning against
-    /// `schema`.
-    fn sql_provider_over(&self, schema: SchemaRef) -> SupertableProvider {
-        SupertableProvider::new(schema, self)
+        SupertableProvider::new(self.sql_schemas().scan().clone(), self)
             .with_value_count_carry(self.value_count_carry())
-            .with_deleted_stats(self.deleted_stats())
     }
 
     /// Build (or reuse the cached) [`SessionContext`] for the
@@ -1199,11 +619,7 @@ impl SupertableReader {
         }
 
         let ctx = op_stats::suppressed(|| self.build_session_context(reader))?;
-        let replaced = guard.replace((Arc::clone(&manifest), ctx.clone()));
-        // Dropped after the lock: the last holder of the old session's files lets the cache drop
-        // them, which must not run under this table's session lock.
-        drop(guard);
-        drop(replaced);
+        *guard = Some((Arc::clone(&manifest), ctx.clone()));
         Ok(ctx)
     }
 
@@ -1237,18 +653,10 @@ impl SupertableReader {
         let schemas = self.sql_schemas();
         let provider = reader.sql_provider();
 
-        // A copy of the table's session template, which gates SQL heap on
-        // the connection budget (shared across contexts, so this reader's SQL
-        // counts against the same ceiling as the rest) and spills through the
-        // connection's spill folder when it has one. A session built from our
-        // own budget config failing is ours.
-        let options = self.options();
-        let ctx = self
-            .sql_session_template()
-            .context(
-                &options.connection_memory_budget,
-                options.sql_spill.as_deref(),
-            )
+        // Gate SQL heap on the connection budget (shared across contexts, so
+        // this reader's SQL counts against the same ceiling as the rest).
+        // A session built from our own budget config failing is ours.
+        let ctx = sql_session_context(&self.options().connection_memory_budget)
             .map_err(QueryError::internal)?;
         // Registering the table we just built is ours to get right.
         ctx.register_table(TABLE_NAME, Arc::new(provider))
@@ -1259,30 +667,11 @@ impl SupertableReader {
         // nodes that call the async kernels inside `execute()`.
         register_vector_search(&ctx, Arc::clone(&reader), schemas.scalar().clone());
         register_bm25(&ctx, Arc::clone(&reader), schemas.scalar().clone());
-        register_bm25_fields(&ctx, Arc::clone(&reader), schemas.scalar().clone());
         // Unranked token / exact match TVFs (siblings of bm25_search).
         register_match(&ctx, Arc::clone(&reader), schemas.scalar().clone());
-        // `text_match`, the token match as a WHERE predicate.
-        register_text_match(&ctx);
         register_hybrid_search(&ctx, Arc::clone(&reader), schemas.scalar().clone());
 
         Ok(ctx)
-    }
-
-    /// [`Self::block_on`] for one SQL statement, raced against the process memory limit (see
-    /// [`run_within_process_limit`]). `collector` is the caller's, carried onto the race's task.
-    fn block_on_statement<T: Send + 'static>(
-        &self,
-        collector: Option<Arc<OpStatsCollector>>,
-        statement: impl Future<Output = Result<T, QueryError>> + Send + 'static,
-    ) -> Result<T, QueryError> {
-        let result = self.block_on(run_within_process_limit(collector, statement));
-        // A statement on the table's cached context leaves its files held by that context, so no
-        // provider drops at its end to start the cache's pass: it starts here, refused or not.
-        if let Some(cache) = self.manifest().options.disk_cache.as_ref() {
-            cache.heap_budget().release_over_budget();
-        }
-        result.map_err(QueryError::DataFusion)?
     }
 
     /// Plan one DataFrame, then run it through the shared
@@ -1329,7 +718,6 @@ impl SupertableReader {
         // Picked up on the caller's thread, before any runtime hop, so the
         // harvest below folds into this op's collector.
         let op_stats = op_stats::current();
-        let collector = op_stats.clone();
         let _foreground = ForegroundQueryGuard::enter();
         // Resolve against this reader's pinned snapshot. Callers that need
         // current-state semantics create a fresh reader immediately before
@@ -1340,36 +728,35 @@ impl SupertableReader {
         let ctx = self.metered_session_context()?;
         let id_column = self.options().id_column.clone();
 
-        // Resolve on this runtime's 16 MiB workers, not the calling thread `block_on` polls on:
-        // predicate planning depth must not hang on a caller's stack. A panic surfaces through the
-        // join as a query error. As a `SpawnedTask`, a refusal by the process memory limit aborts
-        // the resolve instead of detaching it, and the task carries this op's collector for the
-        // prune's counts.
-        let resolving = op_stats.clone();
+        // Resolve on this runtime's 16 MiB workers, not the calling thread
+        // `block_on` polls on: predicate planning depth must not hang on a
+        // caller's stack. A panic surfaces through the join as a query error.
         let drive = async move {
-            let resolve = async move {
-                let df = ctx
-                    .table(TABLE_NAME)
-                    .await
-                    .map_err(QueryError::DataFusion)?
-                    .filter(expr)
-                    .map_err(QueryError::DataFusion)?
-                    .select_columns(&[id_column.as_str()])
-                    .map_err(QueryError::DataFusion)?;
-                // Same three steps as `query_sql`, and for the same reason: this scan's rows are
-                // real decoded rows. Collecting the DataFrame directly reported CPU, page bytes and
-                // ranges for a mutation's predicate resolve while leaving its row count at zero.
-                let batches = Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await?;
-                extract_id_column(&batches)
-            };
-            SpawnedTask::spawn(op_stats::attached_to_future(resolving, resolve))
+            Handle::current()
+                .spawn(async move {
+                    let df = ctx
+                        .table(TABLE_NAME)
+                        .await
+                        .map_err(QueryError::DataFusion)?
+                        .filter(expr)
+                        .map_err(QueryError::DataFusion)?
+                        .select_columns(&[id_column.as_str()])
+                        .map_err(QueryError::DataFusion)?;
+                    // Same three steps as `query_sql`, and for the same reason:
+                    // this scan's rows are real decoded rows. Collecting the
+                    // DataFrame directly reported CPU, page bytes and ranges for a
+                    // mutation's predicate resolve while leaving its row count at
+                    // zero.
+                    let batches = Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await?;
+                    extract_id_column(&batches)
+                })
                 .await
                 .map_err(|join| {
                     QueryError::Internal(format!("predicate resolve task failed: {join}"))
                 })?
         };
 
-        self.block_on_statement(collector, drive)
+        self.block_on(drive)
     }
 }
 
@@ -1380,26 +767,18 @@ impl Supertable {
     /// per referenced table. Returns the pinned reader so the caller can
     /// later wire the same snapshot into search TVFs.
     ///
-    /// With `declared_types` the provider plans against the column types the
-    /// table declares rather than the string views the scan reads, so a
-    /// statement showing the columns reports what the table holds.
-    ///
     /// [`Connection::query_sql`]: crate::Connection::query_sql
     pub(crate) fn register_into(
         &self,
         ctx: &SessionContext,
         name: &str,
-        declared_types: bool,
     ) -> Result<Arc<SupertableReader>, QueryError> {
         // `reader()` applies the read-consistency freshness check itself (and,
         // under Strong, fails rather than serving a stale snapshot), so no
         // separate `ensure_fresh` call is needed here.
         let reader = Arc::new(self.reader().map_err(QueryError::ManifestLoad)?);
-        let provider = match declared_types {
-            true => reader.declared_sql_provider(),
-            // Provider scans the cached string-viewed schema.
-            false => reader.sql_provider(),
-        };
+        // Provider scans the cached string-viewed schema.
+        let provider = reader.sql_provider();
         // Registering the table we just built is ours to get right.
         ctx.register_table(name, Arc::new(provider))
             .map_err(QueryError::internal)?;
@@ -1542,55 +921,13 @@ mod tests {
         },
         supertable::{
             Supertable, SupertableOptions,
-            manifest::{ManifestSnapshot, list::VALUE_TABLES_BUDGET_BYTES},
-            query::{
-                candidate::LIKE_MAX_TERMS,
-                sql::{
-                    VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts, value_count_schema,
-                },
-                text_match::register_text_match,
-            },
+            manifest::ManifestSnapshot,
+            query::{candidate::LIKE_MAX_TERMS, sql::build_sql_schemas},
         },
     };
 
-    /// A grouped count answered with the count before the value, as a hosted
-    /// table answers it, keeps each value with its own count.
-    #[test]
-    fn value_counts_conform_by_name_whatever_the_column_order() {
-        let schema =
-            value_count_schema(&Field::new("status", DataType::Int64, true)).expect("schema");
-        let answered = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new(VALUE_COUNT_COLUMN, DataType::Int64, false),
-                Field::new("status", DataType::Int64, true),
-            ])),
-            vec![
-                Arc::new(Int64Array::from(vec![1_343_857, 333_147])),
-                Arc::new(Int64Array::from(vec![200, 304])),
-            ],
-        )
-        .expect("batch");
-        let conformed = conform_value_counts(&[answered], &schema).expect("conformed");
-        assert_eq!(conformed.schema(), schema);
-        let values = conformed
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("values");
-        let counts = conformed
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("counts");
-        assert_eq!(values.values(), &[200, 304]);
-        assert_eq!(counts.values(), &[1_343_857, 333_147]);
-    }
-
-    /// One more distinct `i64` than a superfile's value table holds within its
-    /// budget (each entry stores the value and its 8-byte count), so a column
-    /// of this many distinct values carries no table. Strings longer than
-    /// eight bytes pass the budget sooner.
-    const HIGH_CARDINALITY_ROWS: usize = VALUE_TABLES_BUDGET_BYTES / (2 * size_of::<u64>()) + 1;
+    /// One more than the manifest's exact-value cardinality cap.
+    const HIGH_CARDINALITY_ROWS: usize = 257;
 
     /// Titles for the `LIKE` oracle, chosen so the index superset and the
     /// exact match differ: `fox` as a whole word, as a head (`foxes`), a
@@ -1807,9 +1144,9 @@ mod tests {
     /// the dictionary, then the word's posting header.
     const DICTIONARY_ESTIMATE_READS: u64 = 2;
 
-    /// [`BROAD_SUPERFILES`] superfiles of [`BROAD_ROWS`] titles each, all starting with "shared",
-    /// with or without a term index. The directory holds the table's storage.
-    fn broad_table(term_index: bool) -> (tempfile::TempDir, Supertable) {
+    /// Planned reads of a SQL scan that matches every row, with or without
+    /// a term index.
+    fn broad_scan_planned_reads(term_index: bool) -> u64 {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
@@ -1829,12 +1166,6 @@ mod tests {
                 .expect("append");
             w.commit().expect("commit");
         }
-        (dir, st)
-    }
-
-    /// Planned reads of a SQL scan that matches every row, with or without a term index.
-    fn broad_scan_planned_reads(term_index: bool) -> u64 {
-        let (_dir, st) = broad_table(term_index);
         let reader = st.reader().expect("reader");
         let (ids, stats) =
             with_op_stats(|| reader.scan_ids_matching(col("title").like(lit("shared %"))));
@@ -1861,26 +1192,6 @@ mod tests {
             Some(DICTIONARY_ESTIMATE_READS * BROAD_SUPERFILES as u64),
             "the indexed estimate read nothing: {indexed} vs {plain}"
         );
-    }
-
-    #[test]
-    fn a_table_scan_reports_the_superfiles_its_plan_considered() {
-        // 3 superfiles, a table SQL query and a delete's predicate scan over them.
-        //  - both prune while planning, and count the superfiles weighed into the caller's stats.
-        //  - no process limit here: the SQL runs inline, the delete's scan on a task of its own.
-        // This test pins both counts; `tests/process_memory_limit.rs` checks SQL under a limit.
-        let (_dir, st) = broad_table(false);
-        let reader = st.reader().expect("reader");
-        let (batches, stats) = with_op_stats(|| {
-            reader.query_sql("SELECT count(*) FROM supertable WHERE title LIKE 'shared s1%'")
-        });
-        batches.expect("query");
-        assert_eq!(stats.superfiles_considered, BROAD_SUPERFILES as u64);
-
-        let (ids, stats) =
-            with_op_stats(|| reader.scan_ids_matching(col("title").like(lit("shared s1%"))));
-        ids.expect("delete scan");
-        assert_eq!(stats.superfiles_considered, BROAD_SUPERFILES as u64);
     }
 
     /// Build a small categorical batch — start id sequence at
@@ -2143,12 +1454,6 @@ mod tests {
         reader
             .query_sql("SELECT _id FROM bm25_search('title', 'searchable', 10)")
             .expect("search TVF query");
-        reader
-            .query_sql(
-                "SELECT COUNT(*) FROM supertable \
-                 WHERE _id IN (SELECT _id FROM bm25_search('title', 'searchable', 10))",
-            )
-            .expect("search TVF subquery");
         let guard = reader
             .sql_logical_plan_cache()
             .lock()
@@ -2157,7 +1462,7 @@ mod tests {
         assert_eq!(
             plans.len(),
             1,
-            "search TVF plans, in a subquery too, hold readers and must not enter the inner cache"
+            "search TVF plans hold readers and must not enter the inner cache"
         );
     }
 
@@ -3220,16 +2525,8 @@ mod tests {
     /// `title` stemmed by `stemmer`, categories alternating `x` / `y`, and a
     /// DataFusion oracle over the same rows.
     fn exact_ilike_table(stemmer: Stemmer) -> (Supertable, SessionContext) {
-        committed_table(options_id_cat_title_with(stemmer), &exact_ilike_titles())
-    }
-
-    /// `titles` over [`EXACT_FIXTURE_COMMITS`] superfiles, and the oracle over the
-    /// same rows.
-    fn committed_table(
-        options: SupertableOptions,
-        titles: &[String],
-    ) -> (Supertable, SessionContext) {
-        let st = Supertable::create(options).expect("create");
+        let titles = exact_ilike_titles();
+        let st = Supertable::create(options_id_cat_title_with(stemmer)).expect("create");
         let mut batches = Vec::new();
         let mut offset = 0;
         for chunk in titles.chunks(titles.len().div_ceil(EXACT_FIXTURE_COMMITS)) {
@@ -3313,12 +2610,16 @@ mod tests {
         ] {
             assert_answered_exactly(&st, sql);
         }
-        // A count projects no column: it is counted from the index, with no Parquet scan at all.
+        // A count projects no column, so the text is never decoded.
         let count = explain_physical(
             &st,
             "SELECT COUNT(*) FROM supertable WHERE title ILIKE '%bbc%'",
         );
-        assert!(!count.contains("DataSourceExec"), "{count}");
+        let scan = count
+            .lines()
+            .find(|l| l.contains("DataSourceExec"))
+            .expect("a DataSourceExec in the physical plan");
+        assert!(!scan.contains("title"), "{scan}");
         // Beside a verified conjunct, only that conjunct is checked.
         let mixed = assert_answered_exactly(
             &st,
@@ -3366,291 +2667,6 @@ mod tests {
             "SELECT title FROM supertable WHERE CAST(title AS VARCHAR) ILIKE '%bbc%'",
         ] {
             assert_same_rows(&rt, &oracle, &st, sql, "a rewritten filter");
-        }
-    }
-
-    /// `text_match` filters over the exact-`ILIKE` fixture: one token, several
-    /// under either mode, a token no row holds, a query of no token, tokens
-    /// that `standard` splits off punctuation, and trees with other
-    /// conjuncts, one of them under `NOT`.
-    const TEXT_MATCH_FILTERS: &[&str] = &[
-        "text_match(title, 'bbc')",
-        "text_match(title, 'BBC news', 'and')",
-        "text_match(title, 'bbc taxi kelvin', 'or')",
-        "text_match(title, 'bbc taxi', 'AND')",
-        "text_match(title, 'zzq')",
-        "text_match(title, ' ,; ')",
-        "text_match(title, 'don''t')",
-        "text_match(title, '3.5 u.s')",
-        "text_match(title, 'bbc') AND category = 'y'",
-        "text_match(title, 'bbc') OR category = 'y'",
-        "text_match(title, 'bbc') OR text_match(title, 'rank')",
-        "NOT text_match(title, 'bbc')",
-        "text_match(title, 'bbc') AND title ILIKE '%news%'",
-    ];
-
-    #[test]
-    fn query_sql_text_match_matches_datafusion_on_a_memtable() {
-        // On a `standard` column the scan answers `text_match` from the
-        // postings; under a stemmer DataFusion calls the function row by
-        // row. The oracle always calls it row by row, so both paths must
-        // return the function's own rows, through every query shape.
-        let rt = Runtime::new().expect("runtime");
-        for stemmer in [Stemmer::None, Stemmer::English] {
-            let name = &format!("{stemmer:?}");
-            let (st, oracle) = exact_ilike_table(stemmer);
-            register_text_match(&oracle);
-            for filter in TEXT_MATCH_FILTERS {
-                for sql in [
-                    format!("SELECT title FROM supertable WHERE {filter}"),
-                    format!("SELECT COUNT(*) FROM supertable WHERE {filter}"),
-                    format!(
-                        "SELECT category, COUNT(*) FROM supertable WHERE {filter} GROUP BY category"
-                    ),
-                    format!(
-                        "SELECT COUNT(*) FROM \
-                         (SELECT title FROM supertable WHERE {filter} LIMIT 3)"
-                    ),
-                ] {
-                    assert_same_rows(&rt, &oracle, &st, &sql, name);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn text_match_holds_the_rows_token_match_returns() {
-        // The predicate and the table function are the same match: a row
-        // passes `text_match` exactly when `token_match` returns it.
-        let (st, _) = exact_ilike_table(Stemmer::None);
-        let reader = st.reader().expect("reader");
-        for (query, mode) in [
-            ("bbc", "or"),
-            ("bbc news", "and"),
-            ("bbc taxi kelvin", "or"),
-            ("taxi rank", "and"),
-            ("zzq", "or"),
-        ] {
-            let predicate = rendered_rows(
-                &reader
-                    .query_sql(&format!(
-                        "SELECT _id FROM supertable WHERE text_match(title, '{query}', '{mode}') ORDER BY _id"
-                    ))
-                    .expect("text_match"),
-            );
-            let function = rendered_rows(
-                &reader
-                    .query_sql(&format!(
-                        "SELECT _id FROM token_match('title', '{query}', '{mode}') ORDER BY _id"
-                    ))
-                    .expect("token_match"),
-            );
-            assert_eq!(predicate, function, "{query} ({mode})");
-        }
-    }
-
-    #[test]
-    fn count_where_counts_a_text_match_as_its_statement_does() {
-        // Alone, beside another predicate, and with a predicate that is no
-        // text match, each count is the statement's COUNT(*) WHERE.
-        use datafusion::logical_expr::{ScalarUDF, col, lit};
-
-        use crate::supertable::query::text_match::TextMatchFunc;
-        let (st, _) = exact_ilike_table(Stemmer::None);
-        let reader = st.reader().expect("reader");
-        let text_match = ScalarUDF::from(TextMatchFunc::new());
-        let matches = |query: &str, mode: &str| {
-            text_match.call(vec![
-                col("title"),
-                lit(query.to_owned()),
-                lit(mode.to_owned()),
-            ])
-        };
-        let count_sql = |filter: &str| {
-            let batches = reader
-                .query_sql(&format!(
-                    "SELECT COUNT(*) AS c FROM supertable WHERE {filter}"
-                ))
-                .expect("count");
-            rendered_rows(&batches)
-        };
-        let one = reader
-            .count_where(&[matches("bbc taxi", "or")])
-            .expect("count_where");
-        assert_eq!(
-            vec![format!("{}", one[0])],
-            count_sql("text_match(title, 'bbc taxi', 'or')")
-                .iter()
-                .map(|row| row.trim_matches(|c| c == '[' || c == ']').to_owned())
-                .collect::<Vec<_>>()
-        );
-        let both = reader
-            .count_where(&[matches("bbc news", "and"), col("category").eq(lit("y"))])
-            .expect("count_where");
-        let expected: Vec<u64> = ["text_match(title, 'bbc news', 'and')", "category = 'y'"]
-            .iter()
-            .map(|filter| {
-                count_sql(filter)[0]
-                    .trim_matches(|c| c == '[' || c == ']')
-                    .parse()
-                    .expect("a count")
-            })
-            .collect();
-        assert_eq!(both, expected);
-    }
-
-    #[test]
-    fn a_text_match_on_a_standard_column_is_checked_nowhere() {
-        // Exact on `standard`: listed among the scan's full filters, and
-        // nothing in the physical plan evaluates it. Under a stemmer the
-        // postings would disagree with the function, so it stays a filter.
-        let (st, _) = exact_ilike_table(Stemmer::None);
-        for sql in [
-            "SELECT title FROM supertable WHERE text_match(title, 'bbc news', 'and')",
-            "SELECT title FROM supertable WHERE text_match(title, 'bbc') OR text_match(title, 'taxi')",
-            "SELECT COUNT(*) FROM supertable WHERE text_match(title, 'bbc taxi')",
-        ] {
-            let (logical, physical) = explain(&st, sql);
-            assert!(
-                logical.lines().any(|line| line.contains("TableScan")
-                    && line
-                        .split_once("full_filters=")
-                        .is_some_and(|(_, full)| full.contains("text_match"))),
-                "{sql}: no scan answers text_match in full: {logical}"
-            );
-            assert!(!physical.contains("text_match"), "{sql}: {physical}");
-        }
-        let (stemmed, _) = exact_ilike_table(Stemmer::English);
-        let plan = explain_physical(
-            &stemmed,
-            "SELECT title FROM supertable WHERE text_match(title, 'bbc')",
-        );
-        assert!(plan.contains("text_match"), "{plan}");
-    }
-
-    /// Titles with `pope leo` as a phrase, reversed, apart, across punctuation,
-    /// and with a repeated word.
-    const PHRASE_TITLES: &[&str] = &[
-        "Pope Leo XIV",
-        "leo the pope",
-        "pope and leo",
-        "POPE-LEO in rome",
-        "the leo leo pope",
-        "pope leo pope leo",
-        "rome",
-    ];
-
-    /// Quoted `text_match` filters: each mode, beside words, a repeated word, an
-    /// unpaired quote, signs, empty and one-token quotes, a phrase no row holds,
-    /// and trees with other conjuncts.
-    const PHRASE_FILTERS: &[&str] = &[
-        "text_match(title, '\"pope leo\"')",
-        "text_match(title, '\"leo pope\"', 'and')",
-        "text_match(title, '\"pope leo\" rome', 'and')",
-        "text_match(title, '\"pope leo\" rome', 'or')",
-        "text_match(title, '\"pope leo\" \"leo pope\"', 'or')",
-        "text_match(title, '\"leo leo pope\"')",
-        "text_match(title, '\"pope leo')",
-        "text_match(title, '+\"pope leo\" -rome', 'and')",
-        "text_match(title, '\"\" \"rome\"')",
-        "text_match(title, '\"rome pope\"')",
-        "text_match(title, '\"pope leo\"') AND category = 'y'",
-        "text_match(title, '\"pope leo\"') AND title >= 'p'",
-        "text_match(title, '\"pope leo\"') OR text_match(title, 'rome')",
-        "NOT text_match(title, '\"pope leo\"')",
-    ];
-
-    /// [`PHRASE_TITLES`] among filler rows, with or without positions, and the
-    /// oracle.
-    fn phrase_table(stemmer: Stemmer, positions: bool) -> (Supertable, SessionContext) {
-        let options = SupertableOptions::new(
-            schema_id_cat_title(),
-            vec![
-                FtsConfig::new("title")
-                    .stemmer(stemmer)
-                    .positions(positions),
-            ],
-            vec![],
-        )
-        .expect("valid options")
-        .with_writer_pool(one_superfile_per_commit_pool());
-        let (st, oracle) = committed_table(options, &with_walk_filler(PHRASE_TITLES));
-        register_text_match(&oracle);
-        (st, oracle)
-    }
-
-    #[test]
-    fn a_quoted_text_match_returns_the_rows_of_its_phrase() {
-        // Every path must return the row-by-row oracle's rows:
-        // - with positions, the scan walks the phrase;
-        // - without, it checks the rows holding the words;
-        // - under a stemmer, DataFusion calls the function on each row.
-        // So no path changes which rows a quoted query returns.
-        let rt = Runtime::new().expect("runtime");
-        for (stemmer, positions) in [
-            (Stemmer::None, true),
-            (Stemmer::None, false),
-            (Stemmer::English, true),
-        ] {
-            let name = &format!("{stemmer:?}, positions {positions}");
-            let (st, oracle) = phrase_table(stemmer, positions);
-            for filter in PHRASE_FILTERS {
-                for sql in [
-                    format!("SELECT title FROM supertable WHERE {filter}"),
-                    format!("SELECT COUNT(*) FROM supertable WHERE {filter}"),
-                    format!(
-                        "SELECT category, COUNT(*) FROM supertable WHERE {filter} GROUP BY category"
-                    ),
-                    format!(
-                        "SELECT COUNT(*) FROM \
-                         (SELECT title FROM supertable WHERE {filter} LIMIT 1)"
-                    ),
-                ] {
-                    assert_same_rows(&rt, &oracle, &st, &sql, name);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_quoted_text_match_holds_the_rows_token_match_returns() {
-        let (st, _) = phrase_table(Stemmer::None, true);
-        let reader = st.reader().expect("reader");
-        for (query, mode) in [
-            ("\"pope leo\"", "and"),
-            ("\"leo pope\"", "or"),
-            ("\"pope leo\" rome", "or"),
-            ("\"leo leo pope\"", "and"),
-        ] {
-            let predicate = rendered_rows(
-                &reader
-                    .query_sql(&format!(
-                        "SELECT _id FROM supertable WHERE text_match(title, '{query}', '{mode}') ORDER BY _id"
-                    ))
-                    .expect("text_match"),
-            );
-            let function = rendered_rows(
-                &reader
-                    .query_sql(&format!(
-                        "SELECT _id FROM token_match('title', '{query}', '{mode}') ORDER BY _id"
-                    ))
-                    .expect("token_match"),
-            );
-            assert_eq!(predicate, function, "{query} ({mode})");
-        }
-    }
-
-    #[test]
-    fn a_quoted_text_match_is_answered_by_the_scan_only_with_positions() {
-        // With positions the scan answers the phrase; without, DataFusion checks it
-        // above the scan.
-        for positions in [true, false] {
-            let (st, _) = phrase_table(Stemmer::None, positions);
-            let plan = explain_physical(
-                &st,
-                "SELECT title FROM supertable WHERE text_match(title, '\"pope leo\"')",
-            );
-            assert_eq!(plan.contains("text_match"), !positions, "{plan}");
         }
     }
 
@@ -3739,52 +2755,6 @@ mod tests {
 
     /// How many of [`TITLE_BODY_TREES`] are exact.
     const TITLE_BODY_EXACT_TREES: usize = 5;
-
-    #[test]
-    fn a_text_match_tree_across_columns_is_exact_and_matches_datafusion() {
-        // Leaves on two columns, under OR and AND, are one exact tree, as
-        // ILIKE leaves on two columns are; NULLs hold no token.
-        let rt = Runtime::new().expect("runtime");
-        let titles: Vec<Option<&str>> = TITLE_BODY_ROWS.iter().map(|(t, _)| *t).collect();
-        let bodies: Vec<Option<&str>> = TITLE_BODY_ROWS.iter().map(|(_, b)| *b).collect();
-        let batch = RecordBatch::try_new(
-            schema_title_body(),
-            vec![
-                Arc::new(LargeStringArray::from(titles)),
-                Arc::new(LargeStringArray::from(bodies)),
-            ],
-        )
-        .expect("batch");
-        let st = Supertable::create(
-            SupertableOptions::new(
-                schema_title_body(),
-                vec![FtsConfig::new("title"), FtsConfig::new("body")],
-                vec![],
-            )
-            .expect("valid options")
-            .with_writer_pool(one_superfile_per_commit_pool()),
-        )
-        .expect("create");
-        let mut w = st.writer().expect("writer");
-        w.append(&batch).expect("append");
-        w.commit().expect("commit");
-        let oracle = memtable_oracle(schema_title_body(), vec![batch]);
-        register_text_match(&oracle);
-        for tree in [
-            "text_match(title, 'bbc') OR text_match(body, 'bbc')",
-            "text_match(title, 'bbc news', 'and') OR text_match(body, 'evening news', 'and')",
-            "text_match(title, 'bbc') AND text_match(body, 'news')",
-        ] {
-            for sql in [
-                format!("SELECT title, body FROM supertable WHERE {tree}"),
-                format!("SELECT COUNT(*) FROM supertable WHERE {tree}"),
-            ] {
-                let physical = explain_physical(&st, &sql);
-                assert!(!physical.contains("text_match"), "{sql}: {physical}");
-                assert_same_rows(&rt, &oracle, &st, &sql, tree);
-            }
-        }
-    }
 
     #[test]
     fn exact_ilike_trees_across_nullable_columns_match_datafusion() {

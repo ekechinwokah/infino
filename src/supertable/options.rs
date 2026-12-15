@@ -75,7 +75,7 @@ use crate::{
         Config, CrcVerification, DrainConsolidate, StorageBackend, StorageColdFetchMode,
         ThreadCount, scratch_root,
     },
-    memory::{ConnectionMemoryBudget, SqlSpill},
+    memory::ConnectionMemoryBudget,
     runtime_metrics::rss::total_memory_bytes,
     storage::{
         AzureStorageProvider, GcsStorageProvider, LocalFsStorageProvider, S3StorageProvider,
@@ -277,19 +277,14 @@ const DEFAULT_EAGER_LOAD_THRESHOLD_PARTS: u32 = u32::MAX;
 /// seventeen; what each open fetches is a few hundred kilobytes at most once
 /// a superfile's arrays are cached, and a few megabytes on first touch.
 const DEFAULT_BOUND_ORDERED_OPEN_WINDOW: usize = 256;
-/// Superfiles a query works on at once where the host's memory cannot be
-/// read (see [`default_superfiles_in_flight`]). A query over this many
-/// superfiles or fewer runs as it would with no limit. Past it, a
-/// superfile's setup (a few small, round-trip-bound reads and the buffers
-/// they fill) waits for a slot, so a table of thousands of superfiles
-/// neither sends thousands of requests together, which an object store
-/// slows until they time out, nor holds thousands of opens' buffers at once.
+/// Most superfiles a query works on at once by default (see
+/// [`default_superfiles_in_flight`]). A query over this many superfiles or
+/// fewer runs as it would with no limit. Past it, a superfile's setup (a few
+/// small, round-trip-bound reads and the buffers they fill) waits for a
+/// slot, so a table of thousands of superfiles neither sends thousands of
+/// requests together, which an object store slows until they time out, nor
+/// holds thousands of opens' buffers at once.
 pub(crate) const DEFAULT_SUPERFILES_IN_FLIGHT: usize = 256;
-/// Most superfiles a query works on at once by default, however much memory
-/// the host has. On a 1T-row table of 26,579 hourly superfiles, a filtered
-/// match over one year (1,565 superfiles) took 40 s at this limit and 60 s
-/// at 256; 2048 and 4096 were no faster.
-const MAX_SUPERFILES_IN_FLIGHT: usize = 1024;
 /// Fewest superfiles a query works on at once by default, however little
 /// memory the host has: below this a table of thousands of superfiles pays
 /// a round trip per handful of them.
@@ -307,9 +302,8 @@ const IN_FLIGHT_MEMORY_SHARE: u64 = 4;
 /// The default for [`SupertableOptions::superfiles_in_flight`]: as many
 /// superfiles as a quarter of the host's memory holds at
 /// [`BYTES_PER_SUPERFILE_IN_FLIGHT`] each, between
-/// [`MIN_SUPERFILES_IN_FLIGHT`] and [`MAX_SUPERFILES_IN_FLIGHT`];
-/// [`DEFAULT_SUPERFILES_IN_FLIGHT`] where memory cannot be read. Measured
-/// once per process.
+/// [`MIN_SUPERFILES_IN_FLIGHT`] and [`DEFAULT_SUPERFILES_IN_FLIGHT`]. The
+/// ceiling where memory cannot be read. Measured once per process.
 pub(crate) fn default_superfiles_in_flight() -> usize {
     static IN_FLIGHT: OnceLock<usize> = OnceLock::new();
     *IN_FLIGHT.get_or_init(|| {
@@ -322,7 +316,7 @@ fn superfiles_in_flight_for(total_bytes: u64) -> usize {
     let fits = total_bytes / IN_FLIGHT_MEMORY_SHARE / BYTES_PER_SUPERFILE_IN_FLIGHT;
     usize::try_from(fits)
         .unwrap_or(usize::MAX)
-        .clamp(MIN_SUPERFILES_IN_FLIGHT, MAX_SUPERFILES_IN_FLIGHT)
+        .clamp(MIN_SUPERFILES_IN_FLIGHT, DEFAULT_SUPERFILES_IN_FLIGHT)
 }
 /// Subdirectory under the disk-cache root that holds the
 /// content-addressed manifest-part byte cache. Kept separate from the
@@ -331,8 +325,6 @@ fn superfiles_in_flight_for(total_bytes: u64) -> usize {
 const MANIFEST_CACHE_SUBDIR: &str = "manifest-parts";
 /// Default optimistic-commit retry budget under contention.
 const DEFAULT_MAX_COMMIT_RETRIES: u32 = 10;
-/// Default for [`SupertableOptions::idempotency_token_ttl`]: seven days.
-const DEFAULT_IDEMPOTENCY_TOKEN_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Default writer auto-flush threshold (1 GiB, in MiB units).
 const DEFAULT_COMMIT_THRESHOLD_SIZE_MB: u64 = 1024;
 /// Default target buffered bytes per commit shard (in MiB units).
@@ -468,13 +460,9 @@ pub struct SupertableOptions {
     /// reads a part's bytes from local disk on a hit instead of
     /// round-tripping to object storage. Parts are content-addressed,
     /// so cached files are never stale and the cache survives process
-    /// restarts. It keeps to a byte limit of its own, and what it holds
-    /// is charged to the budget of `disk_cache` (which caches superfile
-    /// content) when it is opened beside one. `None` disables it.
+    /// restarts. Independent of `disk_cache` (which caches superfile
+    /// content) and uses its own byte budget. `None` disables it.
     pub metadata_disk_cache: Option<Arc<MetadataDiskCache>>,
-    /// Where the table's SQL spills, shared with the connection that opened
-    /// it. `None` leaves DataFusion's default, the OS temp directory.
-    pub(crate) sql_spill: Option<Arc<SqlSpill>>,
     /// Superfiles a ranked query opens concurrently when it orders them by
     /// score ceiling. Below this many candidates every superfile opens at
     /// once, exactly as the unordered fan-out does, so ordering costs no
@@ -485,31 +473,30 @@ pub struct SupertableOptions {
     /// A search opens no more than [`Self::superfiles_in_flight`] at once,
     /// whatever this is set to.
     pub bound_ordered_open_window: usize,
-    /// Whether the term index keeps the documents a ranked query chooses
-    /// its superfiles by, read ahead of any superfile open so a multi-term
-    /// query opens the superfiles that hold its top k rather than every one
-    /// its terms appear in. These were once per-term *tiers*, capped at this
-    /// many entries; the index now keeps level heads, one per term and
-    /// layer, and only zero is read: `Some(0)` keeps no heads, and the
-    /// ranked path opens by score ceiling alone. Any other value, or
-    /// `None`, keeps them.
+    /// Documents the term index keeps per term in its *tier* — a term's
+    /// best documents per superfile, read ahead of any superfile open so a
+    /// ranked multi-term query opens the superfiles that hold its top k
+    /// rather than every one its terms appear in. The cap on a term's
+    /// entries across all superfiles: when the superfiles' heads together
+    /// exceed it, every head is cut to the same shallower depth. `None`
+    /// leaves the heads at [`Self::term_head_depth`]; `Some(0)` keeps no
+    /// tiers, and the ranked path opens by score ceiling alone, as it did
+    /// before tiers existed.
     pub term_tier_entries_per_term: Option<u64>,
     /// Documents each superfile keeps per term in its head (see
     /// `term_tier_entries_per_term`), clamped to `1..=4096`. `None` is the
     /// engine's depth, chosen so that a superfile's tail — the first
     /// document its head leaves out — sits well below its best, which is
     /// what lets a query rule the superfile out without opening it. To
-    /// keep no heads, set `term_tier_entries_per_term` to zero.
+    /// keep no tiers, set `term_tier_entries_per_term` to zero.
     pub term_head_depth: Option<usize>,
     /// Whether a ranked query merges its terms' tiers only when that is
     /// measured to pay on this table: a running cost per tier entry
     /// against the opens the merge could save, and per class of query the
     /// wall of the search with the merge against without it, the cheaper
-    /// taken and the other tried one query in sixteen. The level heads
-    /// price each round after their first the same way. Off, the merge
-    /// runs for every query the tiers can serve and the heads read every
-    /// round their bounds call for, up to their entry budget (what a test
-    /// of either wants).
+    /// taken and the other tried one query in sixteen. Off, the merge
+    /// runs for every query the tiers can serve (what a test of the merge
+    /// wants).
     pub tier_merge_gate: bool,
     /// Whether the table keeps a term index (see `manifest::term_index`):
     /// per `(column, term)`, the superfiles that hold it, its score ceiling
@@ -566,9 +553,8 @@ pub struct SupertableOptions {
     /// [`crate::memory`].
     pub(crate) connection_memory_budget: Arc<ConnectionMemoryBudget>,
     /// The SQL scan's decoded columns, kept across statements: the process's
-    /// cache (`memory.decoded_column_cache_bytes`, or the size the embedder
-    /// gave [`crate::set_decoded_column_cache_bytes`] first), shared by every
-    /// table, or `None` when it keeps none.
+    /// cache (`memory.decoded_column_cache_bytes`), shared by every table, or
+    /// `None` when it keeps none.
     pub(crate) decoded_columns: Option<Arc<DecodedColumnCache>>,
     /// Single-slot cache for the slow-CAS centroid-section spill, shared by
     /// every manifest snapshot of this table handle and keyed by the
@@ -686,13 +672,6 @@ pub struct SupertableOptions {
     /// batches that checkpoint recorded; this setting shapes the next fresh
     /// drain.
     pub drain_batch_superfiles: i64,
-    /// Most user rows one hidden-index drain takes on; `0` sets no fixed
-    /// limit. A drain also takes no more rows than its scratch disk can
-    /// spill. Defaults to `vector.drain_max_rows` from config;
-    /// [`Self::with_drain_max_rows`] overrides per table. Like the batch
-    /// size, it shapes the next fresh drain, not one resumed from its
-    /// checkpoint.
-    pub drain_max_rows: u64,
     /// Recall the drain calibration targets when it stamps this table's
     /// probe laws — the recall/latency lever. Width crosses at this
     /// value and the depth stages at a padded form of it, so lowering
@@ -730,29 +709,14 @@ pub struct SupertableOptions {
     /// `ManifestSnapshot::part(id).await` directly; legacy
     /// flat-iteration queries return empty results.
     pub eager_load_threshold_parts: u32,
-    /// Lost commit races in a row, with no other writer publishing in
-    /// between, before `writer.commit()` surfaces
+    /// Max OCC retry attempts before `writer.commit()` surfaces
     /// [`CommitError::WriteContentionExhausted`](crate::supertable::CommitError::WriteContentionExhausted).
-    /// Each retry refreshes the in-memory state from storage and
-    /// rebuilds the commit on top, after a jittered exponential backoff
-    /// (10 ms, doubling to about 640 ms). A race lost to a writer that
-    /// published since the last lost race is not counted, since the table
-    /// made progress. A commit that keeps losing to publishing writers
-    /// still stops after 256 attempts in all, about 2.7 minutes of
-    /// backoff. Default `10`.
+    /// Each retry refreshes the in-memory state from storage,
+    /// rebuilds the commit on top, and re-issues with jittered
+    /// exponential backoff. Default `10` — enough for typical
+    /// concurrent-writer contention; writer-heavy workloads can
+    /// raise via [`Self::with_max_commit_retries`].
     pub max_commit_retries: u32,
-    /// How long the table remembers an idempotency token after the commit
-    /// that recorded it. Past it the token's entry is dropped when the next
-    /// list is written, and asking about the token answers
-    /// [`TokenStatus::Expired`](crate::supertable::idempotency::TokenStatus::Expired);
-    /// a retry carrying it would commit again. Zero keeps tokens forever.
-    ///
-    /// A commit that records a token writes this value into the manifest
-    /// list, and every handle expires tokens by the value the list holds, so
-    /// the latest recording commit's setting governs the whole table. A
-    /// handle that never passes a token does not change it.
-    /// Default seven days; set via [`Self::with_idempotency_token_ttl`].
-    pub idempotency_token_ttl: Duration,
     /// How many sealed-sidecar retries a mutation may spend without forward
     /// progress before it gives up with `SealedSidecarRetryExhausted`.
     /// Progress refunds the budget, so a healthy table never reaches this;
@@ -823,9 +787,6 @@ pub struct SupertableOptions {
     /// encode path asserts against that. Grid (routing) centroids and
     /// summary `counts` stay resident regardless. Default `false`.
     pub summary_centroids_from_superfiles: bool,
-    /// Whether the open reads the per-column statistics (summaries sections and rollups): `false`
-    /// for a handle opened for a statement that uses none, like `COUNT(*)`. Default `true`.
-    pub(crate) load_statistics: bool,
     /// Per-table override for the **user** grid's cell count (trained at
     /// the first commit and stamped into the manifest; changing it later
     /// affects new tables only). `None` → `vector.user_cell_count` from
@@ -978,7 +939,6 @@ impl SupertableOptions {
             storage: None,
             disk_cache: None,
             metadata_disk_cache: None,
-            sql_spill: None,
             bound_ordered_open_window: DEFAULT_BOUND_ORDERED_OPEN_WINDOW,
             term_tier_entries_per_term: None,
             term_head_depth: None,
@@ -1007,12 +967,10 @@ impl SupertableOptions {
             target_superfiles_per_part: DEFAULT_TARGET_SUPERFILES_PER_PART,
             part_size_threshold_bytes: DEFAULT_PART_SIZE_THRESHOLD_BYTES,
             drain_batch_superfiles: crate::config::global().vector.drain_batch_superfiles,
-            drain_max_rows: crate::config::global().vector.drain_max_rows,
             target_recall: crate::config::global().vector.target_recall,
             drain_consolidate: DrainConsolidate::Kmeans,
             eager_load_threshold_parts: DEFAULT_EAGER_LOAD_THRESHOLD_PARTS,
             max_commit_retries: DEFAULT_MAX_COMMIT_RETRIES,
-            idempotency_token_ttl: DEFAULT_IDEMPOTENCY_TOKEN_TTL,
             max_sealed_retries: DEFAULT_MAX_SEALED_RETRIES,
             commit_threshold_size_mb: DEFAULT_COMMIT_THRESHOLD_SIZE_MB,
             superfile_buffer_split_mb: DEFAULT_SUPERFILE_BUFFER_SPLIT_MB,
@@ -1020,7 +978,6 @@ impl SupertableOptions {
             crc_verification: CrcVerification::default(),
             read_consistency: Consistency::default(),
             summary_centroids_from_superfiles: false,
-            load_statistics: true,
             user_cell_count: None,
             hidden_cell_count: None,
             companions: Vec::new(),
@@ -1088,12 +1045,6 @@ impl SupertableOptions {
         self
     }
 
-    /// Open without the per-column statistics ([`Self::load_statistics`]).
-    pub(crate) fn without_statistics(mut self) -> Self {
-        self.load_statistics = false;
-        self
-    }
-
     /// Override the superfile store. Default is
     /// [`InMemoryReaderCache`]; tests + production deployments
     /// with persistence swap this for an mmap- or object-store-
@@ -1153,9 +1104,8 @@ impl SupertableOptions {
         self
     }
 
-    /// Whether the term index keeps level heads (see
-    /// [`Self::term_tier_entries_per_term`]): `0` keeps none, any other
-    /// value keeps them.
+    /// Documents the term index keeps per term in its tier (see
+    /// [`Self::term_tier_entries_per_term`]); `0` keeps no tiers.
     pub fn with_term_tier_entries_per_term(mut self, entries: u64) -> Self {
         self.term_tier_entries_per_term = Some(entries);
         self
@@ -1189,20 +1139,10 @@ impl SupertableOptions {
         self.term_index && self.storage.is_some()
     }
 
-    /// Where this table's builds keep their temporary files, which are of
-    /// no use once the process exits: this process's own folder beside the
-    /// disk cache when one is attached, on the disk sized for the table,
-    /// else `storage.scratch_root`.
-    pub(crate) fn scratch_dir(&self) -> PathBuf {
-        self.disk_cache
-            .as_ref()
-            .map_or_else(scratch_root, |cache| cache.run_scratch_dir())
-    }
-
-    /// Where this table keeps work a later process resumes (a drain's
-    /// spill): beside the disk cache when one is attached, else
+    /// Where this table's large scratch files go: beside the disk cache when
+    /// one is attached, on the disk sized for the table, else
     /// `storage.scratch_root`.
-    pub(crate) fn resumable_scratch_dir(&self) -> PathBuf {
+    pub(crate) fn scratch_dir(&self) -> PathBuf {
         self.disk_cache
             .as_ref()
             .map_or_else(scratch_root, |cache| cache.scratch_root())
@@ -1211,20 +1151,17 @@ impl SupertableOptions {
     /// What the term-index build takes from these options.
     pub(crate) fn term_index_build_policy(&self) -> BuildPolicy {
         // Every superfile keeps its head to the same depth, at least one
-        // document and at most what the index holds. Level heads replace
-        // tiers: a table keeps none, and keeps no heads either when the
-        // caller sets a term's tier entries to zero, so the ranked path
-        // opens by its ceilings alone.
+        // document and at most what the index holds; the cap on a term's
+        // entries binds only when the caller sets one.
         BuildPolicy {
-            tier_entries_per_term: 0,
-            level_heads: self.term_tier_entries_per_term != Some(0),
+            tier_entries_per_term: self.term_tier_entries_per_term.unwrap_or(u64::MAX),
             head_depth_per_superfile: self
                 .term_head_depth
                 .unwrap_or(HEAD_DEPTH)
                 .clamp(1, HEAD_DEPTH_MAX),
             pool: Some(Arc::clone(&self.writer_pool)),
             spill_to_disk: true,
-            scratch_root: self.disk_cache.as_ref().map(|c| c.run_scratch_dir()),
+            scratch_root: self.disk_cache.as_ref().map(|c| c.scratch_root()),
             ..BuildPolicy::default()
         }
     }
@@ -1255,13 +1192,6 @@ impl SupertableOptions {
     /// resulting `Arc` here.
     pub fn with_metadata_disk_cache(mut self, cache: Arc<MetadataDiskCache>) -> Self {
         self.metadata_disk_cache = Some(cache);
-        self
-    }
-
-    /// Spill the table's SQL through `spill`, the SQL spill of the
-    /// connection that opens it.
-    pub(crate) fn with_sql_spill(mut self, spill: Arc<SqlSpill>) -> Self {
-        self.sql_spill = Some(spill);
         self
     }
 
@@ -1309,13 +1239,6 @@ impl SupertableOptions {
         self
     }
 
-    /// Override the most user rows one hidden-index drain takes on (`0` sets
-    /// no fixed limit). See [`Self::drain_max_rows`].
-    pub fn with_drain_max_rows(mut self, rows: u64) -> Self {
-        self.drain_max_rows = rows;
-        self
-    }
-
     /// Override the calibration's recall target for this table. Takes
     /// effect on the NEXT drain or recalibration: the laws already
     /// stamped in the manifest keep serving until then.
@@ -1355,15 +1278,6 @@ impl SupertableOptions {
     /// `10`.
     pub fn with_max_commit_retries(mut self, n: u32) -> Self {
         self.max_commit_retries = n;
-        self
-    }
-
-    /// Override how long idempotency tokens are remembered once this handle
-    /// records one; the table keeps the latest recording commit's value. See
-    /// [`Self::idempotency_token_ttl`]. Default seven days; zero keeps them
-    /// forever.
-    pub fn with_idempotency_token_ttl(mut self, ttl: Duration) -> Self {
-        self.idempotency_token_ttl = ttl;
         self
     }
 
@@ -1523,7 +1437,6 @@ impl SupertableOptions {
         self.superfile_buffer_split_mb = cfg.supertable.superfile_buffer_split_mb;
         self.crc_verification = cfg.supertable.crc_policy();
         self.drain_batch_superfiles = cfg.vector.drain_batch_superfiles;
-        self.drain_max_rows = cfg.vector.drain_max_rows;
         self.target_recall = cfg.vector.target_recall;
         self.drain_consolidate = cfg.vector.drain_consolidate;
         if cfg.supertable.id_column != self.id_column {
@@ -1609,21 +1522,19 @@ impl SupertableOptions {
                 ),
                 eviction: Box::new(LruPolicy::new()),
                 crc_verification: cfg.supertable.crc_policy(),
-                fill_memory_budget: Some(Arc::clone(&self.connection_memory_budget)),
             };
             let cache = DiskCacheStore::new_unpinned(Arc::clone(&storage), disk_cfg)
                 .map_err(|e| BuildError::Store(format!("disk cache construction: {e}")))?;
-            // Manifest-part bytes get their own content-addressed cache
-            // under a sibling subdirectory, with a limit of its own, charged
-            // to the disk cache's budget.
-            let manifest_cache_root = cache_root.join(MANIFEST_CACHE_SUBDIR);
-            let manifest_cache = MetadataDiskCache::new(
-                manifest_cache_root,
-                cfg.storage.manifest_disk_budget_bytes,
-                Some(Arc::clone(&cache)),
-            )
-            .map_err(|e| BuildError::Store(format!("manifest disk cache construction: {e}")))?;
             self.disk_cache = Some(cache);
+
+            // Manifest-part bytes get their own content-addressed cache
+            // under a sibling subdirectory, with an independent budget.
+            let manifest_cache_root = cache_root.join(MANIFEST_CACHE_SUBDIR);
+            let manifest_cache =
+                MetadataDiskCache::new(manifest_cache_root, cfg.storage.manifest_disk_budget_bytes)
+                    .map_err(|e| {
+                        BuildError::Store(format!("manifest disk cache construction: {e}"))
+                    })?;
             self.metadata_disk_cache = Some(manifest_cache);
         }
 
@@ -1680,11 +1591,6 @@ pub(crate) fn builder_options_for(
     .with_schema_id(schema.schema_id())
     .with_field_ids_outside_schema(outside_schema)
     .with_range_columns(schema.range_columns());
-    // A table with a disk cache keeps its build's temporary files beside it.
-    let builder = match &options.disk_cache {
-        Some(_) => builder.with_scratch(options.scratch_dir()),
-        None => builder,
-    };
     #[cfg(test)]
     let builder = BuilderOptions {
         row_group_size: options.row_group_size.unwrap_or(builder.row_group_size),
@@ -1735,7 +1641,6 @@ mod tests {
     use std::{env, fs, sync::Arc};
 
     use arrow_schema::{DataType, Field};
-    use tempfile::TempDir;
     use uuid::Uuid;
 
     use super::*;
@@ -1754,11 +1659,11 @@ mod tests {
         );
         assert_eq!(
             superfiles_in_flight_for(700 * GIB),
-            MAX_SUPERFILES_IN_FLIGHT,
+            DEFAULT_SUPERFILES_IN_FLIGHT,
             "a large host stops at the ceiling"
         );
         let auto = default_superfiles_in_flight();
-        assert!((MIN_SUPERFILES_IN_FLIGHT..=MAX_SUPERFILES_IN_FLIGHT).contains(&auto));
+        assert!((MIN_SUPERFILES_IN_FLIGHT..=DEFAULT_SUPERFILES_IN_FLIGHT).contains(&auto));
     }
     use crate::{
         superfile::vector::{distance::Metric, rerank_codec::RerankCodec},
@@ -2489,37 +2394,6 @@ supertable:
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A build for a table with a disk cache is given the cache's scratch
-    /// folder, which exists; a table without one names no folder.
-    #[test]
-    fn builder_options_name_the_scratch_folder_of_a_table_with_a_disk_cache() {
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
-        let cache = DiskCacheStore::new_unpinned(
-            Arc::clone(&storage),
-            DiskCacheConfig {
-                cache_root: dir.path().join("cache"),
-                ..Default::default()
-            },
-        )
-        .expect("disk cache");
-
-        let without = plain_opts().with_storage(storage);
-        assert_eq!(
-            builder_options_for(&without.table_schema, &without).scratch,
-            None
-        );
-
-        let with = without.with_disk_cache(cache);
-        let scratch = builder_options_for(&with.table_schema, &with)
-            .scratch
-            .expect("a scratch folder");
-        assert_eq!(scratch, with.scratch_dir());
-        assert!(scratch.starts_with(dir.path().join("cache")));
-        assert!(scratch.is_dir(), "the folder exists before a build uses it");
-    }
-
     #[test]
     fn apply_config_attaches_local_fs_storage() {
         use figment::{
@@ -2569,15 +2443,9 @@ supertable:
             Config::from_figment(Figment::new().merge(Yaml::string(&yaml))).expect("parse config");
         let opts = plain_opts().apply_config(&cfg).expect("apply_config");
         assert!(opts.storage.is_some());
-        let cache = opts
-            .disk_cache
-            .as_ref()
-            .expect("disk_cache_root ⇒ cache attached");
         assert!(
-            cache
-                .fill_memory_budget()
-                .is_some_and(|budget| Arc::ptr_eq(budget, &opts.connection_memory_budget)),
-            "the cache's downloads charge the budget the config set"
+            opts.disk_cache.is_some(),
+            "disk_cache_root ⇒ cache attached"
         );
         let _ = fs::remove_dir_all(&dir);
     }

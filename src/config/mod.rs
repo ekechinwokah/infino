@@ -82,11 +82,6 @@ const RETIRED_CONFIG_KEYS: &[(&str, &str)] = &[
         "vector.hnsw_sq8_walk",
         "vector.hnsw_plane — `sq8` is the old `true`, `sq16` the old `false`",
     ),
-    (
-        "vector.global_fine_rerank_pool_floor",
-        "vector.global_fine_rerank_mult (a non-zero value keeps `k` times it \
-         rows per scanned cluster) or a per-query `rerank_mult`",
-    ),
 ];
 
 /// Keys that still load under their old name, as `(old, new)`. The loader
@@ -188,8 +183,7 @@ pub struct MemorySettings {
     /// the whole process: a scan of a column it has kept reads the arrays
     /// instead of decoding the file's pages again. Least recently used
     /// columns leave first. `0` (the default) keeps none. Read once per
-    /// process, and not at all when the embedder sized the cache first
-    /// ([`crate::set_decoded_column_cache_bytes`]).
+    /// process.
     pub decoded_column_cache_bytes: u64,
 }
 
@@ -212,9 +206,7 @@ impl Default for MemorySettings {
 /// where threading a per-table [`crate::supertable::SupertableOptions`]
 /// down to the read site isn't practical. Such knobs were previously
 /// bespoke `std::env::var("INFINO_…")` reads; they now live in
-/// [`Config`] and are read from here, so YAML alone controls them. The
-/// one exception is the decoded-column cache's size, which an embedder may
-/// set in code first ([`crate::set_decoded_column_cache_bytes`]).
+/// [`Config`] and are read from here, so YAML alone controls them.
 ///
 /// Load failure falls back to the embedded defaults so a read site
 /// never panics on a malformed host config.
@@ -450,13 +442,10 @@ pub struct CompactionSettings {
     /// closes them out first — it is the backstop for a partition of unusually
     /// large superfiles, not a typical job's size.
     ///
-    /// It is also not what bounds a merge's memory: a merge streams its rows
-    /// through a window of decoded bytes, writing a bounded number of
-    /// columns at a time, so what it holds does not grow with its input
-    /// (a merge that must rebuild an input's vector or full-text index from
-    /// its rows still holds them). Nor does it govern how many merges run
-    /// at once: the runner admits them against the host's free memory. It
-    /// is a file-size choice.
+    /// It is also NOT a bound on the merge's resident set, which runs several
+    /// times higher once rows are decoded and the output encoded, and it does
+    /// not govern how many merges run at once: the runner admits them against
+    /// the host's free memory.
     ///
     /// The YAML key `max_memory_mb` is the deprecated name of this setting;
     /// the loader folds it into this field with a warning, as the one entry
@@ -520,18 +509,27 @@ const DEFAULT_VECTOR_KMEANS_PTS_PER_CENTROID: usize = 64;
 /// table, and an explicit `0` also defers to the stamp (falling back to this
 /// default when the table is unstamped) so it never disables an engaged graph.
 pub(crate) const DEFAULT_VECTOR_GLOBAL_FINE_FANOUT: usize = 1024;
-/// Default `global_fine_rerank_mult`: `0`, so the centroid-graph path sizes
-/// each scanned fine cluster's exact-rerank depth from the vector width and
-/// `k`. A non-zero value keeps `k·rerank_mult` rows per cluster instead.
-const DEFAULT_VECTOR_GLOBAL_FINE_RERANK_MULT: usize = 0;
+/// Default per-cluster exact-rerank over-fetch for `ivf_router =
+/// centroid_graph` (with `global_fine_per_cluster_budget` on): each scanned
+/// fine cluster keeps `k·rerank_mult` candidates, so the pooled — and fully
+/// reranked — count is `fanout·k·rerank_mult`. The measured 1B knee is
+/// `k·12 ≈ 120` per cluster (recall@10 ≈ 0.98); far below the old per-cell
+/// default because a coarse cell holds many clusters. Scoped to this path so
+/// it never shifts the stamped / filtered / user-table defaults.
+const DEFAULT_VECTOR_GLOBAL_FINE_RERANK_MULT: usize = 12;
 /// Default for `global_fine_per_cluster_budget`: the grid-independent
 /// per-cluster rerank budget + rerank-all is the centroid-graph serving
 /// default. `false` restores the legacy per-cell budget + global 1-bit
-/// shortlist cut (then set `global_fine_rerank_mult` toward ~128).
+/// shortlist cut (then raise `global_fine_rerank_mult` back toward ~128).
 const DEFAULT_VECTOR_GLOBAL_FINE_PER_CLUSTER_BUDGET: bool = true;
-/// Default for `centroid_graph_as_steps`: off, so the graph is stored whole
-/// until every reader can load the stored steps.
-const DEFAULT_VECTOR_CENTROID_GRAPH_AS_STEPS: bool = false;
+/// Default rerank-pool floor for `ivf_router = centroid_graph` with
+/// `global_fine_per_cluster_budget` on: the per-cluster budget is boosted so
+/// the pooled — and fully reranked — candidate count never drops below this.
+/// It binds only at small N (where `fanout ≈ √fine-clusters` is tiny); large
+/// tables already pool above it, so it is a no-op there. A candidate count,
+/// so the bytes reranked scale with it times the vector width — on high-dim
+/// data a given floor costs proportionally more latency than on low-dim.
+const DEFAULT_VECTOR_GLOBAL_FINE_RERANK_POOL_FLOOR: usize = 30_000;
 /// Default `ivf_router = auto` concentration threshold: `centroid_graph` only
 /// when the calibrated fanout selects under half the fine clusters (a real
 /// subset to concentrate on). A documented starting point, tuned per corpus.
@@ -664,9 +662,6 @@ const DEFAULT_VECTOR_GLOBAL_FINE_DRAIN_PLACEMENT: bool = true;
 /// 0.997 → 0.975) while adding ~50% storage and ~35% GETs/query. Grid+fine
 /// union routing carries boundary coverage instead.
 const DEFAULT_VECTOR_DRAIN_REPLICA_TARGET_FACTOR: f32 = 1.0;
-/// Default `vector.drain_max_rows`: no fixed limit, so a drain is held only to
-/// what its scratch disk can spill.
-const DEFAULT_VECTOR_DRAIN_MAX_ROWS: u64 = 0;
 /// Default cell count for the **user** table's grid — the grid trained at the
 /// first commit, used to cell-pack user superfiles and to route the pre-drain
 /// query. Finer cells make the default single-cell pre-drain probe both more
@@ -900,11 +895,13 @@ pub struct VectorSettings {
     /// an explicit `0` also defers to the stamp (never disabling an engaged
     /// graph). See `config.yaml` for sizing guidance. Ignored otherwise.
     pub global_fine_fanout: usize,
-    /// For `ivf_router = centroid_graph`: the exact-rerank depth per
-    /// scanned fine cluster. `0` (default) sizes it from the vector width
-    /// and `k`; a non-zero value keeps `k·rerank_mult` rows per cluster. A
-    /// caller-set `rerank_mult` wins over both. Scoped here so tuning it
-    /// never touches the stamped / filtered / user-table paths.
+    /// For `ivf_router = centroid_graph`: the exact-rerank over-fetch
+    /// multiplier (a caller-set `rerank_mult` still wins). With
+    /// `global_fine_per_cluster_budget` on (default) it is applied PER
+    /// SCANNED FINE CLUSTER — each keeps `k·rerank_mult` candidates, so the
+    /// pool is `fanout·k·rerank_mult`, independent of the coarse grid.
+    /// Scoped here so tuning it never touches the stamped / filtered /
+    /// user-table paths.
     pub global_fine_rerank_mult: usize,
     /// For `ivf_router = centroid_graph`: apply the rerank budget PER FINE
     /// CLUSTER (pool `fanout·k·rerank_mult`, independent of how clusters
@@ -912,9 +909,13 @@ pub struct VectorSettings {
     /// a per-cell budget cut down by a global 1-bit shortlist. On by
     /// default; `false` restores the legacy per-cell + global-cut path.
     pub global_fine_per_cluster_budget: bool,
-    /// For `ivf_router = centroid_graph`: store the graph as a full copy plus
-    /// one small change per drain, instead of whole after every drain.
-    pub centroid_graph_as_steps: bool,
+    /// For `ivf_router = centroid_graph` with `global_fine_per_cluster_budget`
+    /// on: the minimum pooled (and fully reranked) candidate count. Boosts the
+    /// per-cluster budget at small N so recall does not turn depth-limited;
+    /// a no-op at large N, where the pool already exceeds it. Higher trades
+    /// latency for recall, and the cost scales with the vector width (it is a
+    /// candidate count, not a byte budget). Ignored otherwise.
+    pub global_fine_rerank_pool_floor: usize,
     /// For `ivf_router = centroid_graph`: coalesce the selected clusters
     /// within each cell into contiguous reads. Ignored otherwise.
     pub global_fine_coalesce: bool,
@@ -1066,10 +1067,6 @@ pub struct VectorSettings {
     /// extra copies of rows near a Voronoi boundary; `<= 1.0` disables
     /// replication.
     pub drain_replica_target_factor: f32,
-    /// Most user rows one hidden-index drain takes on; the rest wait for the
-    /// next drain. `0` sets no fixed limit. Either way a drain also takes no
-    /// more rows than its scratch disk can spill.
-    pub drain_max_rows: u64,
     /// Per-cell consolidation op the drain applies.
     pub drain_consolidate: DrainConsolidate,
     /// Route drain-side cell assignment through a centroid HNSW built once
@@ -1139,7 +1136,7 @@ impl Default for VectorSettings {
             global_fine_fanout: DEFAULT_VECTOR_GLOBAL_FINE_FANOUT,
             global_fine_rerank_mult: DEFAULT_VECTOR_GLOBAL_FINE_RERANK_MULT,
             global_fine_per_cluster_budget: DEFAULT_VECTOR_GLOBAL_FINE_PER_CLUSTER_BUDGET,
-            centroid_graph_as_steps: DEFAULT_VECTOR_CENTROID_GRAPH_AS_STEPS,
+            global_fine_rerank_pool_floor: DEFAULT_VECTOR_GLOBAL_FINE_RERANK_POOL_FLOOR,
             global_fine_coalesce: false,
             global_fine_graph_ef: 0,
             centroid_graph_concentration_ratio: DEFAULT_CENTROID_GRAPH_CONCENTRATION_RATIO,
@@ -1162,7 +1159,6 @@ impl Default for VectorSettings {
             user_centroids: CentroidAlignment::Local,
             drain_batch_superfiles: DEFAULT_VECTOR_DRAIN_BATCH_SUPERFILES,
             drain_replica_target_factor: DEFAULT_VECTOR_DRAIN_REPLICA_TARGET_FACTOR,
-            drain_max_rows: DEFAULT_VECTOR_DRAIN_MAX_ROWS,
             drain_consolidate: DrainConsolidate::Kmeans,
             drain_graph_assign: DEFAULT_VECTOR_DRAIN_GRAPH_ASSIGN,
             global_fine_drain_placement: DEFAULT_VECTOR_GLOBAL_FINE_DRAIN_PLACEMENT,
@@ -1204,13 +1200,13 @@ pub struct DiagnosticsSettings {
     /// read behavior can be measured (A/B measurement).
     pub disable_background_fill: bool,
     /// Choose a ranked query's superfiles by their stored ceilings alone,
-    /// never from the term index's tiers or level heads, so their effect on
-    /// the same index can be measured (A/B measurement).
+    /// never from the term index's tiers, so the tiers' effect on the same
+    /// index can be measured (A/B measurement).
     pub disable_tier_selection: bool,
-    /// Most rounds a tier merge or a level-head selection reads — a round
-    /// is a block per term per superfile in play, or a level per term and
-    /// layer — so the opens saved by further rounds can be measured against
-    /// their cost; `0` leaves each to its own stop rule (A/B measurement).
+    /// Most rounds a tier merge reads — a round is a block per term per
+    /// superfile in play — so the opens saved by further rounds can be
+    /// measured against their cost; `0` leaves the merge to its own stop
+    /// rule (A/B measurement).
     pub tier_rounds: u32,
 }
 
@@ -1576,9 +1572,7 @@ pub struct StorageSettings {
     pub backend: StorageBackend,
     /// Local filesystem root when `backend: local_fs`.
     pub local_root: Option<PathBuf>,
-    /// Root directory for temporary scratch files. A table with a disk
-    /// cache keeps its temporary files in the cache's folder instead, where
-    /// they share the disk sized for the table.
+    /// Configurable root directory for temporary scratch files.
     pub scratch_root: Option<PathBuf>,
     /// Object-store bucket name (used by the `s3` backend).
     pub bucket: Option<String>,
@@ -1599,13 +1593,8 @@ pub struct StorageSettings {
     /// Byte budget for the content-addressed manifest-part cache, kept
     /// in a `manifest-parts/` subdirectory of `disk_cache_root`. The
     /// loader reads part bytes from local disk on a hit instead of
-    /// fetching from object storage. A limit of its own, and what the
-    /// cache holds also counts against `disk_budget_bytes`, the budget of
-    /// the superfile-content cache. Default 2 GiB. This is
-    /// the working room for objects fetched a piece at a time (the term
-    /// index's slices); on top of it the cache holds the table's current
-    /// manifest whole (a hidden vector index's cache, its state and
-    /// centroid section), growing and shrinking with them.
+    /// fetching from object storage. Independent of `disk_budget_bytes`
+    /// (which sizes the superfile-content cache). Default 2 GiB.
     pub manifest_disk_budget_bytes: u64,
     pub cold_fetch_mode: StorageColdFetchMode,
     pub cold_fetch_streams: usize,
@@ -2325,7 +2314,6 @@ mod tests {
             "engine config must come from YAML only"
         );
         assert_eq!(cfg.vector.drain_replica_target_factor, 1.0);
-        assert_eq!(cfg.vector.drain_max_rows, 0);
         assert!(!cfg.diagnostics.io_timeline);
         unsafe {
             env::remove_var("INFINO_SUPERTABLE__COMMIT_THRESHOLD_SIZE_MB");

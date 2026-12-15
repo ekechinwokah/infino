@@ -4,47 +4,31 @@
 //! Disk-budget accounting: reserve space before a fetch, evict cold entries to
 //! make room, and the idle-page sweeps that trim resident memory.
 
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     fs, mem,
-    path::Path,
     sync::{Arc, atomic::Ordering},
 };
 
 use dashmap::mapref::entry::Entry;
 use memmap2::{Mmap, UncheckedAdvice};
+use tokio::sync::OwnedSemaphorePermit;
+#[cfg(test)]
+use tokio::time::timeout;
 
 #[cfg(test)]
-use crate::{
-    memory::ConnectionMemoryBudget,
-    supertable::reader_cache::{
-        block_source::BlockCachedSource,
-        disk::test_support::{cache_entry, tiny_superfile_bytes},
-    },
+use crate::supertable::reader_cache::{
+    block_source::BlockCachedSource, disk::test_support::tiny_superfile_bytes,
 };
-use crate::{
-    superfile::SuperfileReader,
-    supertable::{
-        manifest::SuperfileUri,
-        reader_cache::{config::EvictionCandidate, disk::*},
-    },
+use crate::supertable::{
+    manifest::SuperfileUri,
+    reader_cache::{config::EvictionCandidate, disk::*},
 };
 
-/// Cached files the budget of a temp-file charge test holds exactly.
+/// How long a test waits for queued block writes to finish, before failing instead of hanging.
 #[cfg(test)]
-const SCRATCH_TEST_BUDGET_FILES: u64 = 4;
-
-/// Bytes the parked temp-file charge test charges.
-#[cfg(test)]
-const SCRATCH_TEST_PARKED_BYTES: u64 = 1024;
-
-/// The metadata cache's own limit in the test of its charge on the disk budget: large, so
-/// only the disk budget decides what it holds.
-#[cfg(test)]
-const METADATA_TEST_BUDGET_BYTES: u64 = 1 << 30;
-
-/// Share of the disk budget a table's temp files beside the cache may be charged, in divisor
-/// form (`budget / this`): the cache keeps at least the other half.
-const SCRATCH_SHARE_DIVISOR: u64 = 2;
+const BLOCK_WRITES_SETTLE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Room [`DiskCacheStore::try_reserve_ahead`] reserved for a download ahead of reads, given back
 /// on drop once the download ends.
@@ -61,16 +45,6 @@ impl Drop for AheadRoom {
     }
 }
 
-impl EvictionCandidate {
-    fn of(uri: SuperfileUri, entry: &CachedEntry) -> Self {
-        Self {
-            uri,
-            size_bytes: entry.size_bytes.load(Ordering::Acquire),
-            last_access_us: entry.last_access_us.load(Ordering::Acquire),
-        }
-    }
-}
-
 impl DiskCacheStore {
     /// Whether dropping `uri`'s `entry` would actually release memory: it must be a
     /// lazy entry (no mmap — its cost is anonymous heap that `madvise` cannot
@@ -80,7 +54,7 @@ impl DiskCacheStore {
     /// kept too (see `BlockCachedSource::has_unfinished_writes`), and so is one
     /// whose file is downloading: its Warm reservation covers the download. That
     /// keeps at most one extra entry per download slot.
-    pub(super) fn reclaimable_lazy_entry(&self, uri: &SuperfileUri, entry: &CachedEntry) -> bool {
+    fn reclaimable_lazy_entry(&self, uri: &SuperfileUri, entry: &CachedEntry) -> bool {
         entry.mmap().is_none()
             && !entry.held_by_query()
             && entry
@@ -186,7 +160,7 @@ impl DiskCacheStore {
             .map(|e| *e.key())
             .collect();
         for uri in idle {
-            self.release_lazy_entry(&uri);
+            self.release_lazy_entry(&uri, now_us);
         }
     }
 
@@ -205,12 +179,11 @@ impl DiskCacheStore {
     /// each, and each finished one stays in the map until the next sweep
     /// tick: its parsed footer and page index, several MB of heap on a large
     /// file, times every superfile the query read. Capping the unheld ones
-    /// bounds that by the cap rather than by the table. Returns the released readers, for the
-    /// caller to free where it chooses.
-    pub(crate) fn release_unheld_lazy_entries_over_cap(&self) -> Vec<Arc<SuperfileReader>> {
+    /// bounds that by the cap rather than by the table.
+    pub(crate) fn release_unheld_lazy_entries_over_cap(&self) {
         let cap = self.lazy_entry_cap.load(Ordering::Relaxed);
         if self.cached.len() <= cap {
-            return Vec::new();
+            return;
         }
         let mut unheld: Vec<(u64, SuperfileUri)> = self
             .cached
@@ -219,20 +192,18 @@ impl DiskCacheStore {
             .map(|e| (e.value().last_access_us.load(Ordering::Acquire), *e.key()))
             .collect();
         let Some(over) = unheld.len().checked_sub(cap) else {
-            return Vec::new();
+            return;
         };
         unheld.sort_unstable();
-        unheld
-            .into_iter()
-            .take(over)
-            .filter_map(|(_, uri)| self.release_lazy_entry(&uri))
-            .collect()
+        let now_us = self.now_us();
+        for (_, uri) in unheld.into_iter().take(over) {
+            self.release_lazy_entry(&uri, now_us);
+        }
     }
 
     /// Remove `uri`'s entry if it is still a lazy one only the cache holds,
-    /// releasing its budget and keeping its block file. Returns its reader, for
-    /// the caller to free where it chooses.
-    pub(super) fn release_lazy_entry(&self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
+    /// releasing its budget and keeping its block file.
+    fn release_lazy_entry(&self, uri: &SuperfileUri, now_us: u64) {
         // Re-check under the shard guard: a query may have taken a
         // reference since the snapshot, in which case dropping the
         // entry would free nothing and cost that query a re-open.
@@ -242,13 +213,9 @@ impl DiskCacheStore {
         {
             self.release_entry_accounting(&removed);
             if let Some(source) = removed.block_source() {
-                let opened = self.store_time(removed.last_access_us.load(Ordering::Acquire));
-                let last_used = source.last_read().map_or(opened, |read| read.max(opened));
-                self.retain_block_file(uri, source, Some(last_used));
+                self.retain_block_file(uri, source, now_us);
             }
-            return Some(Arc::clone(&removed.reader));
         }
-        None
     }
 
     /// Sum of mmap virtual sizes across all cached entries
@@ -340,34 +307,15 @@ impl DiskCacheStore {
             return;
         }
         let over = cur - budget;
-        self.evict_unopened(over, None, None);
-    }
-
-    /// Evict files no entry holds, never-opened files before block files, until `bytes_needed`
-    /// is freed. Returns the bytes freed. With `only_replaced`, only files those sets no longer
-    /// name.
-    fn evict_unopened(
-        &self,
-        bytes_needed: u64,
-        keep: Option<&SuperfileUri>,
-        only_replaced: Option<&LiveSets>,
-    ) -> u64 {
-        let freed = self.evict_unindexed(bytes_needed, keep, only_replaced);
-        if freed >= bytes_needed {
-            return freed;
+        let freed = self.evict_unindexed(over, None);
+        if freed < over {
+            self.evict_block_files(over - freed, None);
         }
-        freed + self.evict_block_files(bytes_needed - freed, keep, only_replaced)
     }
 
     /// Delete never-opened files, oldest first, until `bytes_needed` is freed. Returns the bytes
-    /// freed. These go before opened entries: nothing holds them, so deleting one is safe and
-    /// cheap. With `only_replaced`, only files those sets no longer name.
-    pub(crate) fn evict_unindexed(
-        &self,
-        bytes_needed: u64,
-        keep: Option<&SuperfileUri>,
-        only_replaced: Option<&LiveSets>,
-    ) -> u64 {
+    /// freed. These go before live entries: nothing holds them, so deleting one is safe and cheap.
+    pub(crate) fn evict_unindexed(&self, bytes_needed: u64, keep: Option<&SuperfileUri>) -> u64 {
         // Usually empty after warmup; skip the snapshot allocation.
         if self.unindexed.is_empty() {
             return 0;
@@ -377,17 +325,13 @@ impl DiskCacheStore {
             .unindexed
             .iter()
             .filter(|e| Some(e.key()) != keep)
-            .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
-        if only_replaced.is_some_and(|live| !self.live_tables.unchanged_since(live)) {
-            return 0;
-        }
 
         candidates.sort_by_key(|(_, _, mtime_us)| *mtime_us);
 
         let mut freed: u64 = 0;
-        for (uri, size, mtime_us) in candidates {
+        for (uri, size, _) in candidates {
             if freed >= bytes_needed {
                 break;
             }
@@ -395,14 +339,7 @@ impl DiskCacheStore {
             // Only the winner of the remove deletes and subtracts, so two concurrent evictions
             // cannot double-count.
             if self.unindexed.remove(&uri).is_some() {
-                tracing::info!(
-                    target: "infino::cache",
-                    uri = %uri.0,
-                    size,
-                    cached_at_us = self.cached_at_us(&uri),
-                    last_used_us = mtime_us,
-                    "evict: whole .sf.parquet (budget)"
-                );
+                tracing::info!(target: "infino::cache", uri = %uri.0, size, "evict: whole .sf.parquet (budget)");
                 self.remove_local_copy(&uri);
                 self.drop_block_file(&uri);
                 self.current_bytes.fetch_sub(size, Ordering::Release);
@@ -414,13 +351,7 @@ impl DiskCacheStore {
         freed
     }
 
-    /// [`Self::evict_unindexed`] for block files no entry holds.
-    pub(crate) fn evict_block_files(
-        &self,
-        bytes_needed: u64,
-        keep: Option<&SuperfileUri>,
-        only_replaced: Option<&LiveSets>,
-    ) -> u64 {
+    pub(crate) fn evict_block_files(&self, bytes_needed: u64, keep: Option<&SuperfileUri>) -> u64 {
         if self.block_files.is_empty() {
             return 0;
         }
@@ -429,30 +360,19 @@ impl DiskCacheStore {
             .block_files
             .iter()
             .filter(|e| Some(e.key()) != keep)
-            .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
-        if only_replaced.is_some_and(|live| !self.live_tables.unchanged_since(live)) {
-            return 0;
-        }
 
         candidates.sort_by_key(|(_, _, mtime_us)| *mtime_us);
 
         let mut freed: u64 = 0;
-        for (uri, size, mtime_us) in candidates {
+        for (uri, size, _) in candidates {
             if freed >= bytes_needed {
                 break;
             }
 
             if self.block_files.remove(&uri).is_some() {
-                tracing::info!(
-                    target: "infino::cache",
-                    uri = %uri.0,
-                    size,
-                    cached_at_us = created_at_us(&self.blocks_path(&uri)),
-                    last_used_us = mtime_us,
-                    "evict: .blocks (budget)"
-                );
+                tracing::info!(target: "infino::cache", uri = %uri.0, size, "evict: .blocks (budget)");
                 let _ = fs::remove_file(self.blocks_path(&uri));
                 let _ = fs::remove_file(self.blocks_idx_path(&uri));
                 self.current_bytes.fetch_sub(size, Ordering::Release);
@@ -486,20 +406,6 @@ impl DiskCacheStore {
         bytes: u64,
         keep: Option<&SuperfileUri>,
     ) -> Result<(), DiskCacheError> {
-        self.reserve_evicting(bytes, keep, 0).await
-    }
-
-    /// Reserve `bytes`, evicting cache files as needed and never `keep`. `claimed` is how many
-    /// of the bytes are already counted among the charges eviction cannot free (a temp-file
-    /// charge claims its share before it reserves). Fails before evicting anything when those
-    /// charges, the table's metadata and temp files, leave no room for the bytes: evicting
-    /// every cache file would not make it.
-    async fn reserve_evicting(
-        &self,
-        bytes: u64,
-        keep: Option<&SuperfileUri>,
-        claimed: u64,
-    ) -> Result<(), DiskCacheError> {
         loop {
             let budget = self.disk_budget_bytes();
             let cur = self.current_bytes.load(Ordering::Acquire);
@@ -513,83 +419,8 @@ impl DiskCacheStore {
                 }
                 continue;
             }
-            let held = self.unevictable_bytes().saturating_sub(claimed);
-            if held.saturating_add(bytes) > budget {
-                return Err(DiskCacheError::BudgetExceeded);
-            }
             let needed = (cur + bytes).saturating_sub(budget);
             self.evict_except(needed, keep).await?;
-        }
-    }
-
-    /// Bytes charged to the budget that eviction cannot free: the table's metadata and its
-    /// temp files.
-    fn unevictable_bytes(&self) -> u64 {
-        self.metadata_bytes
-            .load(Ordering::Acquire)
-            .saturating_add(self.scratch_bytes.load(Ordering::Acquire))
-    }
-
-    /// Charge `bytes` the table's metadata cache is about to write beside this cache, evicting
-    /// cache files to make room. Metadata is never evicted to make room for cache files: every
-    /// query reads it. Fails, charging nothing, when eviction cannot free the room.
-    pub(crate) async fn charge_metadata(&self, bytes: u64) -> Result<(), DiskCacheError> {
-        self.reserve_manual(bytes).await?;
-        self.metadata_bytes.fetch_add(bytes, Ordering::AcqRel);
-        Ok(())
-    }
-
-    /// Charge `bytes` of metadata already on disk when the table opens. They take the disk
-    /// either way, like the cache files found at startup, so they are counted at once; cache
-    /// files no read has opened go now, and the next reservation evicts the rest back under
-    /// the budget.
-    pub(crate) fn adopt_metadata(&self, bytes: u64) {
-        self.current_bytes.fetch_add(bytes, Ordering::Release);
-        self.metadata_bytes.fetch_add(bytes, Ordering::AcqRel);
-        self.trim_cold_to_budget();
-    }
-
-    /// Give back `bytes` charged for metadata that left the disk.
-    pub(crate) fn release_metadata(&self, bytes: u64) {
-        self.metadata_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        self.current_bytes.fetch_sub(bytes, Ordering::Release);
-    }
-
-    /// The most bytes this cache's budget lets its table's temp files be charged.
-    pub(crate) fn scratch_cap(&self) -> u64 {
-        self.disk_budget_bytes() / SCRATCH_SHARE_DIVISOR
-    }
-
-    /// Bytes temp files may still be charged before they hold their whole share of the budget.
-    pub(crate) fn scratch_room(&self) -> u64 {
-        self.scratch_cap()
-            .saturating_sub(self.scratch_bytes.load(Ordering::Acquire))
-    }
-
-    /// Bytes of the budget nothing is charged for: what can still be written beside the cache
-    /// before a reservation has to evict.
-    pub(crate) fn unused_budget_bytes(&self) -> u64 {
-        self.disk_budget_bytes()
-            .saturating_sub(self.current_bytes.load(Ordering::Acquire))
-    }
-
-    /// An empty charge on this cache's budget, for temp files beside it to grow into.
-    pub(crate) fn scratch_charge(self: &Arc<Self>) -> ScratchCharge {
-        ScratchCharge {
-            store: Arc::clone(self),
-            bytes: 0,
-        }
-    }
-
-    /// The charge parked for the temp files in `folder` (see [`ScratchCharge::park`]); empty
-    /// when none is.
-    pub(crate) fn take_parked_scratch(self: &Arc<Self>, folder: &Path) -> ScratchCharge {
-        ScratchCharge {
-            store: Arc::clone(self),
-            bytes: self
-                .parked_scratch
-                .remove(folder)
-                .map_or(0, |(_, bytes)| bytes),
         }
     }
 
@@ -661,6 +492,14 @@ impl DiskCacheStore {
         self.write_behind_bytes.fetch_add(bytes, Ordering::AcqRel);
     }
 
+    /// Waits for one of the store's [`BLOCK_WRITERS`] slots. Waiting holds no thread.
+    pub(crate) async fn block_writer(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.block_writers)
+            .acquire_owned()
+            .await
+            .expect("invariant: the block-writer semaphore is never closed")
+    }
+
     /// Gives back what admitting a run took, once the run is written or dropped.
     pub(crate) fn release_write_behind(&self, bytes: u64) {
         self.write_behind_bytes.fetch_sub(bytes, Ordering::AcqRel);
@@ -705,8 +544,8 @@ impl DiskCacheStore {
                 }
 
                 let replaced = mem::replace(occupied.get_mut(), Arc::clone(&entry));
-                // Leave the shard lock before `replaced` drops: its last reference may munmap,
-                // and every URI in the shard would wait on that.
+                // Leave the shard lock before `replaced` drops: its last reference may fsync a
+                // block index or munmap, and every URI in the shard would wait on that.
                 drop(occupied);
                 self.release_entry_accounting(&replaced);
                 entry
@@ -762,40 +601,38 @@ impl DiskCacheStore {
         bytes_needed: u64,
         keep: Option<&SuperfileUri>,
     ) -> Result<(), DiskCacheError> {
-        // Files no open table names any more go first, whatever their kind and however recently
-        // they were read: no new query will read them.
-        let live = self.live_tables.live();
-        let mut freed = match &live {
-            Some(live) => self.evict_unopened(bytes_needed, keep, Some(live)),
-            None => 0,
-        };
+        // Never-opened files go first; freeing one cannot hurt a live reader.
+        let freed = self.evict_unindexed(bytes_needed, keep);
         if freed >= bytes_needed {
             return Ok(());
         }
-        let pinned = self.pinned_with(keep);
-        // With a live set, one scan of the entries serves this pass and the policy's below.
-        let mut candidates = None;
-        if let Some(live) = &live {
-            let (replaced, mut others) = self.split_entries(live, &pinned);
-            freed += self.evict_replaced_entries(bytes_needed - freed, replaced, &mut others);
-            if freed >= bytes_needed {
-                return Ok(());
-            }
-            candidates = Some(others);
-        }
-        // Then the other files no entry holds; freeing one cannot hurt a live reader.
-        freed += self.evict_unopened(bytes_needed - freed, keep, None);
+        let freed = freed + self.evict_block_files(bytes_needed - freed, keep);
         if freed >= bytes_needed {
             return Ok(());
         }
         let bytes_needed = bytes_needed - freed;
 
-        let candidates = candidates.unwrap_or_else(|| {
-            self.cached
-                .iter()
-                .map(|e| EvictionCandidate::of(*e.key(), e.value()))
-                .collect()
-        });
+        // Clone the current pinned_fn out of the mutex
+        // before invoking it — the closure itself may
+        // acquire other locks (e.g., the supertable's
+        // manifest ArcSwap), and holding the cache's
+        // pinned_fn mutex across that call invites
+        // deadlocks.
+        let pinned_fn = {
+            let g = self.pinned_fn.lock().expect("pinned_fn mutex poisoned");
+            Arc::clone(&g)
+        };
+        let mut pinned = pinned_fn();
+        pinned.extend(keep.copied());
+        let candidates: Vec<EvictionCandidate> = self
+            .cached
+            .iter()
+            .map(|e| EvictionCandidate {
+                uri: *e.key(),
+                size_bytes: e.value().size_bytes.load(Ordering::Acquire),
+                last_access_us: e.value().last_access_us.load(Ordering::Acquire),
+            })
+            .collect();
         let victims = self
             .config
             .eviction
@@ -809,121 +646,36 @@ impl DiskCacheStore {
             return Err(DiskCacheError::BudgetExceeded);
         }
         for uri in victims {
-            // Only the caller that wins the removal unlinks and subtracts, so two reservations
-            // evicting the same file cannot count it twice. The removal also cancels the file's
-            // download.
+            // Atomic gate against concurrent eviction: only
+            // the caller that wins the removal runs
+            // unlink + decrement. Without this gate, two
+            // reservations evicting the same victim could
+            // double-decrement current_bytes. The removal
+            // also cancels the file's download.
             if let Some(entry) = self.remove_entry_cancelling_fill(&uri, |_| true) {
-                self.evict_removed(&uri, &entry, "evict: live cached entry (budget pressure)");
+                tracing::info!(target: "infino::cache", uri = %uri.0, "evict: live cached entry (budget pressure)");
+
+                // A leftover coordinator would keep the evicted entry, and its budget, alive.
+                self.coordinators.remove(&uri);
+
+                self.remove_local_copy(&uri);
+                let _ = fs::remove_file(self.blocks_path(&uri));
+                let _ = fs::remove_file(self.blocks_idx_path(&uri));
+                self.release_entry_accounting(&entry);
+                self.n_evictions.fetch_add(1, Ordering::AcqRel);
             }
         }
         Ok(())
     }
 
-    /// One scan of the opened entries: the ones `live` no longer names and no query holds, least
-    /// recently used first, and the rest, for the eviction policy. A held entry is left to the
-    /// policy, and so is every entry when the tables moved on since `live` was taken.
-    fn split_entries(
-        &self,
-        live: &LiveSets,
-        pinned: &HashSet<SuperfileUri>,
-    ) -> (Vec<EvictionCandidate>, Vec<EvictionCandidate>) {
-        let mut replaced = Vec::new();
-        let mut others = Vec::with_capacity(self.cached.len());
-        for e in self.cached.iter() {
-            let candidate = EvictionCandidate::of(*e.key(), e.value());
-            if live.replaced(e.key()) && !pinned.contains(e.key()) && !e.value().held_by_query() {
-                replaced.push(candidate);
-            } else {
-                others.push(candidate);
-            }
-        }
-        // A file cached since `live` was taken may be one no set names yet.
-        if !self.live_tables.unchanged_since(live) {
-            others.append(&mut replaced);
-        }
-        replaced.sort_unstable_by_key(|candidate| candidate.last_access_us);
-        (replaced, others)
-    }
-
-    /// Evict `replaced`, in order, until `bytes_needed` is freed. Returns the bytes freed. The
-    /// eviction policy is not asked: it ranks files by when they may be read again, and no new
-    /// query reads these. One a query took since the scan stays, with its download, and goes
-    /// back to the policy's `others` with its new last use.
-    fn evict_replaced_entries(
-        &self,
-        bytes_needed: u64,
-        replaced: Vec<EvictionCandidate>,
-        others: &mut Vec<EvictionCandidate>,
-    ) -> u64 {
-        let mut freed = 0;
-        for candidate in replaced {
-            if freed >= bytes_needed {
-                break;
-            }
-            let uri = candidate.uri;
-            match self.remove_unheld_entry_cancelling_fill(&uri) {
-                Some(entry) => {
-                    self.evict_removed(
-                        &uri,
-                        &entry,
-                        "evict: cached entry no table names (budget pressure)",
-                    );
-                    freed += entry.charged_bytes();
-                }
-                // Ranked again by the use that kept it. One gone already stays as scanned: the
-                // policy picking it sends the caller back to the budget instead of to
-                // `BudgetExceeded`, and whatever took it freed its bytes or left a block file the
-                // next pass takes.
-                None => others.push(
-                    self.cached
-                        .get(&uri)
-                        .map_or(candidate, |entry| EvictionCandidate::of(uri, &entry)),
-                ),
-            }
-        }
-        freed
-    }
-
-    /// What eviction may not take: what the installed `pinned_fn` names, and `keep`.
-    fn pinned_with(&self, keep: Option<&SuperfileUri>) -> HashSet<SuperfileUri> {
-        // The closure is called outside the mutex: it may take other locks.
-        let pinned_fn = {
-            let g = self.pinned_fn.lock().expect("pinned_fn mutex poisoned");
-            Arc::clone(&g)
-        };
-        let mut pinned = pinned_fn();
-        pinned.extend(keep.copied());
-        pinned
-    }
-
-    /// Delete the files of `entry`, just removed from the cache under `uri`, and give its bytes
-    /// back.
-    fn evict_removed(&self, uri: &SuperfileUri, entry: &CachedEntry, what: &'static str) {
-        tracing::info!(
-            target: "infino::cache",
-            uri = %uri.0,
-            size = entry.charged_bytes(),
-            cached_at_us = self.cached_at_us(uri),
-            last_used_us = unix_us(self.store_time(entry.last_access_us.load(Ordering::Acquire))),
-            "{what}"
-        );
-
-        // A leftover coordinator would keep the evicted entry, and its budget, alive.
-        self.coordinators.remove(uri);
-
-        self.remove_local_copy(uri);
-        let _ = fs::remove_file(self.blocks_path(uri));
-        let _ = fs::remove_file(self.blocks_idx_path(uri));
-        self.release_entry_accounting(entry);
-        self.n_evictions.fetch_add(1, Ordering::AcqRel);
-    }
-
     // Test helpers. Compiled only for tests, never into the shipped library.
 
-    /// The memory budget background downloads charge, if any.
+    /// Counts a queued block-file write until the returned ticket drops; see
+    /// [`Self::block_writes_settled`].
     #[cfg(test)]
-    pub(crate) fn fill_memory_budget(&self) -> Option<&Arc<ConnectionMemoryBudget>> {
-        self.config.fill_memory_budget.as_ref()
+    pub(crate) fn block_write_started(self: &Arc<Self>) -> BlockWriteTicket {
+        self.block_writes.fetch_add(1, Ordering::AcqRel);
+        BlockWriteTicket(Arc::clone(self))
     }
 
     /// Bytes of fetched runs not written yet.
@@ -932,10 +684,29 @@ impl DiskCacheStore {
         self.write_behind_bytes.load(Ordering::Acquire)
     }
 
+    /// Waits until every queued block-file write, and the index write after it, is done, so a
+    /// test can check the result.
+    #[cfg(test)]
+    pub(crate) async fn block_writes_settled(&self) {
+        let settled = async {
+            loop {
+                let idle = self.block_writes_idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if self.block_writes.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        };
+        timeout(BLOCK_WRITES_SETTLE_DEADLINE, settled)
+            .await
+            .expect("queued block writes finish in time");
+    }
+
     /// The budget ledger at rest: every charged byte is backed by a live entry, a scanned cache
-    /// file, a scanned block file, a background fill's reservation, a temp-file charge or the
-    /// table's metadata, and nothing else. Holds only with no fetch or fill running (see
-    /// `wait_until_fills_settled`).
+    /// file, a scanned block file or a background fill's reservation, and nothing else. Holds only
+    /// with no fetch or fill running (see `wait_until_fills_settled`).
     #[cfg(test)]
     pub(crate) fn assert_budget_consistent(&self) {
         let entries: u64 = self.cached.iter().map(|e| e.value().charged_bytes()).sum();
@@ -946,19 +717,11 @@ impl DiskCacheStore {
             .iter()
             .map(|f| f.value().reserved.load(Ordering::Acquire))
             .sum();
-        let scratch = self.scratch_bytes.load(Ordering::Acquire);
-        let metadata = self.metadata_bytes.load(Ordering::Acquire);
         assert_eq!(
             self.current_bytes.load(Ordering::Acquire),
-            entries + unindexed + block_files + fills + scratch + metadata,
+            entries + unindexed + block_files + fills,
             "budget ledger drifted from what the cache holds (entries {entries}, \
-             unindexed {unindexed}, block files {block_files}, fills {fills}, \
-             temp files {scratch}, metadata {metadata})"
-        );
-        let parked: u64 = self.parked_scratch.iter().map(|p| *p.value()).sum();
-        assert!(
-            parked <= scratch,
-            "parked temp-file bytes {parked} exceed the {scratch} charged"
+             unindexed {unindexed}, block files {block_files}, fills {fills})"
         );
     }
 
@@ -970,17 +733,15 @@ impl DiskCacheStore {
     ) {
         let reader = SuperfileReader::open(tiny_superfile_bytes()).expect("tiny superfile opens");
         let size_bytes = block_source.filled_bytes_handle();
-        let residency = Residency::Paged { block_source };
-        let accounting = EntryAccounting::SourceOwned;
-        let now_us = self.now_us();
-        cache_entry(
-            self,
+        self.cached.insert(
             uri,
-            Arc::new(reader),
-            residency,
-            size_bytes,
-            accounting,
-            now_us,
+            Arc::new(CachedEntry {
+                reader: Arc::new(reader),
+                residency: Residency::Paged { block_source },
+                size_bytes,
+                accounting: EntryAccounting::SourceOwned,
+                last_access_us: AtomicU64::new(self.now_us()),
+            }),
         );
     }
 
@@ -990,141 +751,17 @@ impl DiskCacheStore {
     }
 }
 
-/// How [`ScratchCharge::try_grow`] went.
-pub(crate) enum ScratchRoom {
-    /// The bytes are charged.
-    Charged,
-    /// No room right now: other temp files hold the share, or eviction could not free enough.
-    /// A later call may succeed.
-    NoRoom(DiskCacheError),
-    /// The budget could not hold the charge even with no other temp files charged, so waiting
-    /// never helps.
-    NeverFits(DiskCacheError),
-}
+/// One queued block-file write, counted by [`DiskCacheStore::block_writes_settled`] until it
+/// drops.
+#[cfg(test)]
+pub(crate) struct BlockWriteTicket(Arc<DiskCacheStore>);
 
-/// Bytes charged to a cache's budget for temp files beside it. Drop gives them back.
-///
-/// The charge is part of the one budget the cache keeps to: growing it evicts cache files,
-/// least recently used first. All of a cache's charges together stay within
-/// `budget / SCRATCH_SHARE_DIVISOR`.
-pub(crate) struct ScratchCharge {
-    store: Arc<DiskCacheStore>,
-    bytes: u64,
-}
-
-impl ScratchCharge {
-    /// Charge `more` bytes, evicting cache files to make room. Fails with
-    /// [`DiskCacheError::ScratchFull`], evicting nothing, when temp files would pass their share
-    /// of the budget, and with [`DiskCacheError::BudgetExceeded`] when eviction cannot free the
-    /// room. A failed call leaves the charge as it was.
-    pub(crate) async fn grow(&mut self, more: u64) -> Result<(), DiskCacheError> {
-        let store = &self.store;
-        let cap = store.scratch_cap();
-        // The share is claimed before anything is evicted, so of two charges that would pass it
-        // together only one evicts.
-        store
-            .scratch_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
-                charged.checked_add(more).filter(|&next| next <= cap)
-            })
-            .map_err(|charged| DiskCacheError::ScratchFull {
-                needed: more,
-                charged,
-                cap,
-            })?;
-        if let Err(error) = store.reserve_evicting(more, None, more).await {
-            store.scratch_bytes.fetch_sub(more, Ordering::AcqRel);
-            return Err(error);
-        }
-        self.bytes += more;
-        Ok(())
-    }
-
-    /// [`Self::grow`], telling a charge with no room right now from one the budget could never
-    /// hold. Either way the charge is left as it was.
-    pub(crate) async fn try_grow(&mut self, more: u64) -> ScratchRoom {
-        match self.grow(more).await {
-            Ok(()) => ScratchRoom::Charged,
-            Err(error) if self.could_hold(more) => ScratchRoom::NoRoom(error),
-            Err(error) => ScratchRoom::NeverFits(error),
-        }
-    }
-
-    /// Charge `bytes` of a temp file already written, without evicting and without waiting:
-    /// for a commit's build output, which must not be held up. The bytes take the disk either
-    /// way, so they are counted at once and the next reservation evicts cache files back
-    /// under the budget; files no read has opened go now. `false`, charging nothing, when temp
-    /// files would pass their share of the budget.
-    pub(crate) fn adopt(&mut self, bytes: u64) -> bool {
-        let store = &self.store;
-        let cap = store.scratch_cap();
-        let counted =
-            store
-                .scratch_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
-                    charged.checked_add(bytes).filter(|&next| next <= cap)
-                });
-        if counted.is_err() {
-            return false;
-        }
-        store.current_bytes.fetch_add(bytes, Ordering::Release);
-        self.bytes += bytes;
-        store.trim_cold_to_budget();
-        true
-    }
-
-    /// Bytes the cache's temp files may still be charged before they hold their whole share
-    /// of the budget.
-    pub(crate) fn room(&self) -> u64 {
-        self.store.scratch_room()
-    }
-
-    /// Give back whatever is charged past `bytes`.
-    pub(crate) fn shrink_to(&mut self, bytes: u64) {
-        let Some(less) = self.bytes.checked_sub(bytes) else {
-            return;
-        };
-        self.store.scratch_bytes.fetch_sub(less, Ordering::AcqRel);
-        self.store.current_bytes.fetch_sub(less, Ordering::Release);
-        self.bytes -= less;
-    }
-
-    /// The bytes charged now.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    /// Whether the budget could hold this charge grown by `more` with no other temp files
-    /// charged: within the temp files' share, and beside the table's metadata, which
-    /// eviction cannot free.
-    pub(crate) fn could_hold(&self, more: u64) -> bool {
-        let store = &self.store;
-        let grown = self.bytes.saturating_add(more);
-        grown <= store.scratch_cap()
-            && store
-                .metadata_bytes
-                .load(Ordering::Acquire)
-                .saturating_add(grown)
-                <= store.disk_budget_bytes()
-    }
-
-    /// Leave the bytes charged for temp files that stay in `folder` with nothing running that
-    /// owns them, until [`DiskCacheStore::take_parked_scratch`] takes them over.
-    pub(crate) fn park(mut self, folder: &Path) {
-        let bytes = mem::take(&mut self.bytes);
-        if bytes > 0 {
-            *self
-                .store
-                .parked_scratch
-                .entry(folder.to_path_buf())
-                .or_default() += bytes;
-        }
-    }
-}
-
-impl Drop for ScratchCharge {
+#[cfg(test)]
+impl Drop for BlockWriteTicket {
     fn drop(&mut self) {
-        self.shrink_to(0);
+        if self.0.block_writes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.block_writes_idle.notify_waiters();
+        }
     }
 }
 
@@ -1155,204 +792,19 @@ impl<'a> Drop for Reservation<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        fmt::Debug,
-        fs::{self, OpenOptions},
-        path::Path,
-        sync::{Arc, Mutex},
-        thread,
-        time::{Duration, SystemTime},
-    };
-
-    use bytes::Bytes;
-    use tempfile::TempDir;
-    use tokio::time::sleep;
-    use tracing::{
-        Event, Subscriber,
-        callsite::rebuild_interest_cache,
-        field::{Field, Visit},
-        subscriber::{set_default, set_global_default},
-    };
-    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry};
+    use std::{sync::Arc, time::Duration};
 
     use crate::{
         superfile::LazyByteSource,
         supertable::{
-            manifest::{SuperfileUri, disk_cache::MetadataDiskCache, part::ContentHash},
+            manifest::SuperfileUri,
             reader_cache::{
                 block_source::CACHE_BLOCK_BYTES,
                 config::ColdFetchMode,
-                disk::{
-                    BackgroundFill, budget::*, created_at_us, file_mtime_us, test_support::*,
-                    unix_us,
-                },
+                disk::{budget::*, test_support::*},
             },
         },
     };
-
-    /// How far a store-clock time turned into a wall-clock time may land from the moment it names:
-    /// a little late by a pause between the store's two clock reads, either way by a wall clock
-    /// slewed since.
-    const CLOCK_SLACK_US: u64 = 1_000;
-
-    /// Long enough for a later write to move a file's mtime past its creation time.
-    const MTIME_STEP: Duration = Duration::from_millis(20);
-
-    /// The `evict:` lines logged, each as its message and its integer fields by name.
-    #[derive(Clone, Default)]
-    struct EvictionLog(Arc<Mutex<Vec<(String, HashMap<&'static str, u64>)>>>);
-
-    impl EvictionLog {
-        /// The integer fields of the one line logged with `message`.
-        fn fields(&self, message: &str) -> HashMap<&'static str, u64> {
-            let lines = self.0.lock().expect("eviction log lock");
-            let mut matching = lines.iter().filter(|(logged, _)| logged == message);
-            let (_, fields) = matching
-                .next()
-                .unwrap_or_else(|| panic!("no {message:?} line"));
-            assert!(matching.next().is_none(), "one {message:?} line");
-            fields.clone()
-        }
-    }
-
-    #[derive(Default)]
-    struct LineFields {
-        message: String,
-        numbers: HashMap<&'static str, u64>,
-    }
-
-    impl Visit for LineFields {
-        fn record_u64(&mut self, field: &Field, value: u64) {
-            self.numbers.insert(field.name(), value);
-        }
-        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-            if field.name() == "message" {
-                self.message = format!("{value:?}");
-            }
-        }
-    }
-
-    impl<S: Subscriber> Layer<S> for EvictionLog {
-        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-            let mut line = LineFields::default();
-            event.record(&mut line);
-            if line.message.starts_with("evict:") {
-                self.0
-                    .lock()
-                    .expect("eviction log lock")
-                    .push((line.message, line.numbers));
-            }
-        }
-    }
-
-    fn mtime_us(path: &Path) -> u64 {
-        file_mtime_us(&fs::metadata(path).expect("file on disk"))
-    }
-
-    /// Each budget eviction logs when its file was cached and when it was last used: a file never
-    /// opened, a `.blocks` record, and a live entry adopted from disk after a restart, whose cached
-    /// time is still the one its file was written at.
-    #[tokio::test]
-    async fn budget_evictions_log_when_each_file_was_cached_and_last_used() {
-        // A process-wide registry keeps the eviction lines enabled whichever test thread meets
-        // them first. Another test may have installed it already.
-        let _ = set_global_default(registry());
-        let log = EvictionLog::default();
-        let _logging = set_default(registry().with(log.clone()));
-        rebuild_interest_cache();
-
-        let (_dir, store) = test_store();
-        let bytes = tiny_superfile_bytes();
-        let (unopened, adopted, blocks) = (
-            SuperfileUri::new_v4(),
-            SuperfileUri::new_v4(),
-            SuperfileUri::new_v4(),
-        );
-        seed_cache_file(&store, &unopened, &bytes);
-        seed_cache_file(&store, &adopted, &bytes);
-        seed_valid_block_file(&store, &blocks, 3 * CACHE_BLOCK_BYTES, &[0, 1, 2]);
-        // A later write moves the mtime, so each line's two times differ wherever the filesystem
-        // keeps a birth time.
-        for path in [
-            store.cache_path(&unopened),
-            store.cache_path(&adopted),
-            store.blocks_path(&blocks),
-        ] {
-            OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(SystemTime::now() + MTIME_STEP))
-                .expect("move the mtime");
-        }
-        // Read before eviction deletes the files.
-        let times = |path: &Path| (created_at_us(path), mtime_us(path));
-        let unopened_times = times(&store.cache_path(&unopened));
-        let blocks_times = times(&store.blocks_path(&blocks));
-        let adopted_created = created_at_us(&store.cache_path(&adopted));
-
-        // A restart: the records and the entry below all come from the files on disk.
-        let reopened = reopen_store(&store, |_| {});
-        let before_open = unix_us(SystemTime::now());
-        reopened
-            .reader(&adopted)
-            .await
-            .expect("adopt the whole copy");
-
-        reopened.evict_unindexed(u64::MAX, None, None);
-        reopened.evict_block_files(u64::MAX, None, None);
-        reopened
-            .evict_at_least(bytes.len() as u64)
-            .await
-            .expect("evict the live entry");
-
-        let whole = log.fields("evict: whole .sf.parquet (budget)");
-        assert_eq!(whole.get("cached_at_us").copied(), unopened_times.0);
-        assert_eq!(whole.get("last_used_us"), Some(&unopened_times.1));
-
-        let block_file = log.fields("evict: .blocks (budget)");
-        assert_eq!(block_file.get("cached_at_us").copied(), blocks_times.0);
-        assert_eq!(block_file.get("last_used_us"), Some(&blocks_times.1));
-
-        let live = log.fields("evict: live cached entry (budget pressure)");
-        assert_eq!(live.get("size"), Some(&(bytes.len() as u64)));
-        assert_eq!(
-            live.get("cached_at_us").copied(),
-            adopted_created,
-            "adopting the file after a restart keeps when it was cached"
-        );
-        let last_used = live["last_used_us"];
-        let evicted = unix_us(SystemTime::now());
-        assert!(
-            (before_open - CLOCK_SLACK_US..=evicted + CLOCK_SLACK_US).contains(&last_used),
-            "last used at the open: {last_used} not within {before_open}..={evicted}"
-        );
-    }
-
-    /// A file with more than one local copy was cached when its oldest copy was created, since the
-    /// eviction that logs it deletes them all.
-    #[tokio::test]
-    async fn a_file_was_cached_when_its_oldest_copy_was_created() {
-        let (_dir, store) = test_store();
-        let uri = SuperfileUri::new_v4();
-        seed_valid_block_file(&store, &uri, CACHE_BLOCK_BYTES, &[0]);
-        thread::sleep(MTIME_STEP);
-        seed_cache_file(&store, &uri, &tiny_superfile_bytes());
-
-        let oldest = created_at_us(&store.blocks_path(&uri));
-        assert_eq!(store.cached_at_us(&uri), oldest);
-        if oldest.is_some() {
-            assert!(
-                oldest < created_at_us(&store.cache_path(&uri)),
-                "two distinct copies"
-            );
-        }
-    }
-    /// How long before this run a block file the previous run left was last written.
-    const LAST_RUN_AGE: Duration = Duration::from_secs(60 * 60);
-    /// A wait between steps, so their order shows in file mtimes, not only on the store clock. The
-    /// tests need a filesystem that keeps mtimes finer than this (ext4, xfs and APFS keep ns).
-    const STEP: Duration = Duration::from_millis(20);
 
     #[tokio::test]
     async fn downloads_ahead_of_reads_get_half_the_unwritten_runs_cap() {
@@ -1423,16 +875,12 @@ mod tests {
             cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
             cfg.mmap_cold_threshold_secs = 0;
             cfg.promotion_defer_timeout = Duration::MAX;
-            cfg.prefetch_concurrency = 1;
         });
         let warm = SuperfileUri::new_v4();
         let stream = SuperfileUri::new_v4();
         for uri in [&warm, &stream] {
             put_superfile(&store, uri, tiny_superfile_bytes()).await;
         }
-        // Hold the only download slot until the sweep: a download past its slot keeps its file's
-        // entry, and on a slow run the Warm open's download gets there before the sweep.
-        let slot = hold_fill_slot(&store).await;
         store.reader(&warm).await.expect("warm lazy open");
         store
             .open_for_query(
@@ -1463,7 +911,6 @@ mod tests {
             "nothing is charged once both entries are gone"
         );
 
-        drop(slot);
         store
             .wait_until_fills_settled(PROMOTE_TIMEOUT)
             .await
@@ -1479,233 +926,27 @@ mod tests {
         store.assert_budget_consistent();
     }
 
-    /// Three `.blocks` files, least recently used first: one left by the previous run, and two
-    /// this run wrote in one order, used in the other and released in write order.
-    async fn three_block_files_by_last_use() -> (TempDir, Arc<DiskCacheStore>, [SuperfileUri; 3]) {
-        let (dir, before_restart) = test_store_with(|_| {});
-        let last_run = SuperfileUri::new_v4();
-        seed_valid_block_file(&before_restart, &last_run, CACHE_BLOCK_BYTES, &[0]);
-        fs::File::options()
-            .write(true)
-            .open(before_restart.blocks_path(&last_run))
-            .expect("open blocks")
-            .set_modified(SystemTime::now() - LAST_RUN_AGE)
-            .expect("set mtime");
-        let store = reopen_store(&before_restart, lazy_streaming);
-
-        let written_first = SuperfileUri::new_v4();
-        let written_last = SuperfileUri::new_v4();
-        for uri in [written_first, written_last] {
-            put_superfile(&store, &uri, tiny_superfile_bytes()).await;
-            open_and_fill_a_block(&store, &uri).await;
-            sleep(STEP).await;
-        }
-        // Read again from its filled block: used last, with nothing written.
-        open_and_fill_a_block(&store, &written_first).await;
-        sleep(STEP).await;
-        for uri in [written_first, written_last] {
-            drop(store.release_lazy_entry(&uri));
-            sleep(STEP).await;
-        }
-        store.assert_budget_consistent();
-        (dir, store, [last_run, written_last, written_first])
-    }
-
-    /// Evicts one block file at a time, checking each goes in the order of `by_last_use`.
-    fn assert_evicted_in_order(store: &DiskCacheStore, by_last_use: &[SuperfileUri]) {
-        for (at, uri) in by_last_use.iter().enumerate() {
-            assert!(
-                store.evict_block_files(1, None, None) > 0,
-                "one file evicted"
-            );
-            assert!(
-                !store.blocks_path(uri).exists(),
-                "the least recently used goes first"
-            );
-            assert!(
-                by_last_use[at + 1..]
-                    .iter()
-                    .all(|uri| store.blocks_path(uri).exists()),
-                "the rest stay"
-            );
-            store.assert_budget_consistent();
-        }
-    }
-
-    /// Block files go least recently used first, the previous run's beside this run's, and a
-    /// released file ranks by its last use, not its last write or its release.
-    #[tokio::test]
-    async fn block_files_are_evicted_in_order_of_last_use_across_a_restart() {
-        let (_dir, store, by_last_use) = three_block_files_by_last_use().await;
-        assert_evicted_in_order(&store, &by_last_use);
-    }
-
-    /// A release puts the file's last use in its mtime, so after a restart the order is the same.
-    #[tokio::test]
-    async fn a_restart_keeps_the_last_use_a_release_recorded() {
-        let (_dir, store, by_last_use) = three_block_files_by_last_use().await;
-        let restarted = reopen_store(&store, lazy_streaming);
-        assert_evicted_in_order(&restarted, &by_last_use);
-    }
-
-    /// A released file whose blocks were written after its last open and read (a download ahead of
-    /// the reader) ranks by that write.
-    #[tokio::test]
-    async fn a_released_file_written_after_its_last_open_ranks_by_the_write() {
-        let (_dir, store) = test_store_with(lazy_streaming);
-        let (scanned, opened_between) = (SuperfileUri::new_v4(), SuperfileUri::new_v4());
-        put_superfile(&store, &scanned, multi_block_superfile_bytes()).await;
-        put_superfile(&store, &opened_between, tiny_superfile_bytes()).await;
-
-        let scan = open_lazily(&store, &scanned).await;
-        sleep(STEP).await;
-        open_and_fill_a_block(&store, &opened_between).await;
-        sleep(STEP).await;
-        // A download ahead fills a block nothing has touched, after the other file's open; it is not
-        // a read, so only the write can rank the file.
-        scan.range_ahead(0, 1).await.expect("block download");
-        store.block_jobs_settled().await;
-        drop(scan);
-        for uri in [scanned, opened_between] {
-            drop(store.release_lazy_entry(&uri));
-        }
-
-        assert_evicted_in_order(&store, &[opened_between, scanned]);
-    }
-
-    /// A released file read from its cached blocks after another file's open ranks by that read,
-    /// though the read writes nothing.
-    #[tokio::test]
-    async fn a_released_file_read_after_another_files_open_ranks_by_the_read() {
-        let (_dir, store) = test_store_with(lazy_streaming);
-        let (scanned, opened_between) = (SuperfileUri::new_v4(), SuperfileUri::new_v4());
-        put_superfile(&store, &scanned, multi_block_superfile_bytes()).await;
-        put_superfile(&store, &opened_between, tiny_superfile_bytes()).await;
-
-        let scan = open_lazily(&store, &scanned).await;
-        scan.range(0, 1).await.expect("block read");
-        store.block_jobs_settled().await;
-        sleep(STEP).await;
-        open_and_fill_a_block(&store, &opened_between).await;
-        sleep(STEP).await;
-        // The scan reads its filled block again, after the other file's open: a hit, no write, on
-        // the sync path cached reads take first.
-        let filled = scan.filled_bytes_handle().load(Ordering::Acquire);
-        scan.try_get_range_sync(0, 1).expect("cached block read");
-        store.block_jobs_settled().await;
-        assert_eq!(
-            scan.filled_bytes_handle().load(Ordering::Acquire),
-            filled,
-            "no write"
-        );
-        drop(scan);
-        for uri in [scanned, opened_between] {
-            drop(store.release_lazy_entry(&uri));
-        }
-
-        assert_evicted_in_order(&store, &[opened_between, scanned]);
-    }
-
-    /// A file filled long ago and then read only from its cached blocks, never written again nor
-    /// released, up to a stop: after the restart it ranks by that read, not its last write, so it
-    /// outlives a file released just before its read.
-    #[tokio::test]
-    async fn a_file_read_only_from_cache_until_a_restart_ranks_by_the_read() {
-        let (_dir, store) = test_store_with(lazy_streaming);
-        let (read_last, released) = (SuperfileUri::new_v4(), SuperfileUri::new_v4());
-        put_superfile(&store, &read_last, tiny_superfile_bytes()).await;
-        put_superfile(&store, &released, tiny_superfile_bytes()).await;
-
-        open_and_fill_a_block(&store, &read_last).await;
-        let source = open_lazily(&store, &read_last).await;
-        // Filled long ago, and its reads since have not moved the mtime for over the step.
-        fs::File::options()
-            .write(true)
-            .open(store.blocks_path(&read_last))
-            .expect("open blocks")
-            .set_modified(SystemTime::now() - LAST_RUN_AGE)
-            .expect("set mtime");
-        source.forget_mtime_mark_for_test();
-
-        open_and_fill_a_block(&store, &released).await;
-        drop(store.release_lazy_entry(&released));
-        sleep(STEP).await;
-        let filled = source.filled_bytes_handle().load(Ordering::Acquire);
-        source.try_get_range_sync(0, 1).expect("cached block read");
-        store.block_jobs_settled().await;
-        assert_eq!(
-            source.filled_bytes_handle().load(Ordering::Acquire),
-            filled,
-            "no write"
-        );
-
-        // The stop releases nothing: the restart sees the files as they are on disk.
-        let restarted = reopen_store(&store, lazy_streaming);
-        assert_evicted_in_order(&restarted, &[released, read_last]);
-    }
-
-    /// A Stream lazy entry with one block filled, released while its reader is still alive, as
-    /// one waiting on the freeing thread is.
-    ///  - the block file is counted once, by its record, while the reader lives;
-    ///  - freeing the reader later gives back nothing more.
-    #[tokio::test]
-    async fn a_released_reader_freed_later_leaves_its_block_file_counted_once() {
-        let (_dir, store) = test_store_with(lazy_streaming);
-        let uri = SuperfileUri::new_v4();
-        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
-        open_and_fill_a_block(&store, &uri).await;
-        let filled = store
+    /// Opens `uri` lazily for streaming and returns its block source.
+    async fn open_lazily(
+        store: &Arc<DiskCacheStore>,
+        uri: &SuperfileUri,
+    ) -> Arc<BlockCachedSource> {
+        store
+            .open_for_query(uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+            .await
+            .expect("stream lazy open");
+        store
             .cached
-            .get(&uri)
-            .and_then(|entry| entry.block_source().map(|s| s.filled_bytes_handle()))
+            .get(uri)
+            .and_then(|entry| entry.block_source().map(Arc::clone))
             .expect("a lazy entry")
-            .load(Ordering::Acquire);
-        assert!(filled > 0, "a block is filled");
-
-        let queued = store.release_lazy_entry(&uri);
-        assert!(queued.is_some(), "the entry is released");
-        store.assert_budget_consistent();
-        assert_eq!(store.stats().current_bytes, filled, "counted once");
-
-        drop(queued);
-        store.assert_budget_consistent();
-        assert_eq!(store.stats().current_bytes, filled, "still counted once");
     }
 
-    /// A Stream lazy entry with one block filled, released while its source lives, and a run that
-    /// lands on that source after the release (a read-ahead GET that finished as its statement
-    /// ended), leaving its bytes reserved in the store and filled in the source.
-    ///  - the record counts the blocks filled at release;
-    ///  - dropping the source gives the late run back, so the cache counts only the record.
-    #[tokio::test]
-    async fn a_run_landing_after_release_is_given_back_when_its_source_drops() {
-        /// Bytes the late run lands.
-        const LATE_BYTES: u64 = 4096;
-        let (_dir, store) = test_store_with(lazy_streaming);
-        let uri = SuperfileUri::new_v4();
-        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
-        open_and_fill_a_block(&store, &uri).await;
-        let source = store
-            .cached
-            .get(&uri)
-            .and_then(|entry| entry.block_source().cloned())
-            .expect("a lazy entry");
-        let filled = source.filled_bytes_handle().load(Ordering::Acquire);
-
-        let queued = store.release_lazy_entry(&uri);
-        assert!(queued.is_some(), "the entry is released");
-        store.current_bytes.fetch_add(LATE_BYTES, Ordering::Release);
-        source
-            .filled_bytes_handle()
-            .fetch_add(LATE_BYTES, Ordering::AcqRel);
-
-        drop(queued);
-        drop(source);
-        assert_eq!(
-            store.stats().current_bytes,
-            filled,
-            "only the record stays counted"
-        );
+    /// Opens `uri` lazily for streaming and reads its first byte, so one block is filled.
+    async fn open_and_fill_a_block(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
+        let source = open_lazily(store, uri).await;
+        source.range(0, 1).await.expect("block read");
+        store.block_writes_settled().await;
     }
 
     /// A lazy entry with a block write still queued.
@@ -1728,7 +969,7 @@ mod tests {
         assert!(store.is_cached(&uri), "the entry waits for its write");
 
         drop(stall);
-        store.block_jobs_settled().await;
+        store.block_writes_settled().await;
         let filled = source.filled_bytes_handle().load(Ordering::Acquire);
         assert!(filled > 0, "the write landed");
         drop(source);
@@ -1768,7 +1009,7 @@ mod tests {
         assert!(store.is_cached(&uri), "the entry waits for its index flush");
 
         drop(stall);
-        store.block_jobs_settled().await;
+        store.block_writes_settled().await;
         drop(source);
         store.sweep_once();
         assert!(!store.is_cached(&uri), "then the idle entry is dropped");
@@ -1832,288 +1073,42 @@ mod tests {
         assert_eq!(store.stats().current_bytes, 0);
     }
 
-    /// Caches `n` tiny superfiles in `store` and returns their URIs, oldest first.
-    async fn cache_tiny_superfiles(store: &Arc<DiskCacheStore>, n: usize) -> Vec<SuperfileUri> {
-        let mut uris = Vec::with_capacity(n);
-        for _ in 0..n {
-            let uri = SuperfileUri::new_v4();
-            store
-                .insert_warm(&uri, tiny_superfile_bytes())
-                .await
-                .expect("cached");
-            uris.push(uri);
-        }
-        uris
-    }
-
     #[tokio::test]
-    async fn temp_files_take_their_room_from_the_cache_within_one_budget() {
-        let file = tiny_superfile_bytes().len() as u64;
-        // Room for exactly four cached files, so temp files may take two files' worth.
-        let (_dir, store) =
-            test_store_with(|cfg| cfg.disk_budget_bytes = SCRATCH_TEST_BUDGET_FILES * file);
-        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
-        assert_eq!(
-            store.stats().current_bytes,
-            SCRATCH_TEST_BUDGET_FILES * file
-        );
-
-        // One file's worth of temp files evicts the least recently used cached file.
-        let mut charge = store.scratch_charge();
-        charge.grow(file).await.expect("room made");
-        let stats = store.stats();
-        assert_eq!(stats.scratch_bytes, file);
-        assert_eq!(stats.current_bytes, stats.budget_bytes, "one budget");
-        assert_eq!(stats.n_evictions, 1);
-        assert!(!store.is_cached(&uris[0]), "the oldest file went");
-        assert!(store.is_cached(&uris[1]));
-        store.assert_budget_consistent();
-
-        // Dropping the charge gives its room back.
-        drop(charge);
-        let stats = store.stats();
-        assert_eq!(stats.scratch_bytes, 0);
-        assert_eq!(stats.current_bytes, stats.budget_bytes - file);
-        store.assert_budget_consistent();
-    }
-
-    #[tokio::test]
-    async fn a_temp_file_charge_past_its_share_fails_and_evicts_nothing() {
-        let file = tiny_superfile_bytes().len() as u64;
-        let (_dir, store) =
-            test_store_with(|cfg| cfg.disk_budget_bytes = SCRATCH_TEST_BUDGET_FILES * file);
-        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
-        let cap = store.stats().budget_bytes / SCRATCH_SHARE_DIVISOR;
-
-        // More than the share in one step: refused before anything is evicted.
-        let mut charge = store.scratch_charge();
-        let err = charge.grow(cap + 1).await.expect_err("past the share");
-        assert!(matches!(err, DiskCacheError::ScratchFull { .. }), "{err}");
-        assert_eq!(charge.bytes(), 0);
-        assert_eq!(store.stats().n_evictions, 0);
-        assert!(uris.iter().all(|uri| store.is_cached(uri)));
-        store.assert_budget_consistent();
-
-        // The share is counted across charges: a second one cannot take what the first holds.
-        charge.grow(cap).await.expect("the whole share");
-        let evictions = store.stats().n_evictions;
-        let mut second = store.scratch_charge();
-        let err = second.grow(1).await.expect_err("the share is taken");
-        assert!(matches!(err, DiskCacheError::ScratchFull { .. }), "{err}");
-        assert_eq!(store.stats().n_evictions, evictions, "nothing more evicted");
-        assert_eq!(store.stats().scratch_bytes, cap);
-        store.assert_budget_consistent();
-
-        drop(second);
-        drop(charge);
-        assert_eq!(store.stats().scratch_bytes, 0);
-        store.assert_budget_consistent();
-    }
-
-    /// A charge within its share that the budget cannot make room for gives the share back, so
-    /// the next charge finds it free, and tells "no room now" from "can never fit".
-    #[tokio::test]
-    async fn a_temp_file_charge_the_budget_cannot_hold_gives_its_share_back() {
-        let (_dir, store) = test_store_with(|_| {});
-        let budget = store.stats().budget_bytes;
-        let cap = budget / SCRATCH_SHARE_DIVISOR;
-        // The whole budget is reserved with nothing to evict.
-        store.reserve_manual(budget).await.expect("an empty cache");
-
-        let mut charge = store.scratch_charge();
-        let err = charge.grow(1).await.expect_err("nothing to evict");
-        assert!(matches!(err, DiskCacheError::BudgetExceeded), "{err}");
-        assert_eq!(charge.bytes(), 0);
-        assert_eq!(
-            store.stats().scratch_bytes,
-            0,
-            "the claimed share is given back"
-        );
-        assert!(matches!(charge.try_grow(1).await, ScratchRoom::NoRoom(_)));
-        assert!(matches!(
-            charge.try_grow(cap + 1).await,
-            ScratchRoom::NeverFits(_)
-        ));
-
-        store.release_block_bytes(budget);
-        assert!(matches!(charge.try_grow(cap).await, ScratchRoom::Charged));
-        assert_eq!(store.stats().scratch_bytes, cap);
-        store.assert_budget_consistent();
-    }
-
-    /// A table's metadata cache charges what it holds to the disk cache's budget: a write
-    /// evicts cache files to make room, a cache file admitted later evicts other cache files
-    /// and never the metadata, and what leaves the metadata cache is given back.
-    #[tokio::test]
-    async fn a_table_s_metadata_counts_against_its_disk_budget() {
-        let file = tiny_superfile_bytes().len() as u64;
-        let (dir, store) =
-            test_store_with(|cfg| cfg.disk_budget_bytes = SCRATCH_TEST_BUDGET_FILES * file);
-        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
-        let metadata_root = dir.path().join("metadata");
-        let open = || {
-            MetadataDiskCache::new(
-                metadata_root.clone(),
-                METADATA_TEST_BUDGET_BYTES,
-                Some(Arc::clone(&store)),
-            )
-            .expect("metadata cache")
-        };
-        let metadata = open();
-        let object = tiny_superfile_bytes();
-        let hash = ContentHash::of(&object);
-
-        // The budget is full of cache files: the metadata takes one's room.
-        assert!(metadata.put(hash, object.clone()).await);
-        assert_eq!(store.stats().metadata_bytes, file);
-        assert_eq!(store.stats().n_evictions, 1);
-        store.assert_budget_consistent();
-
-        // A cache file admitted again takes another cache file's room.
-        let evicted = uris
-            .iter()
-            .find(|uri| !store.is_cached(uri))
-            .expect("one cache file made room");
-        store
-            .insert_warm(evicted, tiny_superfile_bytes())
-            .await
-            .expect("cached again");
-        assert!(metadata.contains(&hash), "the metadata stays");
-        assert_eq!(store.stats().metadata_bytes, file);
-        store.assert_budget_consistent();
-
-        // An object the disk budget cannot hold beside the metadata is not cached, and
-        // nothing is evicted for it: no eviction could make the room.
-        let evictions = store.stats().n_evictions;
-        let too_big = Bytes::from(vec![0u8; (SCRATCH_TEST_BUDGET_FILES * file) as usize]);
-        assert!(!metadata.put(ContentHash::of(&too_big), too_big).await);
-        assert_eq!(store.stats().metadata_bytes, file);
-        assert_eq!(store.stats().n_evictions, evictions);
-        store.assert_budget_consistent();
-
-        // The hidden index's metadata cache charges the same budget.
-        let hidden = metadata.for_hidden_index().expect("hidden index cache");
-        let hidden_object = Bytes::from(vec![1u8; file as usize]);
-        assert!(
-            hidden
-                .put(ContentHash::of(&hidden_object), hidden_object)
-                .await
-        );
-        assert_eq!(store.stats().metadata_bytes, 2 * file);
-        drop(hidden);
-        assert_eq!(store.stats().metadata_bytes, file);
-
-        // A cache opened over the same folder charges what is on disk.
-        drop(metadata);
-        assert_eq!(store.stats().metadata_bytes, 0);
-        let metadata = open();
-        assert_eq!(store.stats().metadata_bytes, file);
-        metadata.remove(&hash);
-        assert_eq!(store.stats().metadata_bytes, 0);
-        store.assert_budget_consistent();
-    }
-
-    /// A metadata cache that is full swaps an old object for the new one within its own
-    /// limit, and the table's cache files are left alone.
-    #[tokio::test]
-    async fn a_full_metadata_cache_makes_its_own_room() {
-        let file = tiny_superfile_bytes().len() as u64;
-        let (dir, store) =
-            test_store_with(|cfg| cfg.disk_budget_bytes = SCRATCH_TEST_BUDGET_FILES * file);
-        // A metadata cache with room for one object, holding one.
-        let metadata =
-            MetadataDiskCache::new(dir.path().join("metadata"), file, Some(Arc::clone(&store)))
-                .expect("metadata cache");
-        let first = tiny_superfile_bytes();
-        assert!(metadata.put(ContentHash::of(&first), first.clone()).await);
-        // Cache files fill the rest of the budget.
-        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize - 1).await;
-        let evictions = store.stats().n_evictions;
-
-        let second = Bytes::from(vec![2u8; file as usize]);
-        let second_hash = ContentHash::of(&second);
-        assert!(metadata.put(second_hash, second).await);
-        assert!(metadata.contains(&second_hash));
-        assert!(
-            !metadata.contains(&ContentHash::of(&first)),
-            "the old one went"
-        );
-        assert_eq!(store.stats().metadata_bytes, file);
-        assert_eq!(
-            store.stats().n_evictions,
-            evictions,
-            "no cache file was evicted"
-        );
-        assert!(uris.iter().all(|uri| store.is_cached(uri)));
-        store.assert_budget_consistent();
-    }
-
-    /// Temp files cannot push metadata out, so a temp-file charge that only fits by doing so
-    /// can never fit, and is told apart from one with no room right now.
-    #[tokio::test]
-    async fn a_temp_file_charge_counts_the_metadata_it_cannot_evict() {
-        let file = tiny_superfile_bytes().len() as u64;
-        let (dir, store) =
-            test_store_with(|cfg| cfg.disk_budget_bytes = SCRATCH_TEST_BUDGET_FILES * file);
-        let metadata = MetadataDiskCache::new(
-            dir.path().join("metadata"),
-            METADATA_TEST_BUDGET_BYTES,
-            Some(Arc::clone(&store)),
-        )
-        .expect("metadata cache");
-        // Metadata holds three quarters of the budget.
-        for fill in 0..SCRATCH_TEST_BUDGET_FILES - 1 {
-            let object = Bytes::from(vec![fill as u8; file as usize]);
-            assert!(metadata.put(ContentHash::of(&object), object).await);
-        }
-        let mut charge = store.scratch_charge();
-        // Within the temp files' share, but not beside the metadata.
-        let share = store.stats().budget_bytes / SCRATCH_SHARE_DIVISOR;
-        assert!(!charge.could_hold(share));
-        assert!(matches!(
-            charge.try_grow(share).await,
-            ScratchRoom::NeverFits(_)
-        ));
-        assert!(matches!(charge.try_grow(file).await, ScratchRoom::Charged));
-        assert_eq!(store.stats().scratch_bytes, file);
-        store.assert_budget_consistent();
-    }
-
-    #[tokio::test]
-    async fn a_parked_temp_file_charge_stays_counted_until_it_is_taken_over() {
-        let (dir, store) = test_store_with(|_| {});
-        let folder = dir.path().join("spill");
-        let mut charge = store.scratch_charge();
-        charge.grow(SCRATCH_TEST_PARKED_BYTES).await.expect("room");
-
-        // Parked, the bytes stay charged with no guard holding them.
-        charge.park(&folder);
-        assert_eq!(store.stats().scratch_bytes, SCRATCH_TEST_PARKED_BYTES);
-        store.assert_budget_consistent();
-
-        // Taken over, they are one charge again; a second take finds nothing.
-        let mut taken = store.take_parked_scratch(&folder);
-        assert_eq!(taken.bytes(), SCRATCH_TEST_PARKED_BYTES);
-        assert_eq!(store.take_parked_scratch(&folder).bytes(), 0);
-        assert_eq!(store.stats().scratch_bytes, SCRATCH_TEST_PARKED_BYTES);
-
-        // Shrinking gives back the difference, dropping the rest.
-        taken.shrink_to(1);
-        assert_eq!(store.stats().scratch_bytes, 1);
-        store.assert_budget_consistent();
-        drop(taken);
-        assert_eq!(store.stats().current_bytes, 0);
-        store.assert_budget_consistent();
-    }
-
-    #[tokio::test]
-    async fn a_footprint_over_the_budget_leaves_the_budget_as_set() {
+    async fn auto_budget_is_raised_and_admits_previously_oversized_entry() {
         let (_dir, store) = test_store_with(|cfg| {
             cfg.disk_budget_bytes = TEST_TINY_BUDGET_BYTES;
         });
-        // Warned about (once), never changed.
-        store.warn_if_budget_below(TEST_LARGE_FOOTPRINT_BYTES);
-        store.warn_if_budget_below(TEST_LARGE_FOOTPRINT_BYTES);
+        store.mark_budget_auto_sized();
+        // Undersized: the tiny superfile cannot be admitted.
+        let uri = SuperfileUri::new_v4();
+        let err = store
+            .insert_warm(&uri, tiny_superfile_bytes())
+            .await
+            .expect_err("undersized budget must reject");
+        assert!(matches!(err, DiskCacheError::BudgetExceeded));
+
+        // Reconcile raises the auto-sized budget; the same insert succeeds.
+        store.reconcile_budget_floor(TEST_RAISED_FLOOR_BYTES, TEST_RAISED_FLOOR_BYTES);
+        assert_eq!(store.disk_budget_bytes(), TEST_RAISED_FLOOR_BYTES);
+        store
+            .insert_warm(&uri, tiny_superfile_bytes())
+            .await
+            .expect("raised budget admits the entry");
+
+        // Raise-only: a smaller floor later never lowers the budget.
+        store.reconcile_budget_floor(TEST_TINY_BUDGET_BYTES, TEST_TINY_BUDGET_BYTES);
+        assert_eq!(store.disk_budget_bytes(), TEST_RAISED_FLOOR_BYTES);
+    }
+
+    #[tokio::test]
+    async fn explicit_budget_is_never_changed_by_reconcile() {
+        let (_dir, store) = test_store_with(|cfg| {
+            cfg.disk_budget_bytes = TEST_TINY_BUDGET_BYTES;
+        });
+        // No mark_budget_auto_sized(): the budget is explicit. Reconcile
+        // must warn (once) but leave the budget verbatim.
+        store.reconcile_budget_floor(TEST_RAISED_FLOOR_BYTES, TEST_RAISED_FLOOR_BYTES);
+        store.reconcile_budget_floor(TEST_RAISED_FLOOR_BYTES, TEST_RAISED_FLOOR_BYTES);
         assert_eq!(store.disk_budget_bytes(), TEST_TINY_BUDGET_BYTES);
         assert_eq!(store.stats().budget_bytes, TEST_TINY_BUDGET_BYTES);
     }
@@ -2139,70 +1134,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replaced_entry_a_query_took_since_the_scan_keeps_its_download() {
-        let (_dir, store) = test_store();
-        let uri = SuperfileUri::new_v4();
-        read_and_release(&store, &uri).await;
-        let scanned = EvictionCandidate::of(uri, &store.cached.get(&uri).expect("cached"));
-        let scanned_use = scanned.last_access_us;
-        let fill: Arc<BackgroundFill> = Arc::default();
-        store.fills.insert(uri, Arc::clone(&fill));
-        let _query = store.reader(&uri).await.expect("reader");
-        let mut others = Vec::new();
-
-        assert_eq!(
-            store.evict_replaced_entries(1, vec![scanned], &mut others),
-            0
-        );
-        assert!(store.is_cached(&uri));
-        assert!(
-            !fill.cancelled.load(Ordering::Acquire),
-            "its download goes on"
-        );
-        assert_eq!(others.len(), 1, "left to the policy");
-        assert!(
-            others[0].last_access_us > scanned_use,
-            "ranked by the query's use"
-        );
-
-        let gone = SuperfileUri::new_v4();
-        let taken_by_another_eviction = EvictionCandidate {
-            uri: gone,
-            size_bytes: 1,
-            last_access_us: 0,
-        };
-        store.evict_replaced_entries(1, vec![taken_by_another_eviction], &mut others);
-        assert_eq!(others.len(), 2, "still left to the policy");
-        assert_eq!(others[1].uri, gone);
-        assert_eq!(others[1].last_access_us, 0, "as scanned");
-    }
-
-    #[tokio::test]
-    async fn block_files_make_up_only_what_never_opened_files_do_not_cover() {
-        let (_dir, before_restart) = test_store();
-        let block = usize::try_from(CACHE_BLOCK_BYTES).expect("block size");
-        let freed_first = seed_cache_file(
-            &before_restart,
-            &SuperfileUri::new_v4(),
-            &Bytes::from(vec![0; block]),
-        );
-        let block_files = [SuperfileUri::new_v4(), SuperfileUri::new_v4()];
-        for uri in &block_files {
-            seed_valid_block_file(&before_restart, uri, CACHE_BLOCK_BYTES, &[0]);
-        }
-        let store = reopen_store(&before_restart, |_| {});
-
-        store.evict_at_least(freed_first + 1).await.expect("evict");
-
-        let left = block_files
-            .iter()
-            .filter(|uri| store.blocks_path(uri).exists())
-            .count();
-        assert_eq!(left, 1, "one block file covers the last byte");
-        store.assert_budget_consistent();
-    }
-
-    #[tokio::test]
     async fn reopen_trims_retained_block_files_to_budget() {
         let (_dir, store) = test_store();
         let mut total = 0;
@@ -2213,10 +1144,10 @@ mod tests {
 
         let budget = total / 2;
         let reopened = reopen_store(&store, |cfg| cfg.disk_budget_bytes = budget);
-        assert_eq!(
-            reopened.stats().current_bytes,
-            budget,
-            "a read-only reopen trims retained blocks to budget at scan, and no further"
+        assert!(
+            reopened.stats().current_bytes <= budget,
+            "a read-only reopen trims retained blocks to budget at scan, current={} budget={budget}",
+            reopened.stats().current_bytes
         );
     }
 

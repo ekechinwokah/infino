@@ -1,8 +1,8 @@
 name: Review loop
 
 # `/autofix` on a PR runs review -> fix rounds until nothing is left for the fixer, then every check
-# CI runs; when nothing is left for it to fix and those checks pass on the head commit, it says so in a
-# comment. It never approves: a person reviews and approves.
+# CI runs; it approves when nothing is left for it to fix and those checks pass on the head commit.
+# Its approval does not count toward merging: main's ruleset requires one from the maintainers' team.
 # Started by hand, it can also review without fixing. Only maintainers (write access) can start it,
 # after reading the diff.
 #
@@ -63,13 +63,6 @@ jobs:
       (github.event.issue.pull_request && github.event.comment.user.type != 'Bot' &&
        contains(github.event.comment.body, '/autofix'))
     runs-on: ubuntu-latest
-    # Write only to react to the command (a comment on a PR counts as the PR's, so reacting to it
-    # takes pull-requests: write as well as issues: write); this job checks out and runs nothing of
-    # the PR.
-    permissions:
-      contents: read
-      pull-requests: write
-      issues: write
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -90,7 +83,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           COMMENT: ${{ github.event.comment.body }}
           COMMENTER: ${{ github.event.comment.user.login }}
-          COMMENT_ID: ${{ github.event.comment.id }}
           ISSUE: ${{ github.event.issue.number }}
           IN_PR: ${{ github.event.inputs.pr }}
           IN_MODE: ${{ github.event.inputs.mode }}
@@ -111,16 +103,13 @@ jobs:
           }
           refuse() { echo "go=false" >> "$GITHUB_OUTPUT"; echo "::notice::$1 has no write access; nothing to do"; exit 0; }
           if [ "$EVENT" = "issue_comment" ]; then
-            # A run starts only when a line of the comment begins with /autofix, in any case. This is
-            # intended: /autofix anywhere else in a line is talk about the command, not the command.
-            # GitHub's comment box ends lines with \r\n and awk keeps the \r in a word, so it goes first.
-            if [ -z "$(printf '%s\n' "$COMMENT" | tr -d '\r' | awk 'tolower($1) == "/autofix" { print; exit }')" ]; then
-              echo "go=false" >> "$GITHUB_OUTPUT"; echo "not a loop command"; exit 0
-            fi
-            mode=autofix
+            # The command is the comment's first non-blank line, so leading blank lines do not hide it.
+            command=$(printf '%s\n' "$COMMENT" | awk 'NF { print $1; exit }')
+            case "$command" in
+              /autofix) mode=autofix;;
+              *) echo "go=false" >> "$GITHUB_OUTPUT"; echo "not a loop command"; exit 0;;
+            esac
             allowed "$COMMENTER" || refuse "$COMMENTER"
-            # 👀 on the command: it was seen and a run is starting. A reaction that fails starts the run anyway.
-            gh api -X POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes --silent || true
             pr="$ISSUE"; reviewer=gpt-6.1-sol; effort=high; fixer=claude-opus-5-5-fast; iter=3
           elif [ "$EVENT" = "push" ] || [ "$EVENT" = "schedule" ] || [ "$IN_MODE" = "warm" ]; then
             # Builds main into the cache: no PR code, no model, no push.
@@ -172,9 +161,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       CARGO_TERM_COLOR: always
-      RUSTFLAGS: -D warnings
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=lld
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      HAS_AUTOFIXER_APP: ${{ secrets.AUTOFIXER_APP_ID != '' }}
     steps:
       - name: Refuse a self-hosted runner
         if: runner.environment != 'github-hosted'
@@ -198,6 +188,24 @@ jobs:
           path: pr
           fetch-depth: 0
           persist-credentials: false
+
+      # The bots' installation tokens, minted before any of the PR's code runs, so the Apps' private
+      # keys never reach a step that runs it. A token lasts an hour and is revoked when the job ends.
+      - name: Token for the reviewer bot
+        id: reviewer-token
+        if: needs.request.outputs.mode != 'warm'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+
+      - name: Token for the autofixer bot
+        id: autofixer-token
+        if: needs.request.outputs.mode != 'warm' && env.HAS_AUTOFIXER_APP == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.AUTOFIXER_APP_ID }}
+          private-key: ${{ secrets.AUTOFIXER_APP_PRIVATE_KEY }}
 
       # The team's rules as the base branch has them. The PR's own copies are part of the change under
       # review; the agents never take instructions from them.
@@ -225,6 +233,8 @@ jobs:
           df -h /
           echo "runner: $RUNNER_NAME, $(nproc) cores, $(free -g | awk '/Mem:/ {print $2}') GB"
 
+      - name: Install lld
+        run: sudo apt-get install -y --no-install-recommends lld
 
       # The cache key hashes every installed Rust toolchain. The runner image's own `stable` moves
       # when GitHub updates the image, which would change the key under an unchanged repo; with only
@@ -294,7 +304,7 @@ jobs:
           nohup sh -c 'cargo test --features test-helpers --lib --no-run &&
             cargo test --features test-helpers --no-run &&
             cargo clippy --all-targets --features test-helpers &&
-            cargo llvm-cov --no-report nextest --features test-helpers,graph-index --no-tests=pass -E "none()" &&
+            cargo llvm-cov --no-report nextest --features test-helpers,graph-index --no-tests=pass -E \"none()\" &&
             RUSTUP_TOOLCHAIN=$PUBLIC_API_NIGHTLY cargo public-api --simplified > /dev/null' > "$RUNNER_TEMP/warm-build.log" 2>&1 &
 
       - name: Install Claude Code and Codex
@@ -317,12 +327,10 @@ jobs:
           AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
           # The runner is a throwaway machine; Codex's own sandbox needs kernel features it may lack.
           REVIEWLOOP_CODEX_NO_SANDBOX: "1"
-          # The loop mints the bot's installation token itself, and again before it expires: a token
-          # lasts an hour, and a run with a long final check outlasts it. The fixer's commits and
-          # comments go through the same App. The maintainer who comments `/autofix` has read the
-          # diff, so the PR's code running beside the key is code they chose to trust.
-          REVIEWER_APP_ID: ${{ secrets.REVIEWER_APP_ID }}
-          REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          REVIEWER_APP_TOKEN: ${{ steps.reviewer-token.outputs.token }}
+          REVIEWER_APP_SLUG: ${{ steps.reviewer-token.outputs.app-slug }}
+          AUTOFIXER_APP_TOKEN: ${{ steps.autofixer-token.outputs.token }}
+          AUTOFIXER_APP_SLUG: ${{ steps.autofixer-token.outputs.app-slug }}
           PR: ${{ needs.request.outputs.pr }}
           MODE: ${{ needs.request.outputs.mode }}
           REVIEWER: ${{ needs.request.outputs.reviewer }}

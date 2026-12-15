@@ -55,7 +55,7 @@ mod remote_example {
                 ])),
             ],
         )?;
-        posts.append(&batch, None)?;
+        posts.append(&batch)?;
         println!("appended {} rows", batch.num_rows());
 
         let hits = posts.bm25_search(

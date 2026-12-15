@@ -47,10 +47,7 @@
 //! head or tail of a longer indexed term and is widened, per superfile,
 //! to every term that starts with / ends with / contains it. Which edges
 //! count as closed, and which open tokens can be used at all, follows the
-//! `standard` word rules — see `hard_separator` and `admits` — or, on a
-//! `split_by_non_alpha` column, its simpler rule that every ASCII
-//! character outside `[A-Za-z0-9]` closes a token (`non_alpha_separator`).
-//! Other analyzers are not bounded. `ILIKE` is bounded the same way for
+//! `standard` word rules — see `hard_separator` and `admits`. `ILIKE` is bounded the same way for
 //! ASCII tokens: Arrow folds case under Unicode simple case folding, so
 //! a matching row may spell `s` as `ſ` and `k` as `K`, and the expansion
 //! compares dictionary terms with those folded back (`fold_term`). Tokens
@@ -60,8 +57,7 @@
 //! ## The exact shape
 //!
 //! One `LIKE` shape skips pass 2 entirely: `col ILIKE '%word%'` on a
-//! `standard` or `split_by_non_alpha` column, where `word` is one whole
-//! ASCII token, and any `AND`
+//! `standard` column, where `word` is one whole ASCII token, and any `AND`
 //! / `OR` of such filters. The dictionary decides their rows (see
 //! [`exact_contains`] and [`ExactFilter`]), the provider reports them
 //! `Exact`, and the scan selects exactly those rows — every other shape
@@ -78,22 +74,12 @@
 //! dotted capital I, which the walk marks doubtful. A word longer than the
 //! tokenizer's cut is indexed in pieces, and a match across a cut is marked
 //! doubtful too. Doubtful rows are checked against their text; every other
-//! row is decided by the dictionary. On a `split_by_non_alpha` column the
-//! one-token condition means `f` is ASCII letters and digits, which are
-//! token characters, as are `ſ` and the Kelvin sign, so the same holds: the
-//! analyzer lowercases `A`-`Z` and the Kelvin sign as `standard` does and
-//! keeps every other character, `ſ` included, which the walk folds back.
-//! A dotted capital I stays `İ` in its term, which Arrow does not match
-//! against `i` either. What the rule leaves out needs the
+//! row is decided by the dictionary. What the rule leaves out needs the
 //! text: an anchored `f%` or `%f` (the dictionary does not know which word
 //! starts or ends a value, nor the punctuation beside it), case-sensitive
 //! `LIKE` (terms are lowercased), `_` and several literals (order and
 //! gaps), a literal with a separator in it (a phrase), a non-ASCII literal,
 //! and a column with a stopword set or stemmer.
-//!
-//! An equality or an `IN` list on a `keyword` column is exact too (see
-//! [`exact_keyword_equality`]): that analyzer indexes each whole value as
-//! one term, so the term's postings are exactly the rows equal to it.
 //!
 //! Why a tree of exact leaves is exact. Each leaf splits a superfile's rows
 //! into proven, doubtful and false; `AND` and `OR` combine those splits row
@@ -117,59 +103,32 @@ use datafusion::{
     },
     scalar::ScalarValue,
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, try_join_all},
-};
+use futures::future::BoxFuture;
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
-use tokio::sync::Semaphore;
-use tracing::debug;
-use uuid::Uuid;
 
 use crate::{
-    runtime_bridge::run_on_pool_while_awaited,
     superfile::{
         ReadError, SuperfileReader,
         fts::{
-            fuzzy_term::FuzzyTerm,
             reader::{
-                BoolMode, ContainsRows, FetchedTermMemo, LONG_S_ASCII, MatchWork, QueryDict,
-                TermPattern,
+                BoolMode, ContainsRows, FetchedTermMemo, LONG_S_ASCII, MatchWork, TermPattern,
             },
-            tokenize::{
-                KEYWORD_TOKENIZER, MAX_TOKEN_CHARS, SPLIT_BY_NON_ALPHA_TOKENIZER,
-                STANDARD_TOKENIZER, Tokenizer,
-            },
-            word_pattern::WordPattern,
+            tokenize::{MAX_TOKEN_CHARS, STANDARD_TOKENIZER, Tokenizer},
         },
-        id_space::{Admitted, blob_id_bitmap, row_bitmap},
+        id_space::RowId,
         range::{KeyKind, float_key, signed_key, unsigned_key},
     },
     supertable::{
-        manifest::{SuperfileEntry, SuperfileUri},
+        error::QueryError,
+        manifest::{ManifestSnapshot, SuperfileEntry, SuperfileUri},
         query::{
-            fts::{IndexedSuperfile, PlanLocations, memos_from_plan_locations},
-            prune::PruneLeaf,
-            text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
-            word_distance::word_within_call,
+            fts::IndexedSuperfile,
+            prune::{PruneLeaf, select_superfiles},
         },
         schema::FieldId,
     },
 };
-
-/// Deepest plan (`AND`/`OR` levels) matched on the reader pool. A match
-/// recurses once per level, and a pool thread has rayon's default stack
-/// (or what a caller's pool sets), far smaller than the 16 MiB query runtime
-/// threads that match deeper plans. A debug build overflows a 2 MiB pool
-/// thread between 150 and 200 levels; real filters sit far below 64.
-const MAX_POOL_PLAN_DEPTH: usize = 64;
-
-/// Most superfiles in one pool job. Small jobs let other queries use the pool in between.
-const MAX_FILES_PER_POOL_JOB: usize = 8;
-
-/// Fewest superfiles per pool job. With one each, waking the threads costs more than the work.
-const MIN_FILES_PER_POOL_JOB: usize = 2;
 
 /// What a SQL `WHERE` pushed into a search TVF admits, resolved once per
 /// query against the pinned snapshot and shared by every retriever the
@@ -186,44 +145,21 @@ const MIN_FILES_PER_POOL_JOB: usize = 2;
 // `allow: None`, which reads as "no files, but every row of every file is
 // admitted" — the opposite polarity from [`CandidateScope::empty`], and a
 // silent way for a future `..Default::default()` to drop the row bound.
-// Construct one through `empty()`, `SupertableReader::candidate_scope` or
-// `SupertableReader::rank_scope`.
-//
-// By default `S` is a row bitmap, which every caller can use. A ranked
-// text search uses a [`RankScope`], whose sets may be blob ids.
+// Construct one through `empty()` or `SupertableReader::candidate_scope`.
 #[derive(Debug, Clone)]
-pub(crate) struct CandidateScope<S = Arc<RoaringBitmap>> {
+pub(crate) struct CandidateScope {
     /// Superfiles a match may live in, in manifest order.
     pub(crate) superfiles: Vec<Arc<SuperfileEntry>>,
-    /// Candidate sets per superfile URI (rows, or blob ids in a
-    /// [`RankScope`]): a superset of the matching documents; a superfile
+    /// Candidate `local_doc_id`s per superfile — a superset of the rows
+    /// satisfying the predicate, keyed by the superfile's URI; a superfile
     /// absent from the map has no candidate row. `None` when the plan is
     /// [`Unbounded`](CandidatePlan::Unbounded): the index bounds no row,
     /// every row of every superfile above is a candidate, and the caller
     /// fills its top-k by over-fetching under the exact predicate.
-    pub(crate) allow: Option<HashMap<SuperfileUri, S>>,
+    pub(crate) allow: Option<HashMap<SuperfileUri, Arc<RoaringBitmap>>>,
 }
 
-/// A [`CandidateScope`] for a ranked text search. A superfile's set is in blob ids when
-/// [`SupertableReader::rank_scope`] chooses them, so checking it needs no doc-id map; otherwise it
-/// is rows.
-pub(crate) type RankScope = CandidateScope<Admitted>;
-
-impl From<CandidateScope> for RankScope {
-    fn from(scope: CandidateScope) -> Self {
-        Self {
-            superfiles: scope.superfiles,
-            allow: scope.allow.map(|allow| {
-                allow
-                    .into_iter()
-                    .map(|(uri, rows)| (uri, Admitted::Rows(rows)))
-                    .collect()
-            }),
-        }
-    }
-}
-
-impl<S> CandidateScope<S> {
+impl CandidateScope {
     /// A scope that admits nothing: no superfile can hold a match.
     pub(crate) fn empty() -> Self {
         Self {
@@ -245,9 +181,7 @@ impl<S> CandidateScope<S> {
                 .is_none_or(|allow| allow.contains_key(&entry.uri))
         })
     }
-}
 
-impl RankScope {
     /// Whether this scope narrows the *rows* of `kept` at all: false under
     /// an unbounded plan, and false when every kept superfile's candidate
     /// set is its whole row set - a bitmap that admits every row is no gate,
@@ -262,7 +196,7 @@ impl RankScope {
         kept.iter().any(|entry| {
             allow
                 .get(&entry.uri)
-                .is_none_or(|set| set.len() < entry.n_docs)
+                .is_none_or(|rows| rows.len() < entry.n_docs)
         })
     }
 }
@@ -306,8 +240,6 @@ pub(crate) type RangeColumns = HashMap<String, (FieldId, DataType)>;
 struct IndexedColumns<'a, 'b> {
     fts: &'a HashSet<&'b str>,
     range: &'a RangeColumns,
-    /// A column's table field id, by its current name.
-    field_id: &'a dyn Fn(&str) -> Option<FieldId>,
 }
 
 /// Per column, the prefetched-term memo a superfile's plan evaluation
@@ -320,15 +252,6 @@ pub(crate) type TermMemos = HashMap<String, Arc<FetchedTermMemo>>;
 /// once from a SQL `WHERE` clause and [`evaluate`](CandidatePlan::evaluate)d
 /// per superfile to a superset of the rows satisfying the FTS-resolvable
 /// part of the predicate.
-///
-/// A term leaf names its column by its current name and also keeps its
-/// table `field` id. A superfile written before a rename keys its
-/// dictionary by the old name, so each superfile lookup maps the column
-/// to that superfile's own name through the id
-/// ([`SuperfileReader::fts_label`]).
-///
-/// There is no `Not`: a leaf gives no rows for a file that holds none of its
-/// column, which is right only while nothing negates a leaf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CandidatePlan {
     /// Rows whose `column` contains every one of `tokens` (term-AND).
@@ -340,21 +263,13 @@ pub(crate) enum CandidatePlan {
     /// scan pass. (An `exact_match`-per-leaf alternative was measured and
     /// rejected: it decodes the predicate column in its own pass 2, once
     /// per `OR`/`IN` branch, on top of the scan — multi-decode.)
-    TermsAll {
-        column: String,
-        field: Option<FieldId>,
-        tokens: Vec<String>,
-    },
+    TermsAll { column: String, tokens: Vec<String> },
     /// Rows whose `column` contains any one of `terms` (term-OR): one
     /// `LIKE` fragment token bound to a superfile's vocabulary by
     /// [`expand`](Self::expand). Resolved by a single `token_match(.., Or)`;
     /// empty `terms` (nothing in that superfile's dictionary qualifies)
     /// matches no row, so the superfile is skipped without a scan.
-    TermsAny {
-        column: String,
-        field: Option<FieldId>,
-        terms: Vec<String>,
-    },
+    TermsAny { column: String, terms: Vec<String> },
     /// Rows whose `column` satisfies every `LIKE` fragment token, before
     /// the superfile is known: a complete token must be indexed as itself,
     /// an open-edged one as some term it is the head / tail / infix of.
@@ -365,12 +280,11 @@ pub(crate) enum CandidatePlan {
     /// letters whose case-folding class Arrow widens past lowercasing.
     TermsLike {
         column: String,
-        field: Option<FieldId>,
         tokens: Vec<LikeToken>,
         fold: bool,
     },
-    /// Rows whose column with table id `field`, of type `data_type` now,
-    /// holds a value keyed within `lo..=hi`: a range or equality predicate on a
+    /// Rows whose column with table id `field` holds a value keyed
+    /// ([`KeyKind`]) within `lo..=hi`: a range or equality predicate on a
     /// range-indexed column,
     /// every conjunct on the column folded into one interval. Resolved per
     /// superfile from its range index; a superfile without one for the
@@ -380,7 +294,7 @@ pub(crate) enum CandidatePlan {
     /// `lo > hi` holds no row.
     Range {
         field: FieldId,
-        data_type: DataType,
+        kind: KeyKind,
         lo: u64,
         hi: u64,
     },
@@ -435,14 +349,11 @@ impl CandidatePlan {
     ///
     /// `range_cols` maps each range-indexed column to its type: a range or
     /// equality on one of them lowers to a [`Range`](Self::Range) leaf.
-    /// `field_id` maps a column name to its table field id, kept on each
-    /// term leaf.
     pub(crate) fn from_filters(
         filters: &[Expr],
         fts_cols: &HashSet<&str>,
         range_cols: &RangeColumns,
         resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
-        field_id: &dyn Fn(&str) -> Option<FieldId>,
     ) -> CandidatePlan {
         if fts_cols.is_empty() && range_cols.is_empty() {
             return CandidatePlan::Unbounded;
@@ -450,11 +361,18 @@ impl CandidatePlan {
         let cols = IndexedColumns {
             fts: fts_cols,
             range: range_cols,
-            field_id,
         };
         and_combine(filters.iter().map(|f| lower(f, &cols, resolve)).collect())
     }
 
+    /// Evaluate against one superfile's reader. `Ok(None)` means "no bound
+    /// — scan all rows"; `Ok(Some(bitmap))` is the candidate
+    /// `local_doc_id` superset (possibly empty). `TermsAll` is one
+    /// `token_match(.., And)`; `And`/`Or` intersect/union children.
+    /// The second element sums the posting-walk work of every `TermsAll`
+    /// leaf the evaluation touched (an early-out keeps the work already
+    /// done), so the caller can flush it per superfile. `pool` is the
+    /// reader pool a `LIKE` leaf's dictionary walk runs on.
     /// Every `(column, terms)` this plan resolves through exact term match,
     /// deduplicated per column — what a caller asks the table-level term
     /// index for, so each superfile can resolve them from its postings
@@ -462,12 +380,12 @@ impl CandidatePlan {
     pub(crate) fn term_requests(&self) -> HashMap<String, Vec<String>> {
         fn walk(plan: &CandidatePlan, out: &mut HashMap<String, Vec<String>>) {
             match plan {
-                CandidatePlan::TermsAll { column, tokens, .. } => {
+                CandidatePlan::TermsAll { column, tokens } => {
                     out.entry(column.clone())
                         .or_default()
                         .extend(tokens.iter().cloned());
                 }
-                CandidatePlan::TermsAny { column, terms, .. } => {
+                CandidatePlan::TermsAny { column, terms } => {
                     out.entry(column.clone())
                         .or_default()
                         .extend(terms.iter().cloned());
@@ -491,116 +409,61 @@ impl CandidatePlan {
         out
     }
 
-    /// Evaluate against one superfile's reader. `Ok(None)` means "no bound,
-    /// scan all rows"; `Ok(Some(bitmap))` is the candidate `local_doc_id`
-    /// superset (possibly empty). `TermsAll` is one `token_match(.., And)`;
-    /// `And`/`Or` intersect/union children. The second element sums the
-    /// posting-walk work of every `TermsAll` leaf the evaluation touched (an
-    /// early-out keeps the work already done), so the caller can flush it per
-    /// superfile.
-    ///
-    /// `pool` is where a `LIKE` leaf's dictionary walk and a range decode
-    /// run. With `None`, a range decode runs inline when not in a tokio task
-    /// (as on a pool thread), but a `LIKE` walk goes to rayon's global pool.
     pub(crate) fn evaluate<'a>(
         &'a self,
         reader: &'a SuperfileReader,
         pool: Option<&'a ThreadPool>,
         memos: &'a TermMemos,
-        dict: &'a QueryDict,
-    ) -> BoxFuture<'a, Result<(Option<RoaringBitmap>, MatchWork), ReadError>> {
-        self.evaluate_in(SetSpace::Rows, reader, pool, memos, dict)
-    }
-
-    /// [`Self::evaluate`] with the sets built in `space`. Ask for blob ids only when the plan has
-    /// no range leaf: a range index gives rows, so it cannot bound blob ids.
-    pub(crate) fn evaluate_in<'a>(
-        &'a self,
-        space: SetSpace,
-        reader: &'a SuperfileReader,
-        pool: Option<&'a ThreadPool>,
-        memos: &'a TermMemos,
-        dict: &'a QueryDict,
     ) -> BoxFuture<'a, Result<(Option<RoaringBitmap>, MatchWork), ReadError>> {
         Box::pin(async move {
             match self {
                 CandidatePlan::Unbounded => Ok((None, MatchWork::default())),
-                CandidatePlan::TermsAll {
-                    column,
-                    field,
-                    tokens,
-                } => {
-                    // A file that holds none of the column has no row.
-                    let Some(file_column) = reader.fts_label(*field, column) else {
-                        return Ok((Some(RoaringBitmap::new()), MatchWork::default()));
-                    };
+                CandidatePlan::TermsAll { column, tokens } => {
                     let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
                     let memo = memos.get(column).map(Arc::as_ref);
-                    let (set, work) =
-                        term_match(space, reader, file_column, memo, &refs, BoolMode::And, dict)
-                            .await?;
-                    Ok((Some(set), work))
+                    let (docs, work) = reader
+                        .token_match_prefetched(column, &refs, BoolMode::And, memo)
+                        .await?;
+                    Ok((Some(docs.into_iter().map(RowId::get).collect()), work))
                 }
-                CandidatePlan::TermsAny {
-                    column,
-                    field,
-                    terms,
-                } => {
+                CandidatePlan::TermsAny { column, terms } => {
                     // No qualifying term in this superfile ⇒ no row, decided
                     // here rather than left to the match's empty-input rule.
                     if terms.is_empty() {
                         return Ok((Some(RoaringBitmap::new()), MatchWork::default()));
                     }
-                    // A file that holds none of the column has no row.
-                    let Some(file_column) = reader.fts_label(*field, column) else {
-                        return Ok((Some(RoaringBitmap::new()), MatchWork::default()));
-                    };
                     let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
                     let memo = memos.get(column).map(Arc::as_ref);
-                    let (set, work) =
-                        term_match(space, reader, file_column, memo, &refs, BoolMode::Or, dict)
-                            .await?;
-                    Ok((Some(set), work))
+                    let (docs, work) = reader
+                        .token_match_prefetched(column, &refs, BoolMode::Or, memo)
+                        .await?;
+                    Ok((Some(docs.into_iter().map(RowId::get).collect()), work))
                 }
                 CandidatePlan::TermsLike {
                     column,
-                    field,
                     tokens,
                     fold,
                 } => {
                     let (expanded, mut work) =
-                        expand_like(reader, column, *field, tokens, *fold, true, pool, dict)
-                            .await?;
-                    let (docs, eval_work) = expanded
-                        .evaluate_in(space, reader, pool, memos, dict)
-                        .await?;
+                        expand_like(reader, column, tokens, *fold, true, pool).await?;
+                    let (docs, eval_work) = expanded.evaluate(reader, pool, memos).await?;
                     work.merge(eval_work);
                     Ok((docs, work))
                 }
                 CandidatePlan::Range {
                     field,
-                    data_type,
+                    kind,
                     lo,
                     hi,
-                } => match space {
-                    SetSpace::Rows => {
-                        let rows = reader.range_rows(*field, data_type, *lo, *hi, pool).await?;
-                        Ok((rows, MatchWork::default()))
-                    }
-                    // Callers never ask for blob ids on a plan with a range leaf. If one did,
-                    // `None` bounds nothing, so every document stays a candidate and the answer
-                    // is still right.
-                    SetSpace::BlobIds => {
-                        debug_assert!(false, "a range leaf evaluated in blob ids");
-                        Ok((None, MatchWork::default()))
-                    }
-                },
+                } => {
+                    let rows = reader.range_rows(*field, *kind, *lo, *hi, pool).await?;
+                    Ok((rows, MatchWork::default()))
+                }
                 CandidatePlan::And(children) => {
                     let mut acc: Option<RoaringBitmap> = None;
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) =
-                            c.evaluate_in(space, reader, pool, memos, dict).await?;
+                        let (child, child_work) = c.evaluate(reader, pool, memos).await?;
                         work.merge(child_work);
                         if let Some(bm) = child {
                             acc = Some(match acc {
@@ -619,8 +482,7 @@ impl CandidatePlan {
                     let mut acc = RoaringBitmap::new();
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) =
-                            c.evaluate_in(space, reader, pool, memos, dict).await?;
+                        let (child, child_work) = c.evaluate(reader, pool, memos).await?;
                         work.merge(child_work);
                         match child {
                             Some(bm) => acc |= bm,
@@ -635,265 +497,32 @@ impl CandidatePlan {
     }
 }
 
-/// Which ids [`CandidatePlan::evaluate_in`] builds a superfile's set in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetSpace {
-    /// Parquet rows, usable by any caller.
-    Rows,
-    /// Blob ids, the superfile's own text-index document numbers. Only its own search kernels
-    /// can check them, but they need no doc-id map.
-    BlobIds,
-}
-
-/// One term leaf's matches in `space`. `column` is the superfile's name for the column, paired
-/// with the memo that serves its terms.
-async fn term_match(
-    space: SetSpace,
-    reader: &SuperfileReader,
-    column: &str,
-    memo: Option<&FetchedTermMemo>,
-    terms: &[&str],
-    mode: BoolMode,
-    dict: &QueryDict,
-) -> Result<(RoaringBitmap, MatchWork), ReadError> {
-    Ok(match space {
-        SetSpace::Rows => {
-            let (rows, work) = reader
-                .token_match_prefetched(column, terms, mode, memo, dict)
-                .await?;
-            (row_bitmap(&rows), work)
-        }
-        SetSpace::BlobIds => {
-            let (ids, work) = reader
-                .token_match_prefetched_in_blob_ids(column, terms, mode, memo, dict)
-                .await?;
-            (blob_id_bitmap(&ids), work)
-        }
-    })
-}
-
-/// A superfile's index is worth using only when its estimated matches are at most `index` and
-/// below `density_cap`. Past that, the matching rows fill every page and a plain scan wins.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SelectionGate {
-    pub(crate) index: u64,
-    pub(crate) density_cap: u64,
-}
-
-impl SelectionGate {
-    fn pays(self, estimate: u64) -> bool {
-        estimate <= self.index && estimate < self.density_cap
-    }
-}
-
-/// One superfile's rows from its index (`None`: scan it all), and the work finding them took.
-pub(crate) struct Resolved {
-    pub(crate) rows: Option<RoaringBitmap>,
-    pub(crate) work: MatchWork,
-}
-
-/// One superfile for [`CandidatePlan::resolve_resident_on_pool`].
-pub(crate) struct PoolFile {
-    pub(crate) reader: Arc<SuperfileReader>,
-    pub(crate) superfile: Uuid,
-    pub(crate) gate: SelectionGate,
-}
-
 impl CandidatePlan {
-    /// [`Self::evaluate`] on a `pool` thread when `reader` holds its indexes
-    /// in memory (`parquet_bytes` is set; a hybrid reader lacks only its
-    /// vector blob, which a match never reads), so planning matches many
-    /// superfiles at once.
-    ///
-    /// A local read never yields: it hits memory or blocks the thread on a
-    /// page fault. So matches polled together on one task run one after
-    /// another; on the pool each gets its own thread. A lazy reader's reads
-    /// wait on the network and already overlap, so its match stays here.
-    ///
-    /// A plan deeper than [`MAX_POOL_PLAN_DEPTH`] stays here too: its match
-    /// would overflow a pool thread's stack, which aborts the process.
-    ///
-    /// A match that would wait on the pool (another query filling a shared
-    /// cell) gives up there, releases its slot and reruns here: wasted work,
-    /// never a wrong answer. A match holds one of `slots` while on the pool,
-    /// which bounds how many one query puts there.
-    pub(crate) async fn evaluate_on_pool(
-        self: Arc<Self>,
-        reader: Arc<SuperfileReader>,
-        superfile: Uuid,
-        pool: &ThreadPool,
-        slots: &Semaphore,
-        mut memos: TermMemos,
-        dict: Arc<QueryDict>,
-    ) -> Result<(Option<RoaringBitmap>, MatchWork), ReadError> {
-        // A `LIKE` leaf hands its dictionary walk to a pool itself, which
-        // would leave that walk running on the global pool when the poll
-        // below gives up. Callers expand `LIKE` first (see `Self::expand`).
-        if reader.parquet_bytes().is_some()
-            && !self.has_like()
-            && self.depth() <= MAX_POOL_PLAN_DEPTH
-        {
-            let _slot = slots
-                .acquire()
-                .await
-                .map_err(|_| ReadError::TaskDropped("planning match slot"))?;
-            let plan = Arc::clone(&self);
-            let local = Arc::clone(&reader);
-            let local_dict = Arc::clone(&dict);
-            // `memos` rides along and comes back, so the fallback below can
-            // reuse it without a copy.
-            let (matched, returned) =
-                run_on_pool_while_awaited(pool, "planning match", move || {
-                    let matched = plan
-                        .evaluate(&local, None, &memos, &local_dict)
-                        .now_or_never();
-                    (matched, memos)
-                })
-                .await
-                .map_err(|e| ReadError::TaskDropped(e.0))?;
-            if let Some(matched) = matched {
-                return matched;
-            }
-            // Rare and harmless once, but if resident matches fell back
-            // routinely they would each do their work twice, and a bench
-            // would still read flat against main.
-            debug!(
-                %superfile,
-                "a resident match could not finish on the pool; rerunning it on the planning task"
-            );
-            memos = returned;
-        }
-        self.evaluate(&reader, Some(pool), &memos, &dict).await
-    }
-
-    /// Runs [`Self::resolve`] for resident superfiles on `pool`, in jobs of up to
-    /// [`MAX_FILES_PER_POOL_JOB`]. On the planning task they would run one by one, since a local read
-    /// never waits.
-    ///
-    /// Entry `i` is for `files[i]`. It is `None`, and the caller resolves that file itself, when:
-    /// - its reader is lazy, or a step would wait on another query,
-    /// - the plan has a `LIKE` or is too deep for a pool thread (see [`Self::evaluate_on_pool`]),
-    /// - there are fewer than [`MIN_FILES_PER_POOL_JOB`] superfiles per job (then all are `None`).
-    pub(crate) async fn resolve_resident_on_pool(
-        self: Arc<Self>,
-        files: Vec<PoolFile>,
-        locations: Arc<PlanLocations>,
-        pool: &ThreadPool,
-        slots: &Semaphore,
-    ) -> Result<Vec<Option<Resolved>>, ReadError> {
-        let mut resolved: Vec<Option<Resolved>> = files.iter().map(|_| None).collect();
-        // Lazy files go back to the caller without a job, and don't count toward the job size.
-        let resident: Vec<(usize, PoolFile)> = files
-            .into_iter()
-            .enumerate()
-            .filter(|(_, file)| file.reader.parquet_bytes().is_some())
-            .collect();
-        let per_job = resident.len().div_ceil(pool.current_num_threads().max(1));
-        if per_job < MIN_FILES_PER_POOL_JOB || self.has_like() || self.depth() > MAX_POOL_PLAN_DEPTH
-        {
-            return Ok(resolved);
-        }
-        let per_job = per_job.min(MAX_FILES_PER_POOL_JOB);
-        let mut resident = resident.into_iter().peekable();
-        let mut jobs = Vec::new();
-        while resident.peek().is_some() {
-            let job: Vec<(usize, PoolFile)> = resident.by_ref().take(per_job).collect();
-            let plan = Arc::clone(&self);
-            let locations = Arc::clone(&locations);
-            jobs.push(async move {
-                let _slot = slots
-                    .acquire()
-                    .await
-                    .map_err(|_| ReadError::TaskDropped("planning match slot"))?;
-                run_on_pool_while_awaited(pool, "planning match", move || {
-                    job.iter()
-                        .map(|(i, file)| (*i, Arc::clone(&plan).resolve_resident(file, &locations)))
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .map_err(|e| ReadError::TaskDropped(e.0))
-            });
-        }
-        for (i, result) in try_join_all(jobs).await?.into_iter().flatten() {
-            resolved[i] = result.transpose()?;
-        }
-        Ok(resolved)
-    }
-
-    /// [`Self::resolve`] for one resident superfile in one poll. `None` if a step would wait.
-    fn resolve_resident(
-        self: Arc<Self>,
-        file: &PoolFile,
-        locations: &PlanLocations,
-    ) -> Option<Result<Resolved, ReadError>> {
-        let reader = Arc::clone(&file.reader);
-        let resolved = self
-            .resolve(
-                reader,
-                file.superfile,
-                locations,
-                file.gate,
-                None,
-                Arc::default(),
-            )
-            .now_or_never();
-        if resolved.is_none() {
-            // Should be rare: the planning task redoes this superfile's work.
-            debug!(
-                superfile = %file.superfile,
-                "a resident index step could not finish on the pool; rerunning it on the planning task"
-            );
-        }
-        resolved
-    }
-
-    /// One superfile's index step: estimate the matches, and if the index is worth it (`gate`),
-    /// load the postings and match. With `pool` the match runs there, without it all runs here.
-    pub(crate) async fn resolve(
-        self: Arc<Self>,
-        reader: Arc<SuperfileReader>,
-        superfile: Uuid,
-        locations: &PlanLocations,
-        gate: SelectionGate,
-        pool: Option<(&ThreadPool, &Semaphore)>,
-        dict: Arc<QueryDict>,
-    ) -> Result<Resolved, ReadError> {
-        let located = IndexedSuperfile {
-            locations,
-            superfile,
-        };
-        let (estimate, mut work) = self
-            .estimate(&reader, pool.map(|(pool, _)| pool), Some(located), &dict)
-            .await?;
-        if !gate.pays(estimate) {
-            return Ok(Resolved { rows: None, work });
-        }
-        let memos = memos_from_plan_locations(&reader, locations, superfile).await;
-        let (rows, matched) = match pool {
-            Some((pool, slots)) => {
-                self.evaluate_on_pool(reader, superfile, pool, slots, memos, dict)
-                    .await?
-            }
-            None => self.evaluate(&reader, None, &memos, &dict).await?,
-        };
-        work.merge(matched);
-        Ok(Resolved { rows, work })
-    }
-
-    /// This plan's manifest-only survival gate, as prune leaves to check
-    /// beside others in one pass: the term blooms and term index of every
-    /// superfile that *could* match. Empty when there is no gate: the plan,
-    /// or one of its `OR` branches, bounds no superfile.
-    pub(crate) fn survival_leaves(&self) -> Vec<PruneLeaf> {
+    /// Manifest-only superfile survival gate for this plan: the superfile
+    /// ids that *could* match by term blooms and the term index. `None`
+    /// means no gate: the plan, or one of its `OR` branches, bounds no
+    /// superfile.
+    pub(crate) async fn surviving_superfile_ids(
+        &self,
+        manifest: &ManifestSnapshot,
+    ) -> Result<Option<HashSet<u128>>, QueryError> {
         let mut groups = Vec::new();
         if !self.collect_survival_or_groups(&mut groups) {
-            return Vec::new();
+            return Ok(None);
         }
         // One group is a plain conjunction; several are an `OR` of them.
-        match groups.len() {
+        let leaves: Vec<PruneLeaf> = match groups.len() {
+            0 => return Ok(Some(HashSet::new())),
             1 => groups.swap_remove(0),
             _ => PruneLeaf::any_of(groups).into_iter().collect(),
-        }
+        };
+        Ok(Some(
+            select_superfiles(manifest, &leaves)
+                .await?
+                .iter()
+                .map(|e| e.superfile_id.as_u128())
+                .collect(),
+        ))
     }
 
     /// Flatten this plan into one bloom-conjunction group per `OR` branch.
@@ -934,7 +563,7 @@ impl CandidatePlan {
     fn append_prune_leaves(&self, leaves: &mut Vec<PruneLeaf>) -> bool {
         match self {
             CandidatePlan::Unbounded => true,
-            CandidatePlan::TermsAll { column, tokens, .. } => {
+            CandidatePlan::TermsAll { column, tokens } => {
                 if tokens.is_empty() {
                     return true;
                 }
@@ -945,7 +574,7 @@ impl CandidatePlan {
                 });
                 true
             }
-            CandidatePlan::TermsAny { column, terms, .. } => {
+            CandidatePlan::TermsAny { column, terms } => {
                 if !terms.is_empty() {
                     leaves.push(PruneLeaf::TermPresence {
                         column: column.clone(),
@@ -959,7 +588,6 @@ impl CandidatePlan {
                 column,
                 tokens,
                 fold,
-                ..
             } => {
                 // A complete token must be present as itself → term bloom;
                 // a token open only on the right must head some term → lex
@@ -1027,67 +655,38 @@ impl CandidatePlan {
         reader: &'a SuperfileReader,
         pool: Option<&'a ThreadPool>,
         located: Option<IndexedSuperfile<'a>>,
-        dict: &'a QueryDict,
     ) -> BoxFuture<'a, Result<(u64, MatchWork), ReadError>> {
         Box::pin(async move {
             let n_docs = reader.n_docs();
             match self {
                 CandidatePlan::Unbounded => Ok((n_docs, MatchWork::default())),
-                CandidatePlan::TermsAll {
-                    column,
-                    field,
-                    tokens,
-                } => {
+                CandidatePlan::TermsAll { column, tokens } => {
                     if tokens.is_empty() {
                         return Ok((n_docs, MatchWork::default()));
                     }
                     // Intersection ≤ the rarest token's df.
-                    let (min_df, work) = fold_dfs(
-                        reader,
-                        located,
-                        column,
-                        *field,
-                        tokens,
-                        u64::MAX,
-                        u64::min,
-                        dict,
-                    )
-                    .await?;
+                    let (min_df, work) =
+                        fold_dfs(reader, located, column, tokens, u64::MAX, u64::min).await?;
                     Ok((min_df.min(n_docs), work))
                 }
-                CandidatePlan::TermsAny {
-                    column,
-                    field,
-                    terms,
-                } => {
+                CandidatePlan::TermsAny { column, terms } => {
                     if terms.is_empty() {
                         return Ok((0, MatchWork::default()));
                     }
                     // Union ≤ the sum of the terms' dfs.
-                    let (sum, work) = fold_dfs(
-                        reader,
-                        located,
-                        column,
-                        *field,
-                        terms,
-                        0,
-                        u64::saturating_add,
-                        dict,
-                    )
-                    .await?;
+                    let (sum, work) =
+                        fold_dfs(reader, located, column, terms, 0, u64::saturating_add).await?;
                     Ok((sum.min(n_docs), work))
                 }
                 CandidatePlan::TermsLike {
                     column,
-                    field,
                     tokens,
                     fold,
                 } => {
                     // The index was never asked about the expanded words.
                     let (expanded, mut work) =
-                        expand_like(reader, column, *field, tokens, *fold, true, pool, dict)
-                            .await?;
-                    let (rows, est_work) = expanded.estimate(reader, pool, None, dict).await?;
+                        expand_like(reader, column, tokens, *fold, true, pool).await?;
+                    let (rows, est_work) = expanded.estimate(reader, pool, None).await?;
                     work.merge(est_work);
                     Ok((rows, work))
                 }
@@ -1097,18 +696,18 @@ impl CandidatePlan {
                 // superfile with no index for the column is unbounded.
                 CandidatePlan::Range {
                     field,
-                    data_type,
+                    kind,
                     lo,
                     hi,
                 } => {
-                    let rows = reader.range_estimate(*field, data_type, *lo, *hi).await?;
+                    let rows = reader.range_estimate(*field, *kind, *lo, *hi).await?;
                     Ok((rows.map_or(n_docs, |n| n.min(n_docs)), MatchWork::default()))
                 }
                 CandidatePlan::And(children) => {
                     let mut m = n_docs;
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) = c.estimate(reader, pool, located, dict).await?;
+                        let (child, child_work) = c.estimate(reader, pool, located).await?;
                         work.merge(child_work);
                         m = m.min(child);
                     }
@@ -1118,7 +717,7 @@ impl CandidatePlan {
                     let mut sum: u64 = 0;
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) = c.estimate(reader, pool, located, dict).await?;
+                        let (child, child_work) = c.estimate(reader, pool, located).await?;
                         work.merge(child_work);
                         sum = sum.saturating_add(child);
                     }
@@ -1136,11 +735,9 @@ async fn fold_dfs(
     reader: &SuperfileReader,
     located: Option<IndexedSuperfile<'_>>,
     column: &str,
-    field: Option<FieldId>,
     terms: &[String],
     init: u64,
     fold: fn(u64, u64) -> u64,
-    dict: &QueryDict,
 ) -> Result<(u64, MatchWork), ReadError> {
     let indexed = located.and_then(|l| l.held(column)).and_then(|held| {
         terms
@@ -1150,15 +747,8 @@ async fn fold_dfs(
     if let Some(folded) = indexed {
         return Ok((folded, MatchWork::default()));
     }
-    // A file that holds none of the column holds none of the terms.
-    let Some(file_column) = reader.fts_label(field, column) else {
-        return Ok((
-            terms.iter().fold(init, |acc, _| fold(acc, 0)),
-            MatchWork::default(),
-        ));
-    };
     let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-    let (dfs, work) = reader.term_dfs_with_dict(file_column, &refs, dict).await?;
+    let (dfs, work) = reader.term_dfs(column, &refs).await?;
     Ok((dfs.into_iter().fold(init, fold), work))
 }
 
@@ -1176,52 +766,6 @@ impl CandidatePlan {
             CandidatePlan::TermsAll { .. }
             | CandidatePlan::TermsAny { .. }
             | CandidatePlan::Range { .. }
-            | CandidatePlan::Unbounded => false,
-        }
-    }
-
-    /// Whether a superfile may evaluate this plan to no bound at all: a
-    /// [`TermsLike`](Self::TermsLike) token can widen past what the index
-    /// enumerates, and a [`Range`](Self::Range) finds no usable index in a
-    /// superfile written before the column was range-indexed, or with keys
-    /// of the column's earlier type. Either way that superfile's rows are
-    /// left to the filter.
-    pub(crate) fn may_evaluate_unbounded(&self) -> bool {
-        match self {
-            CandidatePlan::TermsLike { .. } | CandidatePlan::Range { .. } => true,
-            CandidatePlan::And(children) | CandidatePlan::Or(children) => {
-                children.iter().any(CandidatePlan::may_evaluate_unbounded)
-            }
-            CandidatePlan::TermsAll { .. }
-            | CandidatePlan::TermsAny { .. }
-            | CandidatePlan::Unbounded => false,
-        }
-    }
-
-    /// How many `AND`/`OR` levels deep this plan nests; a leaf is 1.
-    fn depth(&self) -> usize {
-        match self {
-            CandidatePlan::And(children) | CandidatePlan::Or(children) => {
-                1 + children.iter().map(CandidatePlan::depth).max().unwrap_or(0)
-            }
-            CandidatePlan::TermsAll { .. }
-            | CandidatePlan::TermsAny { .. }
-            | CandidatePlan::TermsLike { .. }
-            | CandidatePlan::Range { .. }
-            | CandidatePlan::Unbounded => 1,
-        }
-    }
-
-    /// Whether any leaf is a [`Range`](Self::Range), which can only be evaluated in rows.
-    pub(crate) fn has_range(&self) -> bool {
-        match self {
-            CandidatePlan::Range { .. } => true,
-            CandidatePlan::And(children) | CandidatePlan::Or(children) => {
-                children.iter().any(CandidatePlan::has_range)
-            }
-            CandidatePlan::TermsAll { .. }
-            | CandidatePlan::TermsAny { .. }
-            | CandidatePlan::TermsLike { .. }
             | CandidatePlan::Unbounded => false,
         }
     }
@@ -1254,27 +798,22 @@ impl CandidatePlan {
         reader: &'a SuperfileReader,
         full_walk_pays: &'a (dyn Fn(&str) -> bool + Sync),
         pool: Option<&'a ThreadPool>,
-        dict: &'a QueryDict,
     ) -> BoxFuture<'a, Result<(CandidatePlan, MatchWork), ReadError>> {
         Box::pin(async move {
             match self {
                 CandidatePlan::TermsLike {
                     column,
-                    field,
                     tokens,
                     fold,
-                } => {
-                    let full_walk = full_walk_pays(column);
-                    expand_like(reader, column, *field, tokens, *fold, full_walk, pool, dict).await
-                }
+                } => expand_like(reader, column, tokens, *fold, full_walk_pays(column), pool).await,
                 CandidatePlan::And(children) => {
                     let (expanded, work) =
-                        expand_children(reader, children, full_walk_pays, pool, dict).await?;
+                        expand_children(reader, children, full_walk_pays, pool).await?;
                     Ok((and_combine(expanded), work))
                 }
                 CandidatePlan::Or(children) => {
                     let (expanded, work) =
-                        expand_children(reader, children, full_walk_pays, pool, dict).await?;
+                        expand_children(reader, children, full_walk_pays, pool).await?;
                     Ok((or_combine(expanded), work))
                 }
                 leaf => Ok((leaf.clone(), MatchWork::default())),
@@ -1289,12 +828,11 @@ async fn expand_children(
     children: &[CandidatePlan],
     full_walk_pays: &(dyn Fn(&str) -> bool + Sync),
     pool: Option<&ThreadPool>,
-    dict: &QueryDict,
 ) -> Result<(Vec<CandidatePlan>, MatchWork), ReadError> {
     let mut expanded = Vec::with_capacity(children.len());
     let mut work = MatchWork::default();
     for child in children {
-        let (plan, child_work) = child.expand(reader, full_walk_pays, pool, dict).await?;
+        let (plan, child_work) = child.expand(reader, full_walk_pays, pool).await?;
         work.merge(child_work);
         expanded.push(plan);
     }
@@ -1310,33 +848,21 @@ async fn expand_children(
 async fn expand_like(
     reader: &SuperfileReader,
     column: &str,
-    field: Option<FieldId>,
     tokens: &[LikeToken],
     fold: bool,
     allow_full_walk: bool,
     pool: Option<&ThreadPool>,
-    dict: &QueryDict,
 ) -> Result<(CandidatePlan, MatchWork), ReadError> {
-    // A file that holds none of the column has no row: no term.
-    let Some(file_column) = reader.fts_label(field, column) else {
-        let none = CandidatePlan::TermsAny {
-            column: column.to_owned(),
-            field,
-            terms: Vec::new(),
-        };
-        return Ok((none, MatchWork::default()));
-    };
     // One dictionary pass widens every token of the leaf.
     let patterns: Vec<TermPattern<'_>> = tokens.iter().map(LikeToken::pattern).collect();
     let (expansions, work) = reader
         .expand_terms(
-            file_column,
+            column,
             &patterns,
             fold,
             LIKE_MAX_TERMS,
             allow_full_walk,
             pool,
-            dict,
         )
         .await?;
     let parts = expansions
@@ -1344,7 +870,6 @@ async fn expand_like(
         .map(|terms| match terms {
             Some(terms) => CandidatePlan::TermsAny {
                 column: column.to_owned(),
-                field,
                 terms,
             },
             None => CandidatePlan::Unbounded,
@@ -1359,6 +884,7 @@ fn lower(
     cols: &IndexedColumns<'_, '_>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
+    let fts_cols = cols.fts;
     match expr {
         Expr::BinaryExpr(be) => match be.op {
             Operator::And => and_combine(vec![
@@ -1374,16 +900,16 @@ fn lower(
             {
                 comparison_range(&be.left, be.op, &be.right, cols.range)
             }
-            Operator::Eq => eq_leaf(&be.left, &be.right, cols, resolve),
+            Operator::Eq => eq_leaf(&be.left, &be.right, fts_cols, resolve),
             // Inequality and arithmetic ops aren't bounded.
             _ => CandidatePlan::Unbounded,
         },
         // `BETWEEN a AND b` on a range-indexed column is the interval.
         Expr::Between(between) if !between.negated => between_range(between, cols.range),
         // `IN (a, b, …)` on an FTS column is an OR of equalities.
-        Expr::InList(il) if !il.negated => in_list_leaf(il, cols, resolve),
+        Expr::InList(il) if !il.negated => in_list_leaf(il, fts_cols, resolve),
         // `LIKE` on an FTS column is bounded through the term dictionary.
-        Expr::Like(like) => like_leaf(like, cols, resolve),
+        Expr::Like(like) => like_leaf(like, fts_cols, resolve),
         // NOT, IS NULL, functions, etc. — not soundly bounded.
         _ => CandidatePlan::Unbounded,
     }
@@ -1401,9 +927,9 @@ pub(crate) fn single_range(
     filters: &[Expr],
     column: &str,
     range_cols: &RangeColumns,
-) -> Option<(FieldId, DataType, u64, u64)> {
+) -> Option<(FieldId, KeyKind, u64, u64)> {
     let (field, data_type) = range_cols.get(column)?;
-    KeyKind::of(data_type)?;
+    let kind = KeyKind::of(data_type)?;
     let mut interval = (0, u64::MAX);
     for filter in filters {
         let plan = match filter {
@@ -1422,7 +948,7 @@ pub(crate) fn single_range(
         }
         interval = (interval.0.max(lo), interval.1.min(hi));
     }
-    Some((*field, data_type.clone(), interval.0, interval.1))
+    Some((*field, kind, interval.0, interval.1))
 }
 
 /// The range-indexed column (its id and type) and the literal of a
@@ -1455,7 +981,7 @@ fn comparison_range(
     else {
         return CandidatePlan::Unbounded;
     };
-    let Some((_, key)) = literal_key(value, data_type) else {
+    let Some((kind, key)) = literal_key(value, data_type) else {
         return CandidatePlan::Unbounded;
     };
     // `literal < column` is `column > literal`.
@@ -1482,70 +1008,9 @@ fn comparison_range(
     };
     CandidatePlan::Range {
         field,
-        data_type: data_type.clone(),
+        kind,
         lo,
         hi,
-    }
-}
-
-/// `filter` as one interval of keys on a range-indexed column that is not
-/// a float: a comparison or a `BETWEEN` against literals, as the scan
-/// bounds it, with the column's id and type. The range index holds exactly
-/// the rows whose key lies in the interval, so where every superfile has
-/// the index these are exactly the filter's rows (a NULL holds no key and
-/// passes no comparison). Floats are left out, for their NaNs and signed
-/// zeros. `None` for any other filter.
-pub(crate) fn exact_range(
-    filter: &Expr,
-    range_cols: &RangeColumns,
-) -> Option<(FieldId, DataType, u64, u64)> {
-    let plan = match filter {
-        Expr::BinaryExpr(be)
-            if matches!(
-                be.op,
-                Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-            ) =>
-        {
-            comparison_range(&be.left, be.op, &be.right, range_cols)
-        }
-        Expr::Between(between) if !between.negated => between_range(between, range_cols),
-        _ => return None,
-    };
-    match plan {
-        CandidatePlan::Range {
-            field,
-            data_type,
-            lo,
-            hi,
-        } if !data_type.is_floating() => Some((field, data_type, lo, hi)),
-        _ => None,
-    }
-}
-
-/// Whether every row of `entry` holds a key of the column `field` in
-/// `lo..=hi`, from the superfile's statistics alone: the column holds no
-/// NULL there, and its lowest and highest values both lie in the interval.
-/// `false` whenever the statistics cannot say: none recorded, a null count
-/// unknown, or bounds whose keys the column's type does not share.
-pub(crate) fn range_covers(
-    entry: &SuperfileEntry,
-    field: FieldId,
-    data_type: &DataType,
-    lo: u64,
-    hi: u64,
-) -> bool {
-    let Some(stats) = entry.scalar_stats.column(field) else {
-        return false;
-    };
-    if stats.null_count() != Some(0) {
-        return false;
-    }
-    let Some((min, max)) = stats.min_max_values() else {
-        return false;
-    };
-    match (literal_key(&min, data_type), literal_key(&max, data_type)) {
-        (Some((_, min)), Some((_, max))) => lo <= min && max <= hi,
-        _ => false,
     }
 }
 
@@ -1562,9 +1027,9 @@ fn between_range(between: &Between, range_cols: &RangeColumns) -> CandidatePlan 
         return CandidatePlan::Unbounded;
     };
     match (literal_key(low, data_type), literal_key(high, data_type)) {
-        (Some((_, lo)), Some((_, hi))) => CandidatePlan::Range {
+        (Some((kind, lo)), Some((_, hi))) => CandidatePlan::Range {
             field: *field,
-            data_type: data_type.clone(),
+            kind,
             lo,
             hi,
         },
@@ -1576,7 +1041,7 @@ fn between_range(between: &Between, range_cols: &RangeColumns) -> CandidatePlan 
 /// null, a NaN, or a literal the column's keys do not share — a timestamp
 /// of another unit, a negative value for an unsigned column, an integer a
 /// float cannot hold exactly.
-pub(crate) fn literal_key(value: &ScalarValue, data_type: &DataType) -> Option<(KeyKind, u64)> {
+fn literal_key(value: &ScalarValue, data_type: &DataType) -> Option<(KeyKind, u64)> {
     let kind = KeyKind::of(data_type)?;
     let key = |k| Some((kind, k));
     match kind {
@@ -1646,7 +1111,7 @@ fn integer_literal(value: &ScalarValue) -> Option<i128> {
 fn eq_leaf(
     left: &Expr,
     right: &Expr,
-    cols: &IndexedColumns<'_, '_>,
+    fts_cols: &HashSet<&str>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
     let (column, value) = match (left, right) {
@@ -1654,13 +1119,13 @@ fn eq_leaf(
         (Expr::Literal(v, _), Expr::Column(c)) => (&c.name, v),
         _ => return CandidatePlan::Unbounded,
     };
-    terms_all(column, value, cols, resolve)
+    terms_all(column, value, fts_cols, resolve)
 }
 
 /// Lower `col IN ('a', 'b', …)` on an FTS column to an OR of term-ANDs.
 fn in_list_leaf(
     il: &InList,
-    cols: &IndexedColumns<'_, '_>,
+    fts_cols: &HashSet<&str>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
     let Expr::Column(c) = il.expr.as_ref() else {
@@ -1671,7 +1136,7 @@ fn in_list_leaf(
         let Expr::Literal(v, _) = item else {
             return CandidatePlan::Unbounded;
         };
-        branches.push(terms_all(&c.name, v, cols, resolve));
+        branches.push(terms_all(&c.name, v, fts_cols, resolve));
     }
     or_combine(branches)
 }
@@ -1687,10 +1152,10 @@ fn in_list_leaf(
 /// pattern with no usable token.
 fn like_leaf(
     like: &Like,
-    cols: &IndexedColumns<'_, '_>,
+    fts_cols: &HashSet<&str>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
-    let Some(parts) = like_parts(like, cols.fts, resolve) else {
+    let Some(parts) = like_parts(like, fts_cols, resolve) else {
         return CandidatePlan::Unbounded;
     };
     let LikeParts {
@@ -1714,13 +1179,11 @@ fn like_leaf(
     if exact_terms {
         return CandidatePlan::TermsAll {
             column: column.to_owned(),
-            field: (cols.field_id)(column),
             tokens: tokens.into_iter().map(|t| t.text).collect(),
         };
     }
     CandidatePlan::TermsLike {
         column: column.to_owned(),
-        field: (cols.field_id)(column),
         tokens,
         fold,
     }
@@ -1745,9 +1208,8 @@ struct LikeParts<'a> {
 /// Parse `like` for the index, or `None` for a leaf it cannot bound:
 /// `NOT LIKE` (no term set bounds an exclusion), a non-column or
 /// non-literal operand, a non-FTS column, an escape other than `\`, a
-/// column whose analysis is neither plain `standard` nor
-/// `split_by_non_alpha` (see [`like_bounded_by`]), or a pattern the
-/// executor rejects.
+/// column whose analysis is not plain `standard` (see
+/// [`is_plain_standard`]), or a pattern the executor rejects.
 fn like_parts<'a>(
     like: &'a Like,
     fts_cols: &HashSet<&str>,
@@ -1765,7 +1227,7 @@ fn like_parts<'a>(
     }
     let pattern = like_fragments(scalar_str(v)?)?;
     let tok = resolve(&c.name)?;
-    if !like_bounded_by(tok.as_ref()) {
+    if !is_plain_standard(tok.as_ref()) {
         return None;
     }
     Some(LikeParts {
@@ -1776,58 +1238,15 @@ fn like_parts<'a>(
     })
 }
 
-/// A `WHERE` conjunct the term dictionary answers exactly, with the rows it
-/// matches read from the postings rather than the text: `column ILIKE
-/// '%needle%'` (see [`exact_contains`]), the rows of every indexed term
-/// that contains `needle`, or (`whole`) the rows of the indexed term that is
-/// `needle`: one token of a `text_match`, or the value a `keyword` column is
-/// compared to (see [`exact_keyword_equality`]).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// A `WHERE` conjunct the term dictionary answers exactly: `column ILIKE
+/// '%needle%'`, with the rows it matches read from the postings rather
+/// than the text (see [`exact_contains`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExactContains {
     /// The FTS column.
     pub(crate) column: String,
-    /// The pattern's literal, lowercased, or a `text_match` token: one whole
-    /// `standard` token. On a `keyword` column, the value compared to, byte
-    /// for byte.
+    /// The pattern's literal, lowercased: one whole `standard` token.
     pub(crate) needle: String,
-    /// Which terms' rows the leaf's are.
-    pub(crate) kind: LeafKind,
-}
-
-/// Which terms an [`ExactContains`] leaf reads the rows of. Ordered as a scan
-/// reads them: whole terms first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum LeafKind {
-    /// The term `needle` itself (`text_match`, a `keyword` equality).
-    Term,
-    /// Every term containing `needle` (`ILIKE '%needle%'`).
-    Contains,
-    /// Every term the word pattern `needle` matches, in its canonical spelling
-    /// (`regexp_like(lower(column), pattern)`, see [`WordPattern`]).
-    Words,
-    /// Every term holding a word within an edit distance of a target, `needle` spelling both
-    /// (`__word_within(column, target, max_edits)`, see `FuzzyWord`).
-    Fuzzy,
-}
-
-impl ExactContains {
-    /// Whether the rows are the term `needle`'s own (`text_match`, a `keyword`
-    /// equality) rather than those of every term a pattern covers.
-    pub(crate) fn whole(&self) -> bool {
-        self.kind == LeafKind::Term
-    }
-}
-
-/// A `text_match` whose query holds a quoted phrase. Its rows come from the
-/// positions, or, on a column without them, from [`Self::superset`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ExactText {
-    /// The full-text column, indexed by `standard`.
-    pub(crate) column: String,
-    /// The query's words and phrases.
-    pub(crate) query: TextQuery,
-    /// `And` for `'and'`, `Or` for `'or'`.
-    pub(crate) mode: BoolMode,
 }
 
 /// `filter` as an [`ExactContains`], or `None` when it stays a bounded,
@@ -1835,7 +1254,7 @@ pub(crate) struct ExactText {
 ///
 /// Exact only when all of these hold:
 ///  - `ILIKE`, not `NOT ILIKE` or case-sensitive `LIKE`;
-///  - a bare FTS column indexed by `standard` or `split_by_non_alpha`;
+///  - a bare FTS column indexed by `standard`;
 ///  - the pattern is `%f%` with one literal `f` and no `_`;
 ///  - `f` is ASCII and tokenizes to exactly one token, `f` lowercased.
 ///
@@ -1866,503 +1285,66 @@ pub(crate) fn exact_contains(
     one_token.then(|| ExactContains {
         column: parts.column.to_owned(),
         needle,
-        kind: LeafKind::Contains,
     })
 }
 
-/// `filter` as an [`ExactContains`] of word-pattern rows: `regexp_like(lower(col),
-/// 'pattern')` or `lower(col) ~ 'pattern'` (the form the planner simplifies the
-/// call to), on a bare column indexed by `split_by_non_alpha`, with `pattern` a
-/// [`WordPattern`]; or `lower(col) LIKE '%literal%'`, the form the planner
-/// simplifies a regex of one literal to, with the literal lowercase ASCII
-/// letters and digits. `None` for any other shape, a case-insensitive or negated
-/// match, a flags argument, or another analyzer.
-///
-/// Rows holding a piece of the tokenizer's cut length come back doubtful and are
-/// checked against their text; why every other row is decided by the
-/// dictionary is in [`WordPattern`]'s docs.
-fn exact_word_pattern(
-    filter: &Expr,
-    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
-) -> Option<ExactContains> {
-    let (text, pattern) = match filter {
-        Expr::Like(like)
-            if !like.negated && !like.case_insensitive && like.escape_char.is_none() =>
-        {
-            (like.expr.as_ref(), like.pattern.as_ref())
-        }
-        Expr::BinaryExpr(be) if be.op == Operator::RegexMatch => {
-            (be.left.as_ref(), be.right.as_ref())
-        }
-        Expr::ScalarFunction(call) if call.func.name() == "regexp_like" => {
-            match call.args.as_slice() {
-                [text, pattern] => (text, pattern),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    let Expr::ScalarFunction(lower) = text else {
-        return None;
-    };
-    let [Expr::Column(column)] = lower.args.as_slice() else {
-        return None;
-    };
-    let Expr::Literal(pattern, _) = pattern else {
-        return None;
-    };
-    if lower.func.name() != "lower" || resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER
-    {
-        return None;
-    }
-    let pattern = scalar_str(pattern)?;
-    let pattern = match filter {
-        // `%literal%`: the literal as an unbounded word pattern, refused unless it
-        // is all `[a-z0-9]` (a `_` wildcard or a bracket is not).
-        Expr::Like(_) => {
-            let literal = pattern.strip_prefix('%')?.strip_suffix('%')?;
-            if !literal
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            {
-                return None;
-            }
-            WordPattern::parse(literal)?
-        }
-        _ => WordPattern::parse(pattern)?,
-    };
-    Some(ExactContains {
-        column: column.name.clone(),
-        needle: pattern.source(),
-        kind: LeafKind::Words,
-    })
-}
-
-fn whole_token_leaf(column: &str, needle: String) -> ExactFilter {
-    ExactFilter::Contains(ExactContains {
-        column: column.to_owned(),
-        needle,
-        kind: LeafKind::Term,
-    })
-}
-
-impl ExactText {
-    /// A word filter whose rows include every row holding this query: each
-    /// phrase stands for all of its words. The phrase itself must still be
-    /// checked on those rows.
-    pub(crate) fn superset(&self) -> ExactFilter {
-        let word = |needle: &String| whole_token_leaf(&self.column, needle.clone());
-        match self.mode {
-            BoolMode::And => ExactFilter::And(self.query.tokens().iter().map(word).collect()),
-            BoolMode::Or => {
-                ExactFilter::Or(
-                    self.query
-                        .words
-                        .iter()
-                        .map(word)
-                        .chain(self.query.phrases.iter().map(|phrase| {
-                            ExactFilter::And(phrase.terms.iter().map(word).collect())
-                        }))
-                        .collect(),
-                )
-            }
-        }
-    }
-}
-
-impl ExactFilter {
-    /// This tree with each phrase leaf on a column without positions replaced by
-    /// its [`ExactText::superset`], and whether the tree is still exact.
-    pub(crate) fn read_without_positions(
-        self,
-        has_positions: &dyn Fn(&str) -> bool,
-    ) -> (ExactFilter, bool) {
-        match self {
-            // Only a phrase needs positions: a fuzzy leaf reads none.
-            ExactFilter::Text(text)
-                if !text.query.phrases.is_empty() && !has_positions(&text.column) =>
-            {
-                (text.superset(), false)
-            }
-            ExactFilter::And(children) => {
-                let (children, exact) = read_children(children, has_positions);
-                (ExactFilter::And(children), exact)
-            }
-            ExactFilter::Or(children) => {
-                let (children, exact) = read_children(children, has_positions);
-                (ExactFilter::Or(children), exact)
-            }
-            // Built only over a tree already read without positions and
-            // still exact (the provider's `exact_conjuncts`): a superset
-            // under a `NOT` would take out rows that hold.
-            ExactFilter::Not(child) => (ExactFilter::Not(child), true),
-            leaf => (leaf, true),
-        }
-    }
-}
-
-fn read_children(
-    children: Vec<ExactFilter>,
-    has_positions: &dyn Fn(&str) -> bool,
-) -> (Vec<ExactFilter>, bool) {
-    let mut exact = true;
-    let children = children
-        .into_iter()
-        .map(|child| {
-            let (child, child_exact) = child.read_without_positions(has_positions);
-            exact &= child_exact;
-            child
-        })
-        .collect();
-    (children, exact)
-}
-
-/// `filter` as the [`ExactFilter`] of a `text_match(column, query, mode)`
-/// call: one whole-token leaf per query word, under `AND` for `'and'` and
-/// `OR` for `'or'`, or one [`ExactText`] leaf when the query holds a
-/// phrase. `None` when it is no such call, the table's schema does
-/// not index its column by the call's own analyzer (`standard`, or the
-/// `pattern` a call on a `pattern` column is bound to, so the postings
-/// agree with it), or its query holds no token (no row matches; the
-/// function says so row by row).
-///
-/// The column is taken from the schema, not from the FTS columns the table
-/// was created with, so a text column added later is answered too. A
-/// superfile written before its index has no postings for it: the scan
-/// checks that superfile's rows against their text instead (see the
-/// provider's `exact_rows`).
-fn exact_text_match(
-    filter: &Expr,
-    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
-) -> Option<ExactFilter> {
-    let TextMatchCall {
-        column,
-        query,
-        mode,
-        analyzer,
-    } = text_match_call(filter)?;
-    if resolve(&column)?.name() != analyzer.as_str() {
-        return None;
-    }
-    if !query.fuzzies.is_empty() {
-        return Some(fuzzy_text_tree(column, query, mode));
-    }
-    if !query.phrases.is_empty() {
-        return Some(ExactFilter::Text(ExactText {
-            column,
-            query,
-            mode: BoolMode::from(mode),
-        }));
-    }
-    let mut leaves: Vec<ExactFilter> = query
-        .words
-        .into_iter()
-        .map(|needle| whole_token_leaf(&column, needle))
-        .collect();
-    match leaves.len() {
-        0 => None,
-        1 => leaves.pop(),
-        _ => Some(match mode {
-            TextMatchMode::All => ExactFilter::And(leaves),
-            TextMatchMode::Any => ExactFilter::Or(leaves),
-        }),
-    }
-}
-
-/// A `text_match` query holding fuzzy words as a tree: its words and phrases
-/// (one [`ExactText`], or whole-term leaves) beside one [`ExactText`] per fuzzy
-/// word holding that word alone, under `OR` for `'or'` and `AND` for `'and'`.
-/// A fuzzy word's rows are those of the terms it expands to over the whole
-/// table, which only a scan can read: the scan replaces each fuzzy leaf with
-/// those terms' leaves ([`ExactFilter::expand_fuzzies`]) before reading a row.
-fn fuzzy_text_tree(column: String, query: TextQuery, mode: TextMatchMode) -> ExactFilter {
-    let bool_mode = BoolMode::from(mode);
-    let mut children: Vec<ExactFilter> = Vec::new();
-    let TextQuery {
-        words,
-        phrases,
-        fuzzies,
-        ..
-    } = query;
-    if !phrases.is_empty() {
-        let base = TextQuery::of_parts(words, phrases, Vec::new());
-        children.push(ExactFilter::Text(ExactText {
-            column: column.clone(),
-            query: base,
-            mode: bool_mode,
-        }));
-    } else {
-        children.extend(
-            words
-                .into_iter()
-                .map(|word| whole_token_leaf(&column, word)),
-        );
-    }
-    for fuzzy in fuzzies {
-        children.push(ExactFilter::Text(ExactText {
-            column: column.clone(),
-            query: TextQuery::of_parts(Vec::new(), Vec::new(), vec![fuzzy]),
-            mode: bool_mode,
-        }));
-    }
-    match (children.len(), mode) {
-        (1, _) => children.pop().unwrap_or(ExactFilter::Or(Vec::new())),
-        (_, TextMatchMode::All) => ExactFilter::And(children),
-        (_, TextMatchMode::Any) => ExactFilter::Or(children),
-    }
-}
-
-impl ExactFilter {
-    /// This tree with each fuzzy leaf (an [`ExactText`] holding one fuzzy word,
-    /// see [`fuzzy_text_tree`]) replaced by an `OR` of whole-term leaves over
-    /// the terms `expansion` gives for it. `None` when `expansion` has not
-    /// read one of them.
-    pub(crate) fn expand_fuzzies(
-        self,
-        expansion: &dyn Fn(&str, &FuzzyTerm) -> Option<Vec<String>>,
-    ) -> Option<ExactFilter> {
-        Some(match self {
-            ExactFilter::Text(text) => match text.query.fuzzies.as_slice() {
-                [fuzzy] => ExactFilter::Or(
-                    expansion(&text.column, fuzzy)?
-                        .into_iter()
-                        .map(|term| whole_token_leaf(&text.column, term))
-                        .collect(),
-                ),
-                _ => ExactFilter::Text(text),
-            },
-            ExactFilter::And(children) => ExactFilter::And(
-                children
-                    .into_iter()
-                    .map(|c| c.expand_fuzzies(expansion))
-                    .collect::<Option<_>>()?,
-            ),
-            ExactFilter::Or(children) => ExactFilter::Or(
-                children
-                    .into_iter()
-                    .map(|c| c.expand_fuzzies(expansion))
-                    .collect::<Option<_>>()?,
-            ),
-            ExactFilter::Not(child) => ExactFilter::Not(Box::new(child.expand_fuzzies(expansion)?)),
-            leaf @ ExactFilter::Contains(_) => leaf,
-        })
-    }
-
-    /// Each fuzzy word of the tree's fuzzy leaves, with its column.
-    pub(crate) fn fuzzies(&self) -> Vec<(String, FuzzyTerm)> {
-        let mut out = Vec::new();
-        self.for_each_leaf(&mut |leaf| {
-            if let ExactFilter::Text(text) = leaf {
-                out.extend(
-                    text.query
-                        .fuzzies
-                        .iter()
-                        .map(|f| (text.column.clone(), f.clone())),
-                );
-            }
-        });
-        out
-    }
-}
-
-/// `filter` as the [`ExactFilter`] of `column = 'value'` or `column IN
-/// ('a', 'b', ...)` on a column indexed by `keyword`: one whole-term leaf per
-/// value, under `OR` for a list. A `keyword` column indexes each value as
-/// one term, byte for byte, so the rows of the term that is the value are
-/// exactly the rows equal to it, and a NULL holds no term, as `=` holds for
-/// no NULL. `None` for any other shape, a negated list, a value that is not
-/// a string literal, or a column under another analyzer.
-///
-/// A superfile with no `keyword` postings for the column (written before
-/// its index, or under another analyzer) has its rows checked against their
-/// values instead (see the provider's `exact_rows`).
-fn exact_keyword_equality(
-    filter: &Expr,
-    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
-) -> Option<ExactFilter> {
-    let (column, values) = match filter {
-        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
-            match (be.left.as_ref(), be.right.as_ref()) {
-                (Expr::Column(c), Expr::Literal(v, _)) | (Expr::Literal(v, _), Expr::Column(c)) => {
-                    (&c.name, vec![scalar_str(v)?])
-                }
-                _ => return None,
-            }
-        }
-        Expr::InList(il) if !il.negated => {
-            let Expr::Column(c) = il.expr.as_ref() else {
-                return None;
-            };
-            let values = il
-                .list
-                .iter()
-                .map(|item| match item {
-                    Expr::Literal(v, _) => scalar_str(v),
-                    _ => None,
-                })
-                .collect::<Option<Vec<&str>>>()?;
-            (&c.name, values)
-        }
-        _ => return None,
-    };
-    if resolve(column)?.name() != KEYWORD_TOKENIZER {
-        return None;
-    }
-    let mut leaves: Vec<ExactFilter> = values
-        .into_iter()
-        .map(|value| {
-            ExactFilter::Contains(ExactContains {
-                column: column.clone(),
-                needle: value.to_owned(),
-                kind: LeafKind::Term,
-            })
-        })
-        .collect();
-    match leaves.len() {
-        0 => None,
-        1 => leaves.pop(),
-        _ => Some(ExactFilter::Or(leaves)),
-    }
-}
-
-/// An `AND` / `OR` tree of [`ExactContains`] and [`ExactText`] leaves, e.g.
-/// `title ILIKE '%japan%' OR title ILIKE '%japanese%'`.
+/// An `AND` / `OR` tree of [`ExactContains`] leaves, e.g. `title ILIKE
+/// '%japan%' OR title ILIKE '%japanese%'`.
 ///
 /// Leaves combine row by row ([`Self::rows`]). A NULL holds no term, so
 /// every leaf reads it as false, which matches SQL only while there is no
-/// `NOT` above it. For the same reason a leaf gives no rows for a file that
-/// holds none of its column.
-///
-/// A `NOT` is exact in one place only: as a conjunct of an `AND` beside a
-/// positive conjunct whose leaves are all on the one column the negated
-/// tree's leaves are on ([`negation_covered`]). A row the positive conjunct
-/// holds for has a value in that column, so the negated tree is true or
-/// false there, never NULL, and the `AND` is the positive rows less the
-/// negated ones.
+/// `NOT` above it, so `NOT` is never exact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExactFilter {
     Contains(ExactContains),
-    Text(ExactText),
     And(Vec<ExactFilter>),
     Or(Vec<ExactFilter>),
-    /// A negated tree, only ever a conjunct of an `AND` (see above).
-    Not(Box<ExactFilter>),
 }
 
 impl ExactFilter {
-    /// Every [`ExactContains`] leaf of the tree, in order, repeats included.
+    /// Every leaf of the tree, in order, repeats included.
     pub(crate) fn leaves(&self) -> Vec<&ExactContains> {
-        let mut out = Vec::new();
-        self.for_each_leaf(&mut |leaf| {
-            if let ExactFilter::Contains(contains) = leaf {
-                out.push(contains);
-            }
-        });
-        out
-    }
-
-    /// Every [`ExactText`] leaf of the tree, in order, repeats included.
-    pub(crate) fn texts(&self) -> Vec<&ExactText> {
-        let mut out = Vec::new();
-        self.for_each_leaf(&mut |leaf| {
-            if let ExactFilter::Text(text) = leaf {
-                out.push(text);
-            }
-        });
-        out
-    }
-
-    fn for_each_leaf<'a>(&'a self, f: &mut dyn FnMut(&'a ExactFilter)) {
-        match self {
-            ExactFilter::And(children) | ExactFilter::Or(children) => {
-                for child in children {
-                    child.for_each_leaf(f);
+        fn walk<'a>(filter: &'a ExactFilter, out: &mut Vec<&'a ExactContains>) {
+            match filter {
+                ExactFilter::Contains(leaf) => out.push(leaf),
+                ExactFilter::And(children) | ExactFilter::Or(children) => {
+                    for child in children {
+                        walk(child, out);
+                    }
                 }
             }
-            ExactFilter::Not(child) => child.for_each_leaf(f),
-            leaf => f(leaf),
         }
-    }
-
-    /// The columns the tree's leaves read, each once.
-    pub(crate) fn columns(&self) -> HashSet<&str> {
-        let mut out = HashSet::new();
-        self.for_each_leaf(&mut |leaf| match leaf {
-            ExactFilter::Contains(contains) => {
-                out.insert(contains.column.as_str());
-            }
-            ExactFilter::Text(text) => {
-                out.insert(text.column.as_str());
-            }
-            _ => {}
-        });
+        let mut out = Vec::new();
+        walk(self, &mut out);
         out
     }
 
-    /// The tree's rows in one superfile, from each leaf's (`leaf_rows`,
-    /// `text_rows`). A row is proven when the tree holds with every
+    /// The tree's rows in one superfile, from each leaf's
+    /// (`leaf_rows`). A row is proven when the tree holds with every
     /// doubtful leaf read as false, and admitted when it holds with every
     /// doubtful leaf read as true; the admitted rows that are not proven
     /// are the doubtful ones. Under `AND` that is the intersection of the
     /// children's proven rows, and of their admitted rows; under `OR` the
     /// union of each.
-    ///
-    /// `None` for a `NOT` outside an `AND`: it is only ever built as a conjunct, which the `AND`
-    /// subtracts, since alone it would need every row of the superfile.
-    pub(crate) fn rows(
-        &self,
-        leaf_rows: &dyn Fn(&ExactContains) -> ContainsRows,
-        text_rows: &dyn Fn(&ExactText) -> ContainsRows,
-    ) -> Option<ContainsRows> {
+    pub(crate) fn rows(&self, leaf_rows: &dyn Fn(&ExactContains) -> ContainsRows) -> ContainsRows {
         match self {
-            ExactFilter::Contains(leaf) => Some(leaf_rows(leaf)),
-            ExactFilter::Text(text) => Some(text_rows(text)),
-            ExactFilter::And(children) => combine_rows(children, leaf_rows, text_rows, true),
-            ExactFilter::Or(children) => combine_rows(children, leaf_rows, text_rows, false),
-            ExactFilter::Not(_) => None,
+            ExactFilter::Contains(leaf) => leaf_rows(leaf),
+            ExactFilter::And(children) => combine_rows(children, leaf_rows, true),
+            ExactFilter::Or(children) => combine_rows(children, leaf_rows, false),
         }
     }
-}
-
-/// Whether `negated`, the tree under a `NOT` conjunct, may stand beside
-/// `positives`, the other conjuncts of its `AND`: its leaves are all on one
-/// column, and some positive conjunct's leaves are all on that column too,
-/// so every row the `AND` can hold for has a value there (see
-/// [`ExactFilter`]).
-pub(crate) fn negation_covered(negated: &ExactFilter, positives: &[&ExactFilter]) -> bool {
-    let columns = negated.columns();
-    let [column] = columns.iter().collect::<Vec<_>>()[..] else {
-        return false;
-    };
-    positives.iter().any(|positive| {
-        !matches!(positive, ExactFilter::Not(_)) && positive.columns() == HashSet::from([*column])
-    })
 }
 
 /// [`ExactFilter::rows`] of an `AND` (`and`) or an `OR` of `children`.
 fn combine_rows(
     children: &[ExactFilter],
     leaf_rows: &dyn Fn(&ExactContains) -> ContainsRows,
-    text_rows: &dyn Fn(&ExactText) -> ContainsRows,
     and: bool,
-) -> Option<ContainsRows> {
+) -> ContainsRows {
     let mut proven: Option<RoaringBitmap> = None;
     let mut admitted: Option<RoaringBitmap> = None;
-    // A negated conjunct's rows, subtracted once the positive ones are in:
-    // a row is proven only if no doubtful negated row could take it out,
-    // and admitted unless a proven negated row does.
-    let mut negated_proven = RoaringBitmap::new();
-    let mut negated_admitted = RoaringBitmap::new();
     for child in children {
-        if let ExactFilter::Not(negated) = child
-            && and
-        {
-            let rows = negated.rows(leaf_rows, text_rows)?;
-            negated_admitted |= &rows.proven | &rows.doubtful;
-            negated_proven |= rows.proven;
-            continue;
-        }
-        let rows = child.rows(leaf_rows, text_rows)?;
+        let rows = child.rows(leaf_rows);
         let child_admitted = &rows.proven | &rows.doubtful;
         let merge = |acc: Option<RoaringBitmap>, next: RoaringBitmap| match acc {
             Some(acc) if and => acc & next,
@@ -2372,13 +1354,10 @@ fn combine_rows(
         proven = Some(merge(proven, rows.proven));
         admitted = Some(merge(admitted, child_admitted));
     }
-    let mut proven = proven.unwrap_or_default();
-    let mut admitted = admitted.unwrap_or_default();
-    proven -= &negated_admitted;
-    admitted -= &negated_proven;
-    let mut doubtful = admitted;
+    let proven = proven.unwrap_or_default();
+    let mut doubtful = admitted.unwrap_or_default();
     doubtful -= &proven;
-    Some(ContainsRows { proven, doubtful })
+    ContainsRows { proven, doubtful }
 }
 
 /// `filter` as an [`ExactFilter`], or `None` when some part of it is not
@@ -2410,29 +1389,8 @@ pub(crate) fn exact_filter(
                 false => ExactFilter::Or(flat),
             })
         }
-        _ => exact_text_match(filter, resolve)
-            .or_else(|| exact_keyword_equality(filter, resolve))
-            .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
-            .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
-            .or_else(|| exact_word_within(filter, resolve).map(ExactFilter::Contains)),
+        _ => exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains),
     }
-}
-
-/// `__word_within(column, target, max_edits)` over a `split_by_non_alpha` column, which the
-/// dictionary answers (see `FuzzyWord`).
-fn exact_word_within(
-    filter: &Expr,
-    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
-) -> Option<ExactContains> {
-    let (column, fuzzy) = word_within_call(filter)?;
-    if resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER {
-        return None;
-    }
-    Some(ExactContains {
-        column: column.name.clone(),
-        needle: fuzzy.source(),
-        kind: LeafKind::Fuzzy,
-    })
 }
 
 /// One maximal run of literal (non-wildcard) pattern characters, and
@@ -2471,13 +1429,8 @@ impl Fragment {
             .collect();
         // A cut piece, or the piece its cut edge runs into.
         let beside_cut = |i: usize| cut_piece[i] || (i > 0 && cut_piece[i - 1]);
-        let separator: fn(char) -> bool = if tok.name() == SPLIT_BY_NON_ALPHA_TOKENIZER {
-            non_alpha_separator
-        } else {
-            hard_separator
-        };
-        let left_closed = self.at_start || self.text.chars().next().is_some_and(separator);
-        let right_closed = self.at_end || self.text.chars().next_back().is_some_and(separator);
+        let left_closed = self.at_start || self.text.chars().next().is_some_and(hard_separator);
+        let right_closed = self.at_end || self.text.chars().next_back().is_some_and(hard_separator);
         texts
             .into_iter()
             .enumerate()
@@ -2560,24 +1513,6 @@ fn is_plain_standard(tok: &dyn Tokenizer) -> bool {
     tok.name() == STANDARD_TOKENIZER
 }
 
-/// Whether the dictionary bounds a `LIKE` on a column `tok` analyzes:
-/// plain `standard`, whose word rules [`hard_separator`] encodes, and
-/// `split_by_non_alpha`, whose rule is simpler (see
-/// [`non_alpha_separator`]). Both fold every ASCII letter, and a term of
-/// either never holds the Kelvin sign, which the `ILIKE` walk relies on.
-/// A stemmed or stopworded chain changes terms, `keyword` keeps whole
-/// values and `pattern` keeps `_` inside words by rules not encoded here.
-fn like_bounded_by(tok: &dyn Tokenizer) -> bool {
-    is_plain_standard(tok) || tok.name() == SPLIT_BY_NON_ALPHA_TOKENIZER
-}
-
-/// A character that ends a `split_by_non_alpha` token wherever it
-/// appears: every ASCII character outside `[A-Za-z0-9]`. There are no
-/// joiners, and every non-ASCII character belongs to a token.
-fn non_alpha_separator(c: char) -> bool {
-    c.is_ascii() && !c.is_ascii_alphanumeric()
-}
-
 /// A character that ends a token wherever it appears, so a token next
 /// to it inside a fragment has the same boundary in any row's text.
 ///
@@ -2610,15 +1545,14 @@ fn admits(token: LikeToken, fold: bool) -> Option<LikeToken> {
 
 /// Build a `TermsAll` leaf for `column = value`, or `Unbounded` if the
 /// column isn't FTS-indexed, the value isn't a string, or it tokenizes
-/// to nothing (e.g. the empty string under `standard` — no tokens to
-/// bound with; under `keyword` the empty string is itself one term).
+/// to nothing (e.g. the empty string — no tokens to bound with).
 fn terms_all(
     column: &str,
     value: &ScalarValue,
-    cols: &IndexedColumns<'_, '_>,
+    fts_cols: &HashSet<&str>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
-    if !cols.fts.contains(column) {
+    if !fts_cols.contains(column) {
         return CandidatePlan::Unbounded;
     }
     let Some(s) = scalar_str(value) else {
@@ -2633,7 +1567,6 @@ fn terms_all(
     }
     CandidatePlan::TermsAll {
         column: column.to_owned(),
-        field: (cols.field_id)(column),
         tokens,
     }
 }
@@ -2671,7 +1604,7 @@ fn and_combine(children: Vec<CandidatePlan>) -> CandidatePlan {
 fn fold_into(flat: &mut Vec<CandidatePlan>, child: CandidatePlan) {
     if let CandidatePlan::Range {
         field,
-        data_type,
+        kind,
         lo,
         hi,
     } = &child && let Some(CandidatePlan::Range {
@@ -2679,7 +1612,7 @@ fn fold_into(flat: &mut Vec<CandidatePlan>, child: CandidatePlan) {
         hi: hi_acc,
         ..
     }) = flat.iter_mut().find(
-        |p| matches!(p, CandidatePlan::Range { field: f, data_type: t, .. } if f == field && t == data_type),
+        |p| matches!(p, CandidatePlan::Range { field: f, kind: k, .. } if f == field && k == kind),
     ) {
         *lo_acc = (*lo_acc).max(*lo);
         *hi_acc = (*hi_acc).min(*hi);
@@ -2745,14 +1678,8 @@ fn collect_like_leaves(
             collect_like_leaves(&be.right, fts_cols, resolve, out);
         }
         Expr::Like(like) => {
-            // A single leaf is always one conjunctive group. Prune leaves
-            // name columns only, so no field id is needed.
-            let cols = IndexedColumns {
-                fts: fts_cols,
-                range: &RangeColumns::new(),
-                field_id: &|_| None,
-            };
-            like_leaf(like, &cols, resolve).append_prune_leaves(out);
+            // A single leaf is always one conjunctive group.
+            like_leaf(like, fts_cols, resolve).append_prune_leaves(out);
         }
         _ => {}
     }
@@ -2760,37 +1687,21 @@ fn collect_like_leaves(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Mutex, time::Duration};
-
-    use arrow_array::{Int32Array, LargeStringArray, RecordBatch};
-    use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
-    use bytes::Bytes;
+    use arrow_schema::DataType;
     use datafusion::{
         logical_expr::expr::InList,
         prelude::{cast, col, lit},
     };
-    use rayon::ThreadPoolBuilder;
-    use tokio::{task::yield_now, time::timeout};
     use uuid::Uuid;
 
     use super::*;
-    use crate::{
-        runtime_bridge::held_pool,
-        superfile::{
-            BytesLazyByteSource, LazyByteSource, LazyByteSourceError, OpenOptions,
-            builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
-            fts::{
-                analysis::{Analyzer, Stemmer, Stopwords, chain_tokenizer},
-                tokenize::{STANDARD_TOKENIZER, SplitByNonAlphaTokenizer, StandardTokenizer},
-            },
-            vector::layout::VectorLayout,
+    use crate::superfile::{
+        fts::{
+            analysis::{Stemmer, Stopwords, chain_tokenizer},
+            tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
         },
-        test_helpers::decimal128_ids,
+        vector::layout::VectorLayout,
     };
-
-    /// How long a test waits for a match that must finish.
-    const MUST_FINISH: Duration = Duration::from_secs(10);
 
     fn fts_cols() -> HashSet<&'static str> {
         let mut s = HashSet::new();
@@ -2846,7 +1757,7 @@ mod tests {
             vec![a.uri, c.uri],
             "in scope order, without the file whose set is empty"
         );
-        let unbounded: CandidateScope = CandidateScope {
+        let unbounded = CandidateScope {
             superfiles: vec![Arc::clone(&a), Arc::clone(&b)],
             allow: None,
         };
@@ -2854,7 +1765,7 @@ mod tests {
             uris(unbounded.admitted_superfiles().collect()),
             vec![a.uri, b.uri]
         );
-        assert_eq!(<CandidateScope>::empty().admitted_superfiles().count(), 0);
+        assert_eq!(CandidateScope::empty().admitted_superfiles().count(), 0);
     }
 
     /// A scope narrows the rows of the kept superfiles only when some kept
@@ -2863,7 +1774,7 @@ mod tests {
     #[test]
     fn bounds_rows_only_when_a_kept_set_is_less_than_the_whole_file() {
         let (whole, partial, missing) = (entry(4), entry(4), entry(4));
-        let scope = RankScope::from(CandidateScope {
+        let scope = CandidateScope {
             superfiles: vec![
                 Arc::clone(&whole),
                 Arc::clone(&partial),
@@ -2873,7 +1784,7 @@ mod tests {
                 (whole.uri, rows(4)),
                 (partial.uri, rows(3)),
             ])),
-        });
+        };
         assert!(
             !scope.bounds_rows(&[Arc::clone(&whole)]),
             "a set holding every row of every kept file is no gate"
@@ -2881,7 +1792,7 @@ mod tests {
         assert!(scope.bounds_rows(&[Arc::clone(&whole), Arc::clone(&partial)]));
         assert!(scope.bounds_rows(&[Arc::clone(&missing)]));
         assert!(!scope.bounds_rows(&[]), "nothing kept, nothing bounded");
-        let unbounded = RankScope {
+        let unbounded = CandidateScope {
             superfiles: vec![Arc::clone(&partial)],
             allow: None,
         };
@@ -2891,20 +1802,12 @@ mod tests {
     /// Resolver whose column carries an analysis chain — the case the
     /// `LIKE` lowering must refuse to bound.
     fn stemming_resolver(_col: &str) -> Option<Arc<dyn Tokenizer>> {
-        Some(chain_tokenizer(
-            Analyzer::Standard,
-            Stopwords::None,
-            Stemmer::English,
-        ))
+        Some(chain_tokenizer(Stopwords::None, Stemmer::English))
     }
 
     /// Resolver for a stopworded column.
     fn stopping_resolver(_col: &str) -> Option<Arc<dyn Tokenizer>> {
-        Some(chain_tokenizer(
-            Analyzer::Standard,
-            Stopwords::English,
-            Stemmer::None,
-        ))
+        Some(chain_tokenizer(Stopwords::English, Stemmer::None))
     }
 
     /// The guard is that a chain's *derived name* is not plain
@@ -2913,16 +1816,16 @@ mod tests {
     /// all — a false pass that would hide the guard disappearing.
     #[test]
     fn a_chains_name_is_not_plain_standard() {
-        let plain = chain_tokenizer(Analyzer::Standard, Stopwords::None, Stemmer::None);
+        let plain = chain_tokenizer(Stopwords::None, Stemmer::None);
         assert_eq!(plain.name(), STANDARD_TOKENIZER);
         assert!(
             is_plain_standard(plain.as_ref()),
             "a plain column must still be bounded"
         );
         for chained in [
-            chain_tokenizer(Analyzer::Standard, Stopwords::English, Stemmer::None),
-            chain_tokenizer(Analyzer::Standard, Stopwords::None, Stemmer::English),
-            chain_tokenizer(Analyzer::Standard, Stopwords::English, Stemmer::English),
+            chain_tokenizer(Stopwords::English, Stemmer::None),
+            chain_tokenizer(Stopwords::None, Stemmer::English),
+            chain_tokenizer(Stopwords::English, Stemmer::English),
         ] {
             assert!(
                 !is_plain_standard(chained.as_ref()),
@@ -2949,8 +1852,7 @@ mod tests {
                     &[expr],
                     &fts_cols(),
                     &RangeColumns::new(),
-                    &stemming_resolver,
-                    &|_| None,
+                    &stemming_resolver
                 ),
                 CandidatePlan::Unbounded,
                 "LIKE {pattern:?} on a stemmed column must not be bounded"
@@ -2970,13 +1872,11 @@ mod tests {
             &fts_cols(),
             &RangeColumns::new(),
             &stemming_resolver,
-            &|_| None,
         );
         assert_eq!(
             plan,
             CandidatePlan::TermsAll {
                 column: "title".to_string(),
-                field: None,
                 tokens: vec!["run".to_string(), "studi".to_string()],
             }
         );
@@ -2988,8 +1888,7 @@ mod tests {
                 &[col("title").eq(lit("of the"))],
                 &fts_cols(),
                 &RangeColumns::new(),
-                &stopping_resolver,
-                &|_| None,
+                &stopping_resolver
             ),
             CandidatePlan::Unbounded
         );
@@ -3001,7 +1900,6 @@ mod tests {
             &fts_cols(),
             &RangeColumns::new(),
             &standard_resolver,
-            &|_| None,
         )
     }
 
@@ -3013,7 +1911,6 @@ mod tests {
     fn candidate_plan_flattens_into_bloom_survival_groups() {
         let terms = |c: &str, t: &str| CandidatePlan::TermsAll {
             column: c.to_string(),
-            field: None,
             tokens: vec![t.to_string()],
         };
 
@@ -3053,7 +1950,6 @@ mod tests {
             p,
             CandidatePlan::TermsAll {
                 column: "title".into(),
-                field: None,
                 tokens: vec!["rust".into(), "async".into()],
             }
         );
@@ -3066,7 +1962,6 @@ mod tests {
             p,
             CandidatePlan::TermsAll {
                 column: "title".into(),
-                field: None,
                 tokens: vec!["rust".into()],
             }
         );
@@ -3103,20 +1998,13 @@ mod tests {
     }
 
     fn range_plan(filters: &[Expr]) -> CandidatePlan {
-        CandidatePlan::from_filters(
-            filters,
-            &HashSet::new(),
-            &range_cols(),
-            &standard_resolver,
-            &|_| None,
-        )
+        CandidatePlan::from_filters(filters, &HashSet::new(), &range_cols(), &standard_resolver)
     }
 
-    fn range(column: &str, lo: u64, hi: u64) -> CandidatePlan {
-        let (field, data_type) = range_cols()[column].clone();
+    fn range(column: &str, kind: KeyKind, lo: u64, hi: u64) -> CandidatePlan {
         CandidatePlan::Range {
-            field,
-            data_type,
+            field: range_cols()[column].0,
+            kind,
             lo,
             hi,
         }
@@ -3127,31 +2015,31 @@ mod tests {
         let signed = |v: i64| signed_key(v);
         assert_eq!(
             range_plan(&[col("qty").gt(lit(5i32))]),
-            range("qty", signed(6), u64::MAX),
+            range("qty", KeyKind::Signed, signed(6), u64::MAX),
             "a strict integer bound is the next key"
         );
         assert_eq!(
             range_plan(&[lit(5i32).gt(col("qty"))]),
-            range("qty", 0, signed(4)),
+            range("qty", KeyKind::Signed, 0, signed(4)),
             "`5 > qty` is `qty < 5`"
         );
         assert_eq!(
             range_plan(&[col("qty").gt_eq(lit(5i32))]),
-            range("qty", signed(5), u64::MAX)
+            range("qty", KeyKind::Signed, signed(5), u64::MAX)
         );
         assert_eq!(
             range_plan(&[col("price").gt(lit(2.5f64))]),
-            range("price", float_key(2.5) + 1, u64::MAX),
+            range("price", KeyKind::Float, float_key(2.5) + 1, u64::MAX),
             "a strict float bound is the next key in the total order"
         );
         assert_eq!(
             range_plan(&[col("qty").eq(lit(7i64))]),
-            range("qty", signed(7), signed(7)),
+            range("qty", KeyKind::Signed, signed(7), signed(7)),
             "an integer literal of another width"
         );
         assert_eq!(
             range_plan(&[col("price").lt_eq(lit(2.5f64))]),
-            range("price", 0, float_key(2.5))
+            range("price", KeyKind::Float, 0, float_key(2.5))
         );
     }
 
@@ -3162,11 +2050,11 @@ mod tests {
         let filters = [col("qty").gt_eq(lit(-3i32)), col("qty").lt(lit(9i32))];
         assert_eq!(
             range_plan(&filters),
-            range("qty", signed_key(-3), signed_key(8))
+            range("qty", KeyKind::Signed, signed_key(-3), signed_key(8))
         );
         assert_eq!(
             range_plan(&[col("qty").between(lit(-3i32), lit(9i32))]),
-            range("qty", signed_key(-3), signed_key(9))
+            range("qty", KeyKind::Signed, signed_key(-3), signed_key(9))
         );
         // Disjoint conjuncts hold no row.
         let empty = range_plan(&[col("qty").gt(lit(9i32)), col("qty").lt(lit(-3i32))]);
@@ -3186,7 +2074,7 @@ mod tests {
         // Arrow orders `-0.0` below `0.0`, so each is one key.
         assert_eq!(
             range_plan(&[col("price").eq(lit(0.0f64))]),
-            range("price", float_key(0.0), float_key(0.0))
+            range("price", KeyKind::Float, float_key(0.0), float_key(0.0))
         );
         assert_eq!(
             range_plan(&[col("price").gt(lit(f64::NAN))]),
@@ -3194,7 +2082,7 @@ mod tests {
         );
         assert_eq!(
             range_plan(&[col("price").gt(lit(3i64))]),
-            range("price", float_key(3.0) + 1, u64::MAX)
+            range("price", KeyKind::Float, float_key(3.0) + 1, u64::MAX)
         );
         assert_eq!(
             range_plan(&[col("price").gt(lit(i64::MAX))]),
@@ -3214,7 +2102,7 @@ mod tests {
         let millis = Expr::Literal(ScalarValue::TimestampMillisecond(Some(1), None), None);
         assert_eq!(
             range_plan(&[col("ts").gt_eq(millis)]),
-            range("ts", signed_key(1), u64::MAX)
+            range("ts", KeyKind::Signed, signed_key(1), u64::MAX)
         );
         assert_eq!(
             range_plan(&[col("qty").gt(lit("5"))]),
@@ -3246,7 +2134,6 @@ mod tests {
             p,
             CandidatePlan::TermsAll {
                 column: "title".into(),
-                field: None,
                 tokens: vec!["rust".into()],
             }
         );
@@ -3319,7 +2206,6 @@ mod tests {
             p,
             CandidatePlan::TermsAll {
                 column: "title".into(),
-                field: None,
                 tokens: vec!["rust".into()],
             }
         );
@@ -3328,70 +2214,6 @@ mod tests {
     /// Resolver for the Unicode-aware analyzer.
     fn standard_resolver(_col: &str) -> Option<Arc<dyn Tokenizer>> {
         Some(Arc::new(StandardTokenizer))
-    }
-
-    fn split_resolver(_col: &str) -> Option<Arc<dyn Tokenizer>> {
-        Some(Arc::new(SplitByNonAlphaTokenizer))
-    }
-
-    fn split_plan(expr: Expr) -> CandidatePlan {
-        CandidatePlan::from_filters(
-            &[expr],
-            &fts_cols(),
-            &RangeColumns::new(),
-            &split_resolver,
-            &|_| None,
-        )
-    }
-
-    /// On a `split_by_non_alpha` column every ASCII non-alphanumeric closes
-    /// a token, `_` and the `standard` joiners included, so the same
-    /// fragments bound more tightly than under `standard`.
-    #[test]
-    fn like_on_a_split_by_non_alpha_column_closes_tokens_at_every_ascii_separator() {
-        assert_eq!(
-            split_plan(col("title").like(lit("%send\\_email%"))),
-            terms_like(vec![
-                like_token("send", true, false),
-                like_token("email", false, true)
-            ])
-        );
-        assert_eq!(
-            split_plan(col("title").like(lit("%don'%"))),
-            terms_like(vec![like_token("don", true, false)])
-        );
-        assert_eq!(
-            split_plan(col("title").like(lit("%.fox %"))),
-            terms_all(&["fox"])
-        );
-        assert_eq!(
-            split_plan(col("title").ilike(lit("conn%"))),
-            terms_ilike(vec![like_token("conn", false, true)])
-        );
-        // A non-ASCII character is a token character, not a separator.
-        assert_eq!(
-            split_plan(col("title").like(lit("%café%"))),
-            terms_like(vec![like_token("café", true, true)])
-        );
-    }
-
-    /// The exact `ILIKE '%word%'` shape applies on a `split_by_non_alpha`
-    /// column to a needle of letters and digits; one holding `_` or another
-    /// separator is two tokens there and stays a verified bound.
-    #[test]
-    fn exact_contains_on_a_split_by_non_alpha_column_takes_letters_and_digits() {
-        let exact_split = |pattern: &str| {
-            exact_contains(
-                &col("title").ilike(lit(pattern)),
-                &fts_cols(),
-                &split_resolver,
-            )
-        };
-        assert_eq!(exact_split("%EMAIL%"), needle("email"));
-        assert_eq!(exact_split("%k8s%"), needle("k8s"));
-        for rejected in ["%send\\_email%", "%don't%", "%3.5%", "email%", "%café%"] {
-            assert_eq!(exact_split(rejected), None, "{rejected}");
-        }
     }
 
     fn like_token(text: &str, open_left: bool, open_right: bool) -> LikeToken {
@@ -3405,7 +2227,6 @@ mod tests {
     fn terms_like(tokens: Vec<LikeToken>) -> CandidatePlan {
         CandidatePlan::TermsLike {
             column: "title".into(),
-            field: None,
             tokens,
             fold: false,
         }
@@ -3414,7 +2235,6 @@ mod tests {
     fn terms_ilike(tokens: Vec<LikeToken>) -> CandidatePlan {
         CandidatePlan::TermsLike {
             column: "title".into(),
-            field: None,
             tokens,
             fold: true,
         }
@@ -3423,7 +2243,6 @@ mod tests {
     fn terms_all(tokens: &[&str]) -> CandidatePlan {
         CandidatePlan::TermsAll {
             column: "title".into(),
-            field: None,
             tokens: tokens.iter().map(|t| (*t).into()).collect(),
         }
     }
@@ -3708,21 +2527,6 @@ mod tests {
     }
 
     #[test]
-    fn a_like_or_a_range_leaf_may_evaluate_unbounded() {
-        assert!(plan(col("title").like(lit("rust%"))).may_evaluate_unbounded());
-        assert!(range("qty", 0, u64::MAX).may_evaluate_unbounded());
-        assert!(
-            CandidatePlan::And(vec![
-                plan(col("title").eq(lit("alpha"))),
-                range("qty", 0, u64::MAX),
-            ])
-            .may_evaluate_unbounded()
-        );
-        assert!(!plan(col("title").eq(lit("alpha"))).may_evaluate_unbounded());
-        assert!(!CandidatePlan::Unbounded.may_evaluate_unbounded());
-    }
-
-    #[test]
     fn has_like_finds_a_dictionary_leaf_anywhere_in_the_tree() {
         assert!(plan(col("title").like(lit("rust%"))).has_like());
         assert!(
@@ -3769,7 +2573,6 @@ mod tests {
             &HashSet::new(),
             &RangeColumns::new(),
             &standard_resolver,
-            &|_| None,
         );
         assert_eq!(p, CandidatePlan::Unbounded);
     }
@@ -3781,7 +2584,6 @@ mod tests {
         let filters = [col("title").eq(lit("Running"))];
         let terms = |tokens: &[&str]| CandidatePlan::TermsAll {
             column: "title".to_owned(),
-            field: None,
             tokens: tokens.iter().map(|t| t.to_string()).collect(),
         };
         assert_eq!(
@@ -3789,8 +2591,7 @@ mod tests {
                 &filters,
                 &fts_cols(),
                 &RangeColumns::new(),
-                &standard_resolver,
-                &|_| None,
+                &standard_resolver
             ),
             terms(&["running"])
         );
@@ -3799,8 +2600,7 @@ mod tests {
                 &filters,
                 &fts_cols(),
                 &RangeColumns::new(),
-                &stemming_resolver,
-                &|_| None,
+                &stemming_resolver
             ),
             terms(&["run"])
         );
@@ -3815,7 +2615,6 @@ mod tests {
         Some(ExactContains {
             column: "title".into(),
             needle: text.into(),
-            kind: LeafKind::Contains,
         })
     }
 
@@ -3905,7 +2704,6 @@ mod tests {
         ExactFilter::Contains(ExactContains {
             column: column.into(),
             needle: needle.into(),
-            kind: LeafKind::Contains,
         })
     }
 
@@ -3959,773 +2757,18 @@ mod tests {
         let (a, b) = (leaf("title", "a"), leaf("title", "b"));
         // AND: proven in both; admitted in both, less the proven.
         assert_eq!(
-            ExactFilter::And(vec![a.clone(), b.clone()])
-                .rows(&leaf_rows, &|_| ContainsRows::default()),
-            Some(rows(&[2], &[1]))
+            ExactFilter::And(vec![a.clone(), b.clone()]).rows(&leaf_rows),
+            rows(&[2], &[1])
         );
         // OR: proven in either; admitted in either, less the proven.
         assert_eq!(
-            ExactFilter::Or(vec![a.clone(), b.clone()])
-                .rows(&leaf_rows, &|_| ContainsRows::default()),
-            Some(rows(&[1, 2, 4], &[3, 5]))
+            ExactFilter::Or(vec![a.clone(), b.clone()]).rows(&leaf_rows),
+            rows(&[1, 2, 4], &[3, 5])
         );
         // Nested: (a AND b) OR a.
         assert_eq!(
-            ExactFilter::Or(vec![ExactFilter::And(vec![a.clone(), b]), a])
-                .rows(&leaf_rows, &|_| ContainsRows::default()),
-            Some(rows(&[1, 2], &[3]))
+            ExactFilter::Or(vec![ExactFilter::And(vec![a.clone(), b]), a]).rows(&leaf_rows),
+            rows(&[1, 2], &[3])
         );
-    }
-
-    #[test]
-    fn a_negated_conjunct_takes_out_what_it_proves_and_doubts_what_it_doubts() {
-        let rows = |proven: &[u32], doubtful: &[u32]| ContainsRows {
-            proven: proven.iter().copied().collect(),
-            doubtful: doubtful.iter().copied().collect(),
-        };
-        // a: proves 1 2 3, doubts 4 5; b: proves 2, doubts 3 4.
-        let leaf_rows = |leaf: &ExactContains| match leaf.needle.as_str() {
-            "a" => rows(&[1, 2, 3], &[4, 5]),
-            "b" => rows(&[2], &[3, 4]),
-            other => panic!("no leaf {other}"),
-        };
-        let (a, b) = (leaf("title", "a"), leaf("title", "b"));
-        // a AND NOT b: proven where a is and b cannot be (1); admitted where a
-        // may be and b is not proven (1 3 4 5), so 3 4 5 are doubtful.
-        assert_eq!(
-            ExactFilter::And(vec![a, ExactFilter::Not(Box::new(b))])
-                .rows(&leaf_rows, &|_| ContainsRows::default()),
-            Some(rows(&[1], &[3, 4, 5]))
-        );
-        // A negation outside an `AND` has no rows of its own.
-        let lone = ExactFilter::Not(Box::new(leaf("title", "a")));
-        assert_eq!(lone.rows(&leaf_rows, &|_| ContainsRows::default()), None);
-        assert_eq!(
-            ExactFilter::Or(vec![leaf("title", "b"), lone])
-                .rows(&leaf_rows, &|_| ContainsRows::default()),
-            None
-        );
-    }
-
-    #[test]
-    fn a_negation_is_covered_only_by_a_positive_conjunct_on_its_one_column() {
-        let (a, b, c) = (leaf("title", "a"), leaf("title", "b"), leaf("body", "c"));
-        let not = |tree: &ExactFilter| ExactFilter::Not(Box::new(tree.clone()));
-        let either = ExactFilter::Or(vec![a.clone(), c.clone()]);
-        assert!(negation_covered(&b, &[&a]), "same column");
-        assert!(!negation_covered(&b, &[&c]), "another column");
-        assert!(
-            !negation_covered(&b, &[&either]),
-            "a partner reaching two columns"
-        );
-        assert!(
-            !negation_covered(&ExactFilter::Or(vec![b.clone(), c.clone()]), &[&a]),
-            "a negated tree on two columns"
-        );
-        assert!(
-            !negation_covered(&b, &[&not(&a)]),
-            "another negation is no partner"
-        );
-        assert!(!negation_covered(&b, &[]), "no partner");
-    }
-
-    /// The range-indexed column in [`titled_superfile`].
-    const HITS: &str = "hits";
-
-    /// Four titles with a range-indexed `hits` column, and the table id of
-    /// `hits` that a range plan names:
-    ///
-    /// | row | title                   | hits |
-    /// |-----|-------------------------|------|
-    /// | 0   | rust async runtime      | 5    |
-    /// | 1   | python data pipeline    | 50   |
-    /// | 2   | rust embedded system    | 7    |
-    /// | 3   | javascript web frontend | 70   |
-    fn titled_superfile() -> (Bytes, FieldId) {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("doc_id", DataType::Decimal128(38, 0), false),
-            Field::new("title", DataType::LargeUtf8, false),
-            Field::new(HITS, DataType::Int32, false),
-        ]));
-        let opts = BuilderOptions::new(
-            Arc::clone(&schema),
-            "doc_id",
-            vec![FtsConfig::new("title")],
-            vec![],
-        )
-        .with_range_columns(vec![HITS.into()]);
-        let hits = opts.field_id_of_column(HITS).expect("hits field id");
-        let mut builder = SuperfileBuilder::new(opts).expect("builder");
-        let titles = LargeStringArray::from(vec![
-            "rust async runtime",
-            "python data pipeline",
-            "rust embedded system",
-            "javascript web frontend",
-        ]);
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(decimal128_ids([10, 11, 12, 13])),
-                Arc::new(titles),
-                Arc::new(Int32Array::from(vec![5, 50, 7, 70])),
-            ],
-        )
-        .expect("batch");
-        builder.add_batch(&batch, &[]).expect("add batch");
-        (Bytes::from(builder.finish().expect("finish")), hits)
-    }
-
-    /// [`titled_superfile`] with all its bytes in memory.
-    fn resident_reader() -> Arc<SuperfileReader> {
-        Arc::new(SuperfileReader::open(titled_superfile().0).expect("open"))
-    }
-
-    fn hits_between(field: FieldId, lo: i64, hi: i64) -> CandidatePlan {
-        CandidatePlan::Range {
-            field,
-            data_type: DataType::Int32,
-            lo: signed_key(lo),
-            hi: signed_key(hi),
-        }
-    }
-
-    fn one_thread_pool() -> ThreadPool {
-        ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .expect("pool")
-    }
-
-    fn row_list(rows: Option<RoaringBitmap>) -> Option<Vec<u32>> {
-        rows.map(|r| r.iter().collect())
-    }
-
-    #[tokio::test]
-    async fn resident_plans_finish_in_one_poll_on_a_pool_thread() {
-        // Both resident shapes of one superfile: all its bytes in memory, and
-        // the disk cache's local copy (opened lazily over a source, then
-        // given its bytes), and each plan shape the provider sends to the pool.
-        // - Polled once on a pool thread, every match finishes.
-        // - Each gives the rows the async match gives.
-        // This test pins that a resident match never has to rerun after its
-        // pool hop, which would do its work twice.
-        let (bytes, hits) = titled_superfile();
-        let in_memory = SuperfileReader::open(bytes.clone()).expect("open");
-        let source: Arc<dyn LazyByteSource> = Arc::new(BytesLazyByteSource::new(bytes.clone()));
-        let mut disk_copy = SuperfileReader::open_lazy(source).await.expect("lazy open");
-        disk_copy
-            .install_resident_parquet(bytes, (0, 0))
-            .expect("install the local copy");
-        let pool = one_thread_pool();
-        let any = |terms: &[&str]| CandidatePlan::TermsAny {
-            column: "title".into(),
-            field: None,
-            terms: terms.iter().map(|t| t.to_string()).collect(),
-        };
-        let cases = [
-            ("one word", terms_all(&["rust"]), Some(vec![0, 2])),
-            (
-                "either of two words",
-                any(&["python", "web"]),
-                Some(vec![1, 3]),
-            ),
-            ("any of no words", any(&[]), Some(vec![])),
-            ("a range", hits_between(hits, 0, 10), Some(vec![0, 2])),
-            (
-                "a word and a range",
-                CandidatePlan::And(vec![terms_all(&["rust"]), hits_between(hits, 0, 6)]),
-                Some(vec![0]),
-            ),
-            (
-                "two words no row holds",
-                CandidatePlan::And(vec![terms_all(&["python"]), terms_all(&["rust"])]),
-                Some(vec![]),
-            ),
-            (
-                "one title or another",
-                CandidatePlan::Or(vec![terms_all(&["rust"]), terms_all(&["python"])]),
-                Some(vec![0, 1, 2]),
-            ),
-            (
-                "a word or anything",
-                CandidatePlan::Or(vec![terms_all(&["rust"]), CandidatePlan::Unbounded]),
-                None,
-            ),
-        ];
-        for (shape, reader) in [("in memory", &in_memory), ("disk copy", &disk_copy)] {
-            // Fresh memos per shape, so the second one reads its own indexes.
-            let memos = TermMemos::new();
-            for (what, plan, want) in &cases {
-                let (rows, _) = pool
-                    .install(|| {
-                        plan.evaluate(reader, None, &memos, &QueryDict::default())
-                            .now_or_never()
-                    })
-                    .unwrap_or_else(|| panic!("{shape}, {what}: the match waited on the pool"))
-                    .expect(what);
-                let (async_rows, _) = plan
-                    .evaluate(reader, Some(&pool), &memos, &QueryDict::default())
-                    .await
-                    .expect(what);
-                assert_eq!(row_list(rows.clone()), *want, "{shape}, {what}");
-                assert_eq!(
-                    rows, async_rows,
-                    "{shape}, {what}: differs from the async match"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_resident_superfile_is_matched_on_the_pool() {
-        // A resident superfile, and a pool whose only thread is busy.
-        // - The first poll queues the match on the pool and does not finish.
-        // - Once the pool is free, it finishes with rows 0 and 2.
-        // This test pins that planning hands a resident superfile's match to
-        // the pool instead of running it on its own task.
-        let (pool, release) = held_pool();
-        let slots = Semaphore::new(1);
-        let mut matched = Box::pin(Arc::new(terms_all(&["rust"])).evaluate_on_pool(
-            resident_reader(),
-            Uuid::nil(),
-            &pool,
-            &slots,
-            TermMemos::new(),
-            Arc::default(),
-        ));
-        assert!(
-            (&mut matched).now_or_never().is_none(),
-            "the match waits for the pool"
-        );
-        drop(release);
-        let (rows, _) = timeout(MUST_FINISH, matched)
-            .await
-            .expect("finishes once the pool is free")
-            .expect("match");
-        assert_eq!(row_list(rows), Some(vec![0, 2]));
-    }
-
-    #[tokio::test]
-    async fn a_deep_plan_is_matched_off_the_pool() {
-        // A resident superfile, a busy pool, and a plan nesting `AND` and `OR`
-        // one level deeper than the pool takes.
-        // - The match finishes anyway, with rows 0 and 2.
-        // This test pins that a deep plan stays on the planning task, whose
-        // stack holds it; on a pool thread it overflows and aborts.
-        let mut deep = terms_all(&["rust"]);
-        for level in 1..=MAX_POOL_PLAN_DEPTH {
-            let other = terms_all(&["rust"]);
-            deep = if level % 2 == 0 {
-                CandidatePlan::And(vec![deep, other])
-            } else {
-                CandidatePlan::Or(vec![deep, other])
-            };
-        }
-        assert_eq!(deep.depth(), MAX_POOL_PLAN_DEPTH + 1);
-        let (pool, _release) = held_pool();
-        let slots = Semaphore::new(1);
-        let matched = Arc::new(deep).evaluate_on_pool(
-            resident_reader(),
-            Uuid::nil(),
-            &pool,
-            &slots,
-            TermMemos::new(),
-            Arc::default(),
-        );
-        let (rows, _) = timeout(MUST_FINISH, matched)
-            .await
-            .expect("finishes without the busy pool")
-            .expect("match");
-        assert_eq!(row_list(rows), Some(vec![0, 2]));
-    }
-
-    #[tokio::test]
-    async fn a_lazy_superfile_is_matched_off_the_pool() {
-        // The same superfile opened lazily, a busy pool, and no free slot.
-        // - The match finishes anyway, with rows 0 and 2.
-        // This test pins that a lazy superfile keeps the async path and takes
-        // no slot, so a match waiting on a download holds neither a pool
-        // thread nor a slot.
-        let source: Arc<dyn LazyByteSource> =
-            Arc::new(BytesLazyByteSource::new(titled_superfile().0));
-        let reader = Arc::new(SuperfileReader::open_lazy(source).await.expect("lazy open"));
-        let (pool, _release) = held_pool();
-        let no_slots = Semaphore::new(0);
-        let matched = Arc::new(terms_all(&["rust"])).evaluate_on_pool(
-            reader,
-            Uuid::nil(),
-            &pool,
-            &no_slots,
-            TermMemos::new(),
-            Arc::default(),
-        );
-        let (rows, _) = timeout(MUST_FINISH, matched)
-            .await
-            .expect("finishes while the pool is busy")
-            .expect("match");
-        assert_eq!(row_list(rows), Some(vec![0, 2]));
-    }
-
-    #[tokio::test]
-    async fn a_like_plan_is_matched_off_the_pool() {
-        // A resident superfile, a `LIKE` plan not yet bound to its words, a
-        // free pool, and no free slot.
-        // - The match finishes, with rows 0 and 2.
-        // This test pins that a plan whose dictionary walk hops to a pool on
-        // its own never takes the pool path, where that walk would be left
-        // running on the global pool.
-        let like = Arc::new(plan(col("title").like(lit("rust%"))));
-        let pool = one_thread_pool();
-        let no_slots = Semaphore::new(0);
-        let matched = like.evaluate_on_pool(
-            resident_reader(),
-            Uuid::nil(),
-            &pool,
-            &no_slots,
-            TermMemos::new(),
-            Arc::default(),
-        );
-        let (rows, _) = timeout(MUST_FINISH, matched)
-            .await
-            .expect("finishes without a slot")
-            .expect("match");
-        assert_eq!(row_list(rows), Some(vec![0, 2]));
-    }
-
-    /// A source whose every read waits one turn first, as a shared cell
-    /// another query is filling does, and notes how many `slots` were free
-    /// when it was asked.
-    struct SlotWatchingSource {
-        bytes: BytesLazyByteSource,
-        slots: Arc<Semaphore>,
-        free_at_read: Mutex<Vec<usize>>,
-    }
-
-    #[async_trait]
-    impl LazyByteSource for SlotWatchingSource {
-        fn size(&self) -> u64 {
-            self.bytes.size()
-        }
-
-        async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
-            self.free_at_read
-                .lock()
-                .expect("free_at_read lock")
-                .push(self.slots.available_permits());
-            yield_now().await;
-            self.bytes.range(start, len).await
-        }
-    }
-
-    #[tokio::test]
-    async fn a_match_that_waits_on_the_pool_reruns_here_without_its_slot() {
-        // A resident superfile whose index reads wait one turn, and one slot.
-        // - On the pool the match reads while holding the slot, and gives up.
-        // - It reruns here with the slot free, and finds rows 0 and 2.
-        // This test pins the fallback: a match the pool cannot finish in one
-        // poll still answers, and does not hold a slot while it reruns.
-        let bytes = titled_superfile().0;
-        let slots = Arc::new(Semaphore::new(1));
-        let source = Arc::new(SlotWatchingSource {
-            bytes: BytesLazyByteSource::new(bytes.clone()),
-            slots: Arc::clone(&slots),
-            free_at_read: Mutex::new(Vec::new()),
-        });
-        let as_source: Arc<dyn LazyByteSource> = Arc::clone(&source) as Arc<dyn LazyByteSource>;
-        let mut reader = SuperfileReader::open_lazy_with(as_source, OpenOptions::default())
-            .await
-            .expect("lazy open");
-        reader
-            .install_resident_parquet(bytes, (0, 0))
-            .expect("promote");
-        source
-            .free_at_read
-            .lock()
-            .expect("free_at_read lock")
-            .clear();
-
-        let pool = one_thread_pool();
-        let (rows, _) = timeout(
-            MUST_FINISH,
-            Arc::new(terms_all(&["rust"])).evaluate_on_pool(
-                Arc::new(reader),
-                Uuid::nil(),
-                &pool,
-                &slots,
-                TermMemos::new(),
-                Arc::default(),
-            ),
-        )
-        .await
-        .expect("finishes")
-        .expect("match");
-        assert_eq!(row_list(rows), Some(vec![0, 2]));
-        let free_at_read = source.free_at_read.lock().expect("free_at_read lock");
-        assert_eq!(
-            free_at_read.first(),
-            Some(&0),
-            "the first read is on the pool, holding the slot"
-        );
-        assert_eq!(
-            free_at_read.last(),
-            Some(&1),
-            "the rerun reads with the slot free"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_match_holds_its_slot_only_while_on_the_pool() {
-        // A resident superfile and one slot.
-        // - Queued on a busy pool, the match holds the slot.
-        // - Dropped, as a cancelled query drops it, it gives the slot back.
-        // - Run to the end on a free pool, it gives the slot back too.
-        // This test pins the bound on how many matches one query puts on the
-        // pool.
-        let reader = resident_reader();
-        let rust = Arc::new(terms_all(&["rust"]));
-        let slots = Semaphore::new(1);
-        let (busy, _release) = held_pool();
-        let mut queued = Box::pin(Arc::clone(&rust).evaluate_on_pool(
-            Arc::clone(&reader),
-            Uuid::nil(),
-            &busy,
-            &slots,
-            TermMemos::new(),
-            Arc::default(),
-        ));
-        assert!((&mut queued).now_or_never().is_none());
-        assert_eq!(slots.available_permits(), 0, "the queued match holds it");
-        drop(queued);
-        assert_eq!(
-            slots.available_permits(),
-            1,
-            "a dropped match gives it back"
-        );
-
-        let free = one_thread_pool();
-        timeout(
-            MUST_FINISH,
-            rust.evaluate_on_pool(
-                reader,
-                Uuid::nil(),
-                &free,
-                &slots,
-                TermMemos::new(),
-                Arc::default(),
-            ),
-        )
-        .await
-        .expect("finishes on a free pool")
-        .expect("match");
-        assert_eq!(
-            slots.available_permits(),
-            1,
-            "a finished match gives it back"
-        );
-    }
-
-    /// A gate the index always passes.
-    const OPEN_GATE: SelectionGate = SelectionGate {
-        index: u64::MAX,
-        density_cap: u64::MAX,
-    };
-
-    /// Each superfile's rows, or `None` if it was handed back.
-    fn resolved_rows(resolved: Vec<Option<Resolved>>) -> Vec<Option<Option<Vec<u32>>>> {
-        resolved
-            .into_iter()
-            .map(|r| r.map(|r| row_list(r.rows)))
-            .collect()
-    }
-
-    fn pool_files(reader: &Arc<SuperfileReader>, n: usize, gate: SelectionGate) -> Vec<PoolFile> {
-        (0..n)
-            .map(|i| PoolFile {
-                reader: Arc::clone(reader),
-                superfile: Uuid::from_u128(i as u128),
-                gate,
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn resident_superfiles_resolve_on_the_pool_in_order() {
-        // 2 * MAX_FILES_PER_POOL_JOB + 1 superfiles (three jobs), a one-thread pool, one slot.
-        // - Open gate: rows 0 and 2.
-        // - Failed gate: `None`, scan it.
-        // - Lazy reader: handed back.
-        // This test pins the order across jobs, and the gate and the hand-back on the pool.
-        let n = 2 * MAX_FILES_PER_POOL_JOB + 1;
-        let (closed, lazy) = (MAX_FILES_PER_POOL_JOB, n - 1);
-        let mut files = pool_files(&resident_reader(), n, OPEN_GATE);
-        files[closed].gate = SelectionGate {
-            index: 1,
-            density_cap: u64::MAX,
-        };
-        let source: Arc<dyn LazyByteSource> =
-            Arc::new(BytesLazyByteSource::new(titled_superfile().0));
-        files[lazy].reader = Arc::new(SuperfileReader::open_lazy(source).await.expect("lazy open"));
-
-        let pool = one_thread_pool();
-        let slots = Semaphore::new(1);
-        let resolved = timeout(
-            MUST_FINISH,
-            Arc::new(terms_all(&["rust"])).resolve_resident_on_pool(
-                files,
-                Arc::new(PlanLocations::new()),
-                &pool,
-                &slots,
-            ),
-        )
-        .await
-        .expect("finishes")
-        .expect("resolve");
-
-        let mut want = vec![Some(Some(vec![0, 2])); n];
-        want[closed] = Some(None);
-        want[lazy] = None;
-        assert_eq!(resolved_rows(resolved), want);
-        assert_eq!(slots.available_permits(), 1, "every job gave its slot back");
-    }
-
-    #[tokio::test]
-    async fn resident_superfiles_resolve_on_the_pool_not_here() {
-        // Resident superfiles, a pool whose only thread is busy, one slot.
-        // - First poll: the job is queued and holds the slot, nothing finishes.
-        // - Pool freed: every superfile gives rows 0 and 2.
-        // This test pins that the work runs on the pool, not on the planning task.
-        let (pool, release) = held_pool();
-        let slots = Semaphore::new(1);
-        let mut resolving = Box::pin(Arc::new(terms_all(&["rust"])).resolve_resident_on_pool(
-            pool_files(&resident_reader(), 3, OPEN_GATE),
-            Arc::new(PlanLocations::new()),
-            &pool,
-            &slots,
-        ));
-        assert!(
-            (&mut resolving).now_or_never().is_none(),
-            "the step waits for the pool"
-        );
-        assert_eq!(slots.available_permits(), 0, "the queued job holds it");
-        drop(release);
-        let resolved = timeout(MUST_FINISH, resolving)
-            .await
-            .expect("finishes once the pool is free")
-            .expect("resolve");
-        assert_eq!(resolved_rows(resolved), vec![Some(Some(vec![0, 2])); 3]);
-    }
-
-    #[tokio::test]
-    async fn like_and_deep_plans_are_handed_back() {
-        // A busy pool, no free slot, and two plans the pool never takes: a `LIKE` and one too deep.
-        // - Both return at once, every superfile handed back.
-        // This test pins that neither waits on the pool.
-        let mut deep = terms_all(&["rust"]);
-        for _ in 0..MAX_POOL_PLAN_DEPTH {
-            deep = CandidatePlan::And(vec![deep, terms_all(&["rust"])]);
-        }
-        let like = plan(col("title").like(lit("rust%")));
-        let (pool, _release) = held_pool();
-        let no_slots = Semaphore::new(0);
-        for (what, plan) in [("like", like), ("deep", deep)] {
-            let resolved = Arc::new(plan)
-                .resolve_resident_on_pool(
-                    pool_files(&resident_reader(), 2, OPEN_GATE),
-                    Arc::new(PlanLocations::new()),
-                    &pool,
-                    &no_slots,
-                )
-                .now_or_never()
-                .unwrap_or_else(|| panic!("{what}: waited on the pool"))
-                .expect(what);
-            assert_eq!(resolved_rows(resolved), vec![None, None], "{what}");
-        }
-    }
-
-    #[tokio::test]
-    async fn the_pool_and_the_planning_task_resolve_alike() {
-        // One resident superfile and each plan shape: a word, a range, both, either, failed gates.
-        // - The pool and the planning task give the same rows.
-        // This test pins that moving the work to the pool doesn't change the answer.
-        let hits = titled_superfile().1;
-        let closed = SelectionGate {
-            index: 0,
-            density_cap: u64::MAX,
-        };
-        // "rust" matches 2 rows, so a cap of 2 sends the superfile to a scan.
-        let at_cap = SelectionGate {
-            index: u64::MAX,
-            density_cap: 2,
-        };
-        let cases = [
-            ("a word", terms_all(&["rust"]), OPEN_GATE, Some(vec![0, 2])),
-            (
-                "a range",
-                hits_between(hits, 0, 10),
-                OPEN_GATE,
-                Some(vec![0, 2]),
-            ),
-            (
-                "a word and a range",
-                CandidatePlan::And(vec![terms_all(&["rust"]), hits_between(hits, 6, 10)]),
-                OPEN_GATE,
-                Some(vec![2]),
-            ),
-            (
-                "one word or another",
-                CandidatePlan::Or(vec![terms_all(&["rust"]), terms_all(&["python"])]),
-                OPEN_GATE,
-                Some(vec![0, 1, 2]),
-            ),
-            ("a failed gate", terms_all(&["rust"]), closed, None),
-            (
-                "an estimate at the density cap",
-                terms_all(&["rust"]),
-                at_cap,
-                None,
-            ),
-        ];
-        let reader = resident_reader();
-        let pool = one_thread_pool();
-        let slots = Semaphore::new(1);
-        let locations = Arc::new(PlanLocations::new());
-        for (what, plan, gate, want) in cases {
-            let plan = Arc::new(plan);
-            // Two superfiles: the fewest a one-thread pool takes.
-            let on_pool = Arc::clone(&plan)
-                .resolve_resident_on_pool(
-                    pool_files(&reader, MIN_FILES_PER_POOL_JOB, gate),
-                    Arc::clone(&locations),
-                    &pool,
-                    &slots,
-                )
-                .await
-                .expect(what);
-            let here = plan
-                .resolve(
-                    Arc::clone(&reader),
-                    Uuid::nil(),
-                    &locations,
-                    gate,
-                    Some((&pool, &slots)),
-                    Arc::default(),
-                )
-                .await
-                .expect(what);
-            assert_eq!(
-                resolved_rows(on_pool),
-                vec![Some(want.clone()); MIN_FILES_PER_POOL_JOB],
-                "{what}"
-            );
-            assert_eq!(row_list(here.rows), want, "{what}");
-        }
-    }
-
-    #[tokio::test]
-    async fn lazy_superfiles_never_queue_a_job() {
-        // A busy one-thread pool and no free slot.
-        // - Only lazy superfiles: all handed back at once.
-        // - The same plus one resident superfile: one per job is too few, all handed back at once.
-        // This test pins that lazy files are left out before any job is sized or queued.
-        let source: Arc<dyn LazyByteSource> =
-            Arc::new(BytesLazyByteSource::new(titled_superfile().0));
-        let lazy = Arc::new(SuperfileReader::open_lazy(source).await.expect("lazy open"));
-        let (pool, _release) = held_pool();
-        let no_slots = Semaphore::new(0);
-        let plan = Arc::new(terms_all(&["rust"]));
-        let lazy_files = || pool_files(&lazy, 2 * MIN_FILES_PER_POOL_JOB, OPEN_GATE);
-        let mut mixed = lazy_files();
-        mixed.extend(pool_files(&resident_reader(), 1, OPEN_GATE));
-        for (what, files) in [("lazy", lazy_files()), ("lazy and one resident", mixed)] {
-            let n = files.len();
-            let resolved = Arc::clone(&plan)
-                .resolve_resident_on_pool(files, Arc::new(PlanLocations::new()), &pool, &no_slots)
-                .now_or_never()
-                .unwrap_or_else(|| panic!("{what}: waited on the pool"))
-                .expect(what);
-            assert_eq!(resolved_rows(resolved), vec![None; n], "{what}");
-        }
-    }
-
-    #[tokio::test]
-    async fn too_few_superfiles_stay_on_the_planning_task() {
-        // A pool of `THREADS` threads.
-        // - `THREADS` superfiles, one per job: all handed back, nothing runs on the pool.
-        // - One more, two per job: all resolve on the pool.
-        // This test pins the cut-off.
-        const THREADS: usize = 4;
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(THREADS)
-            .build()
-            .expect("pool");
-        let plan = Arc::new(terms_all(&["rust"]));
-        let reader = resident_reader();
-
-        let no_slots = Semaphore::new(0);
-        let few = Arc::clone(&plan)
-            .resolve_resident_on_pool(
-                pool_files(&reader, THREADS, OPEN_GATE),
-                Arc::new(PlanLocations::new()),
-                &pool,
-                &no_slots,
-            )
-            .now_or_never()
-            .expect("handed back without waiting")
-            .expect("resolve");
-        assert_eq!(resolved_rows(few), vec![None; THREADS]);
-
-        let slots = Semaphore::new(THREADS);
-        let enough = timeout(
-            MUST_FINISH,
-            plan.resolve_resident_on_pool(
-                pool_files(&reader, THREADS + 1, OPEN_GATE),
-                Arc::new(PlanLocations::new()),
-                &pool,
-                &slots,
-            ),
-        )
-        .await
-        .expect("finishes")
-        .expect("resolve");
-        assert_eq!(
-            resolved_rows(enough),
-            vec![Some(Some(vec![0, 2])); THREADS + 1]
-        );
-    }
-
-    #[test]
-    fn has_range_finds_a_range_leaf_at_any_depth() {
-        // Plans with and without a range leaf, nested under `And` and `Or`.
-        // - Only the plans holding a range leaf say so.
-        // This test pins the check that keeps a range leaf out of blob ids.
-        let terms = || CandidatePlan::TermsAll {
-            column: "title".to_owned(),
-            field: None,
-            tokens: vec!["red".to_owned()],
-        };
-        let range = || CandidatePlan::Range {
-            field: FieldId(1),
-            data_type: DataType::Int32,
-            lo: 1,
-            hi: 5,
-        };
-        let cases = [
-            (range(), true),
-            (CandidatePlan::And(vec![terms(), range()]), true),
-            (
-                CandidatePlan::Or(vec![terms(), CandidatePlan::And(vec![range()])]),
-                true,
-            ),
-            (terms(), false),
-            (CandidatePlan::And(vec![terms(), terms()]), false),
-            (
-                CandidatePlan::Or(vec![terms(), CandidatePlan::Unbounded]),
-                false,
-            ),
-            (CandidatePlan::Unbounded, false),
-        ];
-        for (plan, want) in cases {
-            assert_eq!(plan.has_range(), want, "{plan:?}");
-        }
     }
 }

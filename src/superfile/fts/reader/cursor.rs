@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
 };
@@ -21,7 +21,6 @@ use wide::i32x8;
 use super::{
     bounds::BoundDecoder,
     core::{TermIdf, read_u32_le, read_u64_le, short_body_malformed},
-    count_work,
     metadata::ColumnMeta,
 };
 #[cfg(target_arch = "x86_64")]
@@ -42,7 +41,6 @@ use crate::superfile::{
         },
         short::decode_short,
     },
-    load_watch::LoadWatch,
 };
 
 /// Parsed per-(column, term) metadata header from the postings
@@ -99,38 +97,6 @@ impl TermMeta {
         metadata_offset: usize,
         positional: bool,
     ) -> Result<Self, FtsError> {
-        let (mut meta, postings_length) = Self::parse_head(postings, metadata_offset, positional)?;
-        // The last block's end offset comes straight from
-        // `postings_length`; bound it now instead of slicing OOB later.
-        if metadata_offset + postings_length > postings.len() {
-            return Err(FtsError::Read(ReadError::Malformed(
-                "term postings length exceeds the fetched term range".into(),
-            )));
-        }
-        // The coarse block-max table: `ceil(num_blocks / span)` slots at
-        // the tail of the term region, so the blocks end where it begins.
-        let coarse_size =
-            meta.num_blocks.div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN) * coarse_slot::BYTES;
-        if coarse_size > postings_length {
-            return Err(FtsError::Read(ReadError::Malformed(
-                "coarse block-max table larger than the term region".into(),
-            )));
-        }
-        meta.coarse_start = metadata_offset + postings_length - coarse_size;
-        meta.has_coarse = true;
-        Ok(meta)
-    }
-
-    /// Parse + bounds-validate the header and its skip table alone, with
-    /// the term's byte length the header records: what a probe reads
-    /// before it fetches only the blocks it needs. The coarse table is
-    /// not read, so `has_coarse` is false and the blocks' ranges are
-    /// found by summing the skip table's block lengths.
-    pub(super) fn parse_head(
-        postings: &[u8],
-        metadata_offset: usize,
-        positional: bool,
-    ) -> Result<(Self, usize), FtsError> {
         let skip_entry_bytes = skip_entry::bytes(positional);
         // Positional columns carry the extended 32-byte header (the
         // term's positions offset + length after `num_blocks`); the
@@ -173,6 +139,14 @@ impl TermMeta {
             ),
             false => (0, 0),
         };
+
+        // The last block's end offset comes straight from
+        // `postings_length`; bound it now instead of slicing OOB later.
+        if metadata_offset + postings_length > postings.len() {
+            return Err(FtsError::Read(ReadError::Malformed(
+                "term postings length exceeds the fetched term range".into(),
+            )));
+        }
         let skip_start = metadata_offset + term_meta_size;
         let skip_end = skip_start + num_blocks * skip_entry_bytes;
         if skip_end > postings.len() {
@@ -180,38 +154,27 @@ impl TermMeta {
                 "skip table runs past postings region".into(),
             )));
         }
-        Ok((
-            Self {
-                df,
-                num_blocks,
-                skip_start,
-                positions_offset,
-                positions_length,
-                coarse_start: 0,
-                has_coarse: false,
-                short: false,
-                skip_entry_bytes,
-            },
-            postings_length,
-        ))
-    }
-
-    /// The block count a long term's header records, when `bytes` holds
-    /// the header.
-    pub(super) fn header_num_blocks(bytes: &[u8]) -> Option<usize> {
-        bytes
-            .get(term_meta::NUM_BLOCKS_OFF..term_meta::NUM_BLOCKS_OFF + U32_BYTES)
-            .map(|b| read_u32_le(b) as usize)
-    }
-
-    /// Bytes a long term's header and skip table take, for `num_blocks`
-    /// blocks on a column of `positional` layout.
-    pub(super) fn head_len(num_blocks: usize, positional: bool) -> usize {
-        let term_meta_size = match positional {
-            true => TERM_META_POSITIONAL_SIZE,
-            false => TERM_META_SIZE,
-        };
-        term_meta_size + num_blocks * skip_entry::bytes(positional)
+        // The coarse block-max table: `ceil(num_blocks / span)` slots at
+        // the tail of the term region, so the blocks end where it begins.
+        let coarse_size =
+            num_blocks.div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN) * coarse_slot::BYTES;
+        if coarse_size > postings_length {
+            return Err(FtsError::Read(ReadError::Malformed(
+                "coarse block-max table larger than the term region".into(),
+            )));
+        }
+        let coarse_start = metadata_offset + postings_length - coarse_size;
+        Ok(Self {
+            df,
+            num_blocks,
+            skip_start,
+            positions_offset,
+            positions_length,
+            coarse_start,
+            has_coarse: true,
+            short: false,
+            skip_entry_bytes,
+        })
     }
 
     /// The metadata a short-form term implies: it has no header to
@@ -290,7 +253,7 @@ impl TermMeta {
 
     /// Block `i`'s encoded byte length.
     #[inline]
-    pub(super) fn block_len(&self, postings: &[u8], i: usize) -> usize {
+    fn block_len(&self, postings: &[u8], i: usize) -> usize {
         let at = self.entry_off(i) + skip_entry::BLOCK_LEN_OFF;
         u16::from_le_bytes([postings[at], postings[at + 1]]) as usize
     }
@@ -344,16 +307,10 @@ impl TermMeta {
 /// bound scale its slots were decoded at; only terms of at least
 /// [`BLOCK_TABLE_CACHE_MIN_BLOCKS`] blocks are kept, up to
 /// [`BLOCK_TABLE_CACHE_MAX_BLOCKS`] in all.
-///
-/// A poisoned lock is read through: each change is one map insert, so a
-/// panic elsewhere while it was held leaves the map whole, and failing every
-/// later query on this reader would be worse.
 #[derive(Debug, Default)]
 pub(crate) struct BlockTableCache {
     tables: Mutex<HashMap<(u64, u32), (Arc<[BlockMeta]>, f32)>>,
     blocks: AtomicUsize,
-    /// Told when a table is cached: the reader's own watch.
-    loads: LoadWatch,
 }
 
 /// Shortest table worth caching: below it the build costs well under a
@@ -364,19 +321,6 @@ const BLOCK_TABLE_CACHE_MIN_BLOCKS: usize = 256;
 const BLOCK_TABLE_CACHE_MAX_BLOCKS: usize = 1 << 20;
 
 impl BlockTableCache {
-    /// An empty cache that reports each table it caches to `loads`.
-    pub(super) fn new(loads: LoadWatch) -> Self {
-        Self {
-            loads,
-            ..Self::default()
-        }
-    }
-
-    /// Heap bytes the cached block tables hold.
-    pub(super) fn held_bytes(&self) -> usize {
-        self.blocks.load(AtomicOrdering::Relaxed) * size_of::<BlockMeta>()
-    }
-
     /// Blocks held across all cached tables.
     #[cfg(test)]
     pub(super) fn cached_blocks(&self) -> usize {
@@ -386,7 +330,7 @@ impl BlockTableCache {
     fn get(&self, key: (u64, u32)) -> Option<(Arc<[BlockMeta]>, f32)> {
         self.tables
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("block table cache lock")
             .get(&key)
             .cloned()
     }
@@ -398,14 +342,10 @@ impl BlockTableCache {
         {
             return;
         }
-        {
-            let mut tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
-            if tables.insert(key, (Arc::clone(table), term_max)).is_some() {
-                return;
-            }
+        let mut tables = self.tables.lock().expect("block table cache lock");
+        if tables.insert(key, (Arc::clone(table), term_max)).is_none() {
             self.blocks.fetch_add(n, AtomicOrdering::Relaxed);
         }
-        self.loads.loaded();
     }
 }
 
@@ -1061,7 +1001,6 @@ impl TermCursor {
     #[inline(never)]
     pub(super) fn decode_current_block(&mut self) {
         debug_assert!(!self.predecoded, "a pre-decoded cursor has no block bytes");
-        count_work!(CursorBlockDecodes, 1);
         self.lazy_bit = NOT_LAZY;
         let block = self.blocks[self.current_block];
         // Borrow in place rather than clone an owned `Bytes` (disjoint from the
@@ -1108,8 +1047,7 @@ impl TermCursor {
     /// ascending on the AND-count leapfrog) and, on a **bitset block**,
     /// answers with a single bit-test — no decode. A PACKED block is
     /// decoded once (cached via `decoded_block`) and binary-searched. Used
-    /// by the count leapfrog and to leave out a term's docs from a split
-    /// query's single-term part; it moves `current_block`, so a cursor
+    /// only by the count leapfrog; it moves `current_block`, so a cursor
     /// probed with `contains` must not also be iterated.
     pub(super) fn contains(&mut self, doc: u32) -> bool {
         if !self.advance_current_block_to(doc) {
@@ -1193,18 +1131,14 @@ impl TermCursor {
         }
         while r < n {
             let doc = docs[r];
-            #[cfg(any(test, feature = "work-counts"))]
-            let (from_block, kept_before) = (self.current_block, w);
             if !self.advance_current_block_to(doc) {
                 break;
             }
-            count_work!(RetainSkipSteps, self.current_block - from_block);
             let b = self.current_block as u32;
             let block = self.blocks[self.current_block];
             let block_last = block.last_doc_id;
             let hdr = self.current_header();
             if is_dense_encoding(hdr.encoding) {
-                count_work!(RetainBlocksDense, 1);
                 let raw = &self.bytes[block.block_byte_offset..block.block_byte_end];
                 while r < n && docs[r] <= block_last {
                     let d = docs[r];
@@ -1218,7 +1152,6 @@ impl TermCursor {
                 }
             } else {
                 if self.decoded_block != self.current_block {
-                    count_work!(RetainBlocksDecoded, 1);
                     self.decode_current_block();
                 }
                 let ids = &self.block_doc_ids[..self.block_n];
@@ -1258,7 +1191,6 @@ impl TermCursor {
                 }
                 self.pos = p.min(ids.len().saturating_sub(1));
             }
-            count_work!(RetainBlocksNoSurvivor, w == kept_before);
         }
         docs.truncate(w);
     }
@@ -2105,8 +2037,6 @@ impl TermCursor {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-
     use bytes::Bytes;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rand_distr::{Distribution, LogNormal};
@@ -2121,34 +2051,6 @@ mod tests {
             reader::{FtsReader, QueryIdf},
         },
     };
-
-    #[test]
-    fn a_poisoned_block_table_cache_still_serves() {
-        // A cache whose lock a panicking thread held, then a table put in
-        // and read back.
-        // - The table goes in and comes back out.
-        // This test pins that one panic does not fail every later query on
-        // the reader that owns the cache.
-        let cache = BlockTableCache::default();
-        let poisoner = thread::scope(|s| {
-            s.spawn(|| {
-                let _held = cache.tables.lock();
-                panic!("poison the lock");
-            })
-            .join()
-        });
-        assert!(poisoner.is_err() && cache.tables.is_poisoned());
-        let block = BlockMeta {
-            last_doc_id: 0,
-            block_byte_offset: 0,
-            block_byte_end: 0,
-            block_max_bm25: 1.0,
-        };
-        let table: Arc<[BlockMeta]> = vec![block; BLOCK_TABLE_CACHE_MIN_BLOCKS].into();
-        cache.put((0, 1), &table, 1.0);
-        let (got, _) = cache.get((0, 1)).expect("the table was cached");
-        assert!(Arc::ptr_eq(&got, &table));
-    }
 
     #[test]
     fn seek_sorted_lands_where_a_partition_point_does() {

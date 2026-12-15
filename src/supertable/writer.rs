@@ -13,9 +13,9 @@
 //!
 //! Acquired via [`Supertable::writer`](crate::supertable::Supertable::writer);
 //! at most one exclusive writer is outstanding per supertable at a time,
-//! while appends share the slot and build in parallel beside at most one
-//! update or delete (enforced by the inner state's `writer_slot`, with
-//! release on `Drop`). Holds an in-memory buffer of
+//! while same-schema appends share the slot and build in parallel
+//! (enforced by the inner state's `writer_slot`, with release on
+//! `Drop`). Holds an in-memory buffer of
 //! `(scalar_batch, vectors_per_column)` payloads that
 //! [`SupertableWriter::commit`] partitions across the writer
 //! pool's rayon workers — each worker constructs its own
@@ -67,11 +67,12 @@ use std::{
     mem,
     num::NonZeroUsize,
     ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     str::from_utf8,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver as StdReceiver, sync_channel as std_sync_channel},
     },
     thread::available_parallelism,
@@ -97,7 +98,6 @@ use object_store::{MultipartUpload, PutPayload, UploadPart};
 #[cfg(test)]
 use piece_fault::injected_piece_failure;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
@@ -108,16 +108,14 @@ use tokio::{
         Notify, Semaphore,
         mpsc::{Receiver, Sender, channel},
     },
-    task::{JoinHandle, spawn_blocking},
+    task::JoinHandle,
     time::sleep,
 };
 use tracing::{Instrument, Span, debug, error, info, warn};
 use uuid::Uuid;
 
 #[cfg(not(test))]
-use crate::supertable::gc::{DEFAULT_SUPERFILE_RECLAIM_GRACE, superseded::reclaim_after};
-#[cfg(test)]
-use crate::supertable::handle::PausePoint;
+use crate::supertable::gc::{DEFAULT_SUPERFILE_RECLAIM_GRACE, superseded::reclaim};
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -125,11 +123,11 @@ use crate::{
     config::{self, CentroidAlignment, DrainConsolidate, ThreadCount, scratch_root},
     dynamic::rows_to_batch,
     memory::{ConnectionMemoryBudget, Reservation},
-    runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, catch_panic, run_on_pool},
+    runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, run_on_pool},
     runtime_metrics::{
         ingest::visible_array_bytes,
         op_stats::{self, OpStatsCollector, timed_kernel},
-        rss::{available_memory_bytes, status_anon_rss_bytes, total_memory_bytes},
+        rss::available_memory_bytes,
     },
     storage::{StorageError, StorageProvider, hedged},
     superfile::{
@@ -157,8 +155,8 @@ use crate::{
         vector::{
             builder::{
                 MultiCellSubsectionSource, build_merged_subsection_from_fp32,
-                build_merged_subsection_from_materialized_in,
-                build_merged_subsection_from_spilled_materialized, cell_build_peak_bytes,
+                build_merged_subsection_from_materialized,
+                build_merged_subsection_from_spilled_materialized,
             },
             cell_posting::{EncodedCellRow, MaterializedIvfRow, transcode_clamped_components},
             distance::Metric,
@@ -173,22 +171,18 @@ use crate::{
             reader::{VectorColumnConfig, VectorReader},
             rerank_codec::RerankCodec,
             rotation::RandomRotation,
-            spill::{
-                MaterializedRowSpillState, MaterializedRowSpillWriter, SpilledCellRows,
-                record_bytes,
-            },
+            spill::{MaterializedRowSpillState, MaterializedRowSpillWriter, SpilledCellRows},
         },
     },
     supertable::{
         CommitError as SupertableCommitError, ManifestLoadError,
-        build::{fanout_shards, fanout_shards_metered, fanout_within_memory},
+        build::{fanout_shards, fanout_shards_metered},
         error::{BuildError, ManifestError},
         handle::{
             GLOBAL_VECTOR_KMEANS_ITERS, GLOBAL_VECTOR_KMEANS_SEED, Supertable, SupertableInner,
             hidden_vector_cell_count, user_vector_cell_count,
         },
         hidden_deleted::{self, encode_deleted_ids},
-        idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
         manifest::{
             CellVectorSummary, ClusterCentroids, FtsSummaryAgg, ManifestSnapshot,
             RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg, SubsectionOffsets,
@@ -215,15 +209,11 @@ use crate::{
         options::SupertableOptions,
         query::{
             dispatch::{open_reader, open_whole_superfile},
-            fine_graph_publish,
             vector::{IndexOutcome, serves_via_graph, stable_ids_by_local_for_routing},
         },
         reader_cache::{
             DiskCacheStore, ReadIntent,
-            disk::{
-                ScratchCharge, ScratchRoom, mmap_charged_temp_file_bytes, mmap_temp_file_bytes,
-                temp_file_behind,
-            },
+            disk::{mmap_temp_file_bytes, temp_file_behind},
         },
         schema::{
             DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId, LegacyNames, PhysicalSchema,
@@ -246,9 +236,8 @@ use crate::{
         },
     },
     utils::{
-        disk::disk_space,
         join::run_spawned,
-        nulls::{concat_sharing_nulls, populated_columns, set_cell_bytes, take_sharing_nulls},
+        nulls::{concat_sharing_nulls, populated_columns, take_sharing_nulls},
         trace::{self, detail_span, record},
     },
 };
@@ -378,59 +367,6 @@ fn inject_drain_test_failure(epoch_id: String, phase: DrainTestFailurePhase, com
     map.insert(epoch_id, DrainTestFailure { phase, completed });
 }
 
-/// Run by a drain after it caches its cells for the index build and before it builds the index,
-/// for the test that registered it under the drain's epoch.
-#[cfg(test)]
-type DrainTestProbe = Box<dyn FnOnce() + Send>;
-
-#[cfg(test)]
-static DRAIN_TEST_PROBES: StdMutex<Option<HashMap<String, DrainTestProbe>>> = StdMutex::new(None);
-
-#[cfg(test)]
-fn probe_drain_before_commit(epoch_id: String, probe: DrainTestProbe) {
-    let mut guard = DRAIN_TEST_PROBES.lock().expect("drain test probe lock");
-    guard
-        .get_or_insert_with(HashMap::new)
-        .insert(epoch_id, probe);
-}
-
-#[cfg(test)]
-fn run_drain_probe_for_test(epoch_id: &str) {
-    let probe = DRAIN_TEST_PROBES
-        .lock()
-        .expect("drain test probe lock")
-        .as_mut()
-        .and_then(|probes| probes.remove(epoch_id));
-    if let Some(probe) = probe {
-        probe();
-    }
-}
-
-/// The resident index a drain builds in place of `vector.search_mode`, by epoch: the config is
-/// read once per process, and a test of one index build cannot change it.
-#[cfg(test)]
-static DRAIN_TEST_INDEX_MODES: StdMutex<Option<HashMap<String, config::VectorSearchMode>>> =
-    StdMutex::new(None);
-
-#[cfg(test)]
-fn build_index_in_drain_for_test(epoch_id: String, mode: config::VectorSearchMode) {
-    let mut guard = DRAIN_TEST_INDEX_MODES
-        .lock()
-        .expect("drain test index mode lock");
-    guard
-        .get_or_insert_with(HashMap::new)
-        .insert(epoch_id, mode);
-}
-
-#[cfg(test)]
-fn drain_index_mode_for_test(epoch_id: &str) -> Option<config::VectorSearchMode> {
-    DRAIN_TEST_INDEX_MODES
-        .lock()
-        .expect("drain test index mode lock")
-        .as_mut()
-        .and_then(|modes| modes.remove(epoch_id))
-}
-
 #[cfg(test)]
 fn maybe_fail_drain_for_test(
     epoch_id: &str,
@@ -464,17 +400,6 @@ fn maybe_fail_drain_for_test(
 // Stored as numerator over DENOM so the estimate stays integer-only (halves).
 const BUILD_SCRATCH_DENOM: usize = 2;
 
-/// Most attempts one commit makes while other writers keep publishing
-/// ahead of it. A lost race only counts against `max_commit_retries` when
-/// nobody published (see `persist_commit_with_layer_async`), so this is
-/// what bounds how long a writer that keeps losing to a busy table waits.
-/// Every lost race backs off (`backoff_delay`: 10 ms doubling to about
-/// 640 ms from the seventh), so the bound is about 2.7 minutes of backoff
-/// plus the attempts themselves, each a manifest list write and a pointer
-/// swap. Not a multiple of `max_commit_retries`, which counts stalls, not
-/// writers.
-const MAX_COMMIT_ATTEMPTS: u32 = 256;
-
 // Scalar columns, held then serialized into the Parquet body: ~2.5x.
 const BUILD_SCALAR_NUM: usize = 5;
 
@@ -488,16 +413,14 @@ const BUILD_FTS_NUM: usize = 3;
 /// Append + commit handle.
 ///
 /// At most one exclusive writer per supertable, acquired via
-/// [`Supertable::writer`]; appends share the slot instead, beside at most
-/// one update or delete (see [`SlotKind`]).
+/// [`Supertable::writer`]; same-schema appends share the slot instead.
 /// Uncommitted buffer data is **lost on drop** (no implicit flush) —
 /// callers must invoke `commit()` to publish.
 pub struct SupertableWriter {
     inner: Arc<SupertableInner>,
-    /// How this writer holds the table's writer slot. A
-    /// [`SlotKind::Shared`] writer publishes through
-    /// [`SupertableInner::append_queue`].
-    kind: SlotKind,
+    /// Holds a shared append slot rather than the exclusive one, and
+    /// publishes through [`SupertableInner::append_queue`].
+    shared: bool,
     /// Accumulated input from append() calls. The writer (not the
     /// SuperfileBuilder) owns the buffer so commit() can rayon-
     /// shard it across workers, each running its own builder.
@@ -539,11 +462,6 @@ pub struct SupertableWriter {
     /// superfiles of the commit that publishes those rows and to nothing
     /// after.
     pending_stem: Option<String>,
-    /// The caller's idempotency token for the rows in `buffer`, or for the
-    /// staged appends a [`Self::commit_staged`] publishes. The commit that
-    /// publishes them records it in the same list (see
-    /// [`CommitListMetadata::idempotency_token`]).
-    idempotency_token: Option<OwnedToken>,
     /// Pending update entries, in buffer order. Each is
     /// fully-resolved at `update()` call time (predicate
     /// captured, `_id` range minted, IPC sidecar bytes encoded);
@@ -716,14 +634,18 @@ pub(in crate::supertable) async fn persist_list_metadata_async(
             )
             .await
             .map_err(build_error_from_commit)?;
-            inner.advance_manifest(new_manifest);
+            inner.manifest.store(new_manifest);
             inner.reconcile_tombstone_seqs();
             Ok(())
         }
-        None => inner.update_manifest(|old| {
-            metadata.check_base(old).map_err(build_error_from_commit)?;
-            Ok(metadata.apply(old))
-        }),
+        None => {
+            let old = inner.manifest.load();
+            metadata
+                .check_schema(&old)
+                .map_err(build_error_from_commit)?;
+            inner.manifest.store(Arc::new(metadata.apply(&old)));
+            Ok(())
+        }
     }
 }
 
@@ -907,42 +829,32 @@ fn split_target_bytes(options: &SupertableOptions) -> usize {
 }
 
 /// How many superfiles a commit of `buffer` becomes: [`superfiles_per_commit`]'s
-/// count from the buffered bytes, capped by the writer pool. The bytes are
-/// what every scalar and vector column the buffer holds takes ([`visible_array_bytes`]),
-/// less the slots its null cells keep ([`set_cell_bytes`]). A wide, sparse batch's footprint is almost all such
-/// slots, and each superfile of a commit stores, describes and summarises
-/// every column its rows set, so cut by its footprint it would pay that
-/// per-column cost once per piece for pieces its values do not need. The
-/// one count for a commit cut by rows
+/// count from the buffered bytes, capped by the writer pool. The bytes are the
+/// Arrow footprint of every scalar and vector column the buffer holds (Arrow
+/// reports capacity, not logical bytes — fine for a fanout heuristic that is
+/// clamped to the pool anyway). The one count for a commit cut by rows
 /// ([`commit_piece_bounds`]) and for a vector commit cut by cells
 /// ([`commit_shards_via_drain`]), so a small commit stays one superfile
 /// whichever path builds it.
 fn commit_superfile_count(buffer: &[BufferedBatch], options: &SupertableOptions) -> usize {
     let total_rows: usize = buffer.iter().map(|b| b.scalar.num_rows()).sum();
+    let buffered_bytes: usize = buffer
+        .iter()
+        .map(|b| {
+            b.scalar.get_array_memory_size()
+                + b.vectors
+                    .iter()
+                    .map(|v| v.get_array_memory_size())
+                    .sum::<usize>()
+        })
+        .sum();
     let n_threads = options.writer_pool.current_num_threads().max(1);
     superfiles_per_commit(
         total_rows,
-        commit_buffered_bytes(buffer),
+        buffered_bytes,
         n_threads,
         split_target_bytes(options),
     )
-}
-
-/// The bytes [`commit_superfile_count`] sizes a commit of `buffer` by. Each
-/// column is sized by the rows it holds, not by its buffers: every column of
-/// an IPC-decoded batch points into the one message buffer, so Arrow's
-/// buffer-based size counts that whole buffer once per column.
-fn commit_buffered_bytes(buffer: &[BufferedBatch]) -> usize {
-    buffer
-        .iter()
-        .map(|b| {
-            set_cell_bytes(&b.scalar)
-                + b.vectors
-                    .iter()
-                    .map(|v| usize::try_from(visible_array_bytes(v.as_ref())).unwrap_or(usize::MAX))
-                    .sum::<usize>()
-        })
-        .sum()
 }
 
 /// Where a commit of `buffer` is cut into superfiles: `bounds[i]..bounds[i + 1]`
@@ -1024,9 +936,9 @@ fn split_buffer_into_superfile_inputs(
 }
 
 /// Schedule the deferred sweep for everything this handle's commits dropped since the last one:
-/// after the grace, delete exactly those keys (see [`reclaim_after`]). Never a listing sweep, so
-/// a file whose commit is still in flight cannot be taken for garbage. Deleting inline instead
-/// would race readers still pinned to the manifest the commit replaced.
+/// after the grace, delete exactly those keys (see [`reclaim`]). Never a listing sweep, so a file
+/// whose commit is still in flight cannot be taken for garbage. Deleting inline instead would race
+/// readers still pinned to the manifest the commit replaced.
 pub(super) fn schedule_background_storage_reclaim(inner: Arc<SupertableInner>) {
     // Unit tests take the recorded keys and call `reclaim` themselves; spawning here from a
     // `current_thread` tokio test runtime panics in `block_in_place`.
@@ -1043,11 +955,12 @@ pub(super) fn schedule_background_storage_reclaim(inner: Arc<SupertableInner>) {
         }
 
         let rt = inner.query_runtime();
-        rt.spawn(reclaim_after(
-            &inner,
-            superseded,
-            DEFAULT_SUPERFILE_RECLAIM_GRACE,
-        ));
+        rt.spawn(async move {
+            sleep(DEFAULT_SUPERFILE_RECLAIM_GRACE).await;
+            if let Err(e) = reclaim(&inner, superseded).await {
+                warn!(error = %e, "supertable: deferred storage reclaim failed; the next listing sweep reclaims what it left");
+            }
+        });
     }
     #[cfg(test)]
     {
@@ -1237,7 +1150,7 @@ impl Supertable {
     ///     schema,
     ///     vec![Arc::new(LargeStringArray::from(vec!["hello world"]))],
     /// )?;
-    /// posts.append(&batch, None)?;
+    /// posts.append(&batch)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[cfg_attr(
@@ -1245,102 +1158,14 @@ impl Supertable {
         tracing::instrument(skip_all, fields(rows = batch.num_rows(), role = self.role().as_str(), origin = OpOrigin::Ingest.as_str()))
     )]
     pub fn append(&self, batch: &RecordBatch) -> Result<(), InfinoError> {
-        self.append_idempotent(batch, None, None)
-    }
-
-    /// [`Self::append`], or [`Self::append_named`] when `source_name` is
-    /// given, under the caller's idempotency token: the commit records the
-    /// token with the rows, and a call whose token the table records
-    /// publishes nothing and returns `Ok`. A batch with no rows publishes
-    /// nothing and records no token.
-    pub(crate) fn append_idempotent(
-        &self,
-        batch: &RecordBatch,
-        source_name: Option<&str>,
-        token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        let op = if source_name.is_some() {
-            "append_named"
-        } else {
-            "append"
-        };
-        let rows = batch.num_rows() as u64;
-        if self.idempotency_token_held(token, rows, op)? {
-            return Ok(());
-        }
         let mut w = self
-            .append_writer()
-            .map_err(|e| InfinoError::from(e).with_context(op, None))?;
-        w.set_idempotency_token(token, rows)
-            .map_err(|e| InfinoError::from(e).with_context(op, None))?;
-        match source_name {
-            Some(source_name) => w.append_named(batch, source_name),
-            None => w.append(batch),
-        }
-        .map_err(|e| InfinoError::from(e).with_context(op, None))?;
+            .append_writer(batch)
+            .map_err(|e| InfinoError::from(e).with_context("append", None))?;
+        w.append(batch)
+            .map_err(|e| InfinoError::from(e).with_context("append", None))?;
         w.commit()
-            .map_err(|e| InfinoError::from(e).with_context(op, None))?;
+            .map_err(|e| InfinoError::from(e).with_context("append", None))?;
         Ok(())
-    }
-
-    /// Build a batch's superfiles and write them to the table's storage
-    /// without adding them to the table: the first half of [`Self::append`].
-    /// The returned [`StagedAppend`] is published by [`Self::commit_staged`],
-    /// together with any others, in one commit; until then the rows are not
-    /// in the table.
-    ///
-    /// For a load that writes many batches into one table, from one process
-    /// or several threads of it, so the batches cost one commit between
-    /// them rather than one each. Refused for a table with vector columns,
-    /// one with no storage, and a batch that adds a column (append it).
-    ///
-    /// Until it is committed, a staged batch is a commit in flight to
-    /// [`Self::gc`]: its `safety_gap` must be longer than the batch waits.
-    /// The commit's check that the superfiles are still there is best
-    /// effort, not a substitute for that gap (see [`StagedAppend`]).
-    ///
-    /// Only this handle, or a clone of it, commits the staged batch.
-    pub fn stage(&self, batch: &RecordBatch) -> Result<StagedAppend, InfinoError> {
-        // Shared even for a batch that adds a column or a table without its
-        // vector grid: staging refuses both, and an exclusive slot taken
-        // only to refuse would turn concurrent appends away meanwhile.
-        let mut w = self
-            .acquire_writer(SlotKind::Shared)
-            .map_err(|e| InfinoError::from(e).with_context("stage", None))?;
-        w.stage_batch(batch)
-            .map_err(|e| InfinoError::from(e).with_context("stage", None))
-    }
-
-    /// Publish staged appends in one commit; see [`Self::stage`]. A staged
-    /// append lands once: one committed already is passed over, and one
-    /// another call is committing at the same time fails this call as an
-    /// [`InfinoError::Conflict`], to be retried. A commit that fails leaves
-    /// the rest of `staged` free to commit again; one whose failure came
-    /// after its write landed is found published by the retry and passed
-    /// over. One refused as [`InfinoError::Unsupported`] cannot land however
-    /// often it is retried - a staged append staged through another handle,
-    /// built under a schema the table has moved past, or with superfiles
-    /// reclaimed meanwhile - and nothing in it was published: stage those
-    /// rows again.
-    pub fn commit_staged(&self, staged: &[StagedAppend]) -> Result<(), InfinoError> {
-        self.commit_staged_idempotent(staged, None)
-    }
-
-    /// [`Self::commit_staged`] under the caller's idempotency token, as
-    /// [`Self::append_idempotent`] takes one.
-    pub(crate) fn commit_staged_idempotent(
-        &self,
-        staged: &[StagedAppend],
-        token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        let rows = staged.iter().map(StagedAppend::rows).sum();
-        let mut w = self
-            .acquire_writer(SlotKind::Shared)
-            .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
-        w.set_idempotency_token(token, rows)
-            .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
-        w.commit_staged(staged)
-            .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))
     }
 
     /// [`Self::append`], naming the source the rows came from.
@@ -1364,92 +1189,32 @@ impl Supertable {
         tracing::instrument(skip_all, fields(rows = batch.num_rows(), role = self.role().as_str(), origin = OpOrigin::Ingest.as_str()))
     )]
     pub fn append_named(&self, batch: &RecordBatch, source_name: &str) -> Result<(), InfinoError> {
-        self.append_idempotent(batch, Some(source_name), None)
+        let mut w = self
+            .append_writer(batch)
+            .map_err(|e| InfinoError::from(e).with_context("append_named", None))?;
+        w.append_named(batch, source_name)
+            .map_err(|e| InfinoError::from(e).with_context("append_named", None))?;
+        w.commit()
+            .map_err(|e| InfinoError::from(e).with_context("append_named", None))?;
+        Ok(())
     }
 
     /// Append rows given as JSON documents: mapped to a batch under the
     /// table's schema, then appended like any batch.
     pub fn append_rows(&self, rows: &[Value]) -> Result<(), InfinoError> {
-        self.append_rows_idempotent(rows, None, None)
+        let batch = rows_to_batch(rows, &self.table_schema()).map_err(|e| {
+            InfinoError::from(BuildError::Schema(e)).with_context("append_rows", None)
+        })?;
+        self.append(&batch)
     }
 
     /// [`Self::append_rows`], naming the source the rows came from as
     /// [`Self::append_named`] does.
     pub fn append_rows_named(&self, rows: &[Value], source_name: &str) -> Result<(), InfinoError> {
-        self.append_rows_idempotent(rows, Some(source_name), None)
-    }
-
-    /// [`Self::append_rows`] or [`Self::append_rows_named`] under the
-    /// caller's idempotency token, as [`Self::append_idempotent`] takes one.
-    pub(crate) fn append_rows_idempotent(
-        &self,
-        rows: &[Value],
-        source_name: Option<&str>,
-        token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), InfinoError> {
-        let op = if source_name.is_some() {
-            "append_rows_named"
-        } else {
-            "append_rows"
-        };
-        if self.idempotency_token_held(token, rows.len() as u64, op)? {
-            return Ok(());
-        }
-        let batch = rows_to_batch(rows, &self.table_schema())
-            .map_err(|e| InfinoError::from(BuildError::Schema(e)).with_context(op, None))?;
-        self.append_idempotent(&batch, source_name, token)
-    }
-
-    /// Whether this handle's table records `token` for a write of `rows`
-    /// rows, so the write is committed and nothing about the batch is
-    /// checked: a retry of a committed write succeeds even after the schema
-    /// moved past it. A table that recorded it where this handle has not
-    /// looked yet is found by the commit. Refused when the token names a
-    /// write of another row count. No token, or no rows, is never held.
-    fn idempotency_token_held(
-        &self,
-        token: Option<IdempotencyToken<'_>>,
-        rows: u64,
-        op: &'static str,
-    ) -> Result<bool, InfinoError> {
-        let Some(token) = token.filter(|_| rows > 0) else {
-            return Ok(false);
-        };
-        self.inner()
-            .manifest
-            .load()
-            .holds_idempotency_token(&token.to_owned_token(rows))
-            .map_err(|e| InfinoError::from(BuildError::from(e)).with_context(op, None))
-    }
-
-    /// What the table records about `token`, read from the list the
-    /// pointer names now; see [`TokenStatus`]. A table with no storage
-    /// records no tokens and refuses the question.
-    pub(crate) fn idempotency_token_status(
-        &self,
-        token: IdempotencyToken<'_>,
-        since_ms: u64,
-    ) -> Result<TokenStatus, InfinoError> {
-        let op = "idempotency_token_status";
-        if self.inner().options.storage.is_none() {
-            return Err(
-                InfinoError::from(BuildError::Unsupported(NO_STORAGE_FOR_TOKENS.into()))
-                    .with_context(op, None),
-            );
-        }
-        let inner = self.inner();
-        bridge_on_runtime(async move { inner.refresh().await }, &inner.query_runtime()).map_err(
-            |e| {
-                InfinoError::from(BuildError::from(SupertableCommitError::ManifestError(
-                    ManifestError::ManifestLoadError(e),
-                )))
-                .with_context(op, None)
-            },
-        )?;
-        Ok(inner
-            .manifest
-            .load()
-            .idempotency_token_status(token, since_ms))
+        let batch = rows_to_batch(rows, &self.table_schema()).map_err(|e| {
+            InfinoError::from(BuildError::Schema(e)).with_context("append_rows_named", None)
+        })?;
+        self.append_named(&batch, source_name)
     }
 
     /// Replace the rows `predicate` matches with `rows`, mapped as
@@ -1489,13 +1254,11 @@ impl Supertable {
     /// commit. `new_rows.num_rows()` must equal the match count.
     /// Durable when this returns.
     ///
-    /// Runs beside appends in flight: the rows it replaces are the ones
-    /// committed when `predicate` is resolved, and a row an append commits
-    /// after that is left alone. Updates and deletes on one handle run one
-    /// at a time, so it can wait for another to finish and blocks the
+    /// Takes the writer exclusively, so it first waits for appends in
+    /// flight to commit (their conflict retries included) and blocks the
     /// calling thread meanwhile; from async code, call it off the runtime's
-    /// workers. Fails with [`InfinoError::Conflict`] only when a schema
-    /// change holds the table, or claims it while this waits.
+    /// workers. Fails with [`InfinoError::Conflict`] only when another
+    /// update, delete, schema change or hydrate holds the writer.
     ///
     /// A predicate matching no rows is a no-op rather than an error — the 1:1
     /// rule holds at zero, and every returned count is zero.
@@ -1512,7 +1275,7 @@ impl Supertable {
     /// # let posts = db.create_table("posts", schema.clone(), IndexSpec::new().fts("body"))?;
     /// # let row = |s: &str| RecordBatch::try_new(
     /// #     schema.clone(), vec![Arc::new(LargeStringArray::from(vec![s]))]).expect("batch");
-    /// # posts.append(&row("draft"), None)?;
+    /// # posts.append(&row("draft"))?;
     /// let stats = posts.update(col("body").eq(lit("draft")), &row("published"))?;
     /// assert_eq!(stats.matched(), 1);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -1527,7 +1290,7 @@ impl Supertable {
         new_rows: &RecordBatch,
     ) -> Result<MutationStats, InfinoError> {
         let mut w = self
-            .mutation_writer()
+            .writer()
             .map_err(|e| InfinoError::from(e).with_context("update", None))?;
         let pending = w
             .update(predicate, new_rows.clone())
@@ -1545,9 +1308,8 @@ impl Supertable {
     }
 
     /// Tombstone every row matching `predicate`, then commit. Durable
-    /// when this returns. Runs beside appends in flight, and one at a time
-    /// with other updates and deletes on this handle, as [`Self::update`]
-    /// does.
+    /// when this returns. Waits for appends in flight first, as
+    /// [`Self::update`] does.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -1560,7 +1322,7 @@ impl Supertable {
     /// # let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::LargeUtf8, false)]));
     /// # let posts = db.create_table("posts", schema.clone(), IndexSpec::new().fts("body"))?;
     /// # posts.append(&RecordBatch::try_new(
-    /// #     schema, vec![Arc::new(LargeStringArray::from(vec!["spam"]))])?, None)?;
+    /// #     schema, vec![Arc::new(LargeStringArray::from(vec!["spam"]))])?)?;
     /// let stats = posts.delete(col("body").eq(lit("spam")))?;
     /// assert_eq!(stats.n_tombstoned(), 1);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -1571,7 +1333,7 @@ impl Supertable {
     )]
     pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
         let mut w = self
-            .mutation_writer()
+            .writer()
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
         w.delete(predicate)
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
@@ -1603,30 +1365,27 @@ impl Supertable {
     /// stripped summaries into the durable full wire form. Refused
     /// here — at acquisition, not deep inside a commit.
     fn writer(&self) -> Result<SupertableWriter, BuildError> {
-        self.acquire_writer(SlotKind::Exclusive)
+        self.acquire_writer(false)
     }
     }
 
-    /// The writer for one update or delete: beside appends, one at a time
-    /// with other mutations. A mutation needs no more than that: its
-    /// targets resolve against the committed manifest, its tombstones land
-    /// by a compare-and-swap per sidecar, and its replacement rows commit
-    /// through the same pointer swap as an append's. Running mutations of
-    /// one handle one at a time keeps a later one's predicate resolving
-    /// after an earlier one's rows are retired.
-    fn mutation_writer(&self) -> Result<SupertableWriter, BuildError> {
-        self.acquire_writer(SlotKind::Mutation)
+    /// The writer for appending `batch`: shared with other appends when the
+    /// batch adds no column and the table already has its vector grid, so
+    /// neither the schema nor the grid changes under them; exclusive otherwise.
+    fn append_writer(&self, batch: &RecordBatch) -> Result<SupertableWriter, BuildError> {
+        let manifest = self.inner().manifest.load();
+        let schema = manifest.table_schema();
+        let adds_no_column = batch
+            .schema()
+            .fields()
+            .iter()
+            .all(|field| schema.id_of(field.name()).is_some());
+        let has_grid =
+            manifest.vector_configs().is_empty() || manifest.get_global_vector_index().is_some();
+        self.acquire_writer(adds_no_column && has_grid)
     }
 
-    /// The writer for an append: shared with other appends. One that adds
-    /// columns lands beside the others, or rebuilds when another added
-    /// columns first; one that trains the table's vector grid rebuilds when
-    /// another published a grid first (see [`CommitListMetadata::check_base`]).
-    pub(super) fn append_writer(&self) -> Result<SupertableWriter, BuildError> {
-        self.acquire_writer(SlotKind::Shared)
-    }
-
-    fn acquire_writer(&self, kind: SlotKind) -> Result<SupertableWriter, BuildError> {
+    fn acquire_writer(&self, shared: bool) -> Result<SupertableWriter, BuildError> {
         if self.inner().options.summary_centroids_from_superfiles {
             return Err(BuildError::Store(
                 "this handle opened in consumer memory mode \
@@ -1635,14 +1394,13 @@ impl Supertable {
                     .into(),
             ));
         }
-        if !self.inner().writer_slot.acquire(kind) {
+        if !self.inner().writer_slot.acquire(shared) {
             return Err(BuildError::SupertableInUse);
         }
         Ok(SupertableWriter {
             pending_stem: None,
-            idempotency_token: None,
             inner: Arc::clone(self.inner()),
-            kind,
+            shared,
             buffer: Vec::new(),
             buffer_scalar_bytes: 0,
             buffer_visible_scalar_bytes: 0,
@@ -1658,33 +1416,20 @@ impl Supertable {
     }
 }
 
-/// How a writer holds the table's writer slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SlotKind {
-    /// An append: any number share the slot.
-    Shared,
-    /// An update or delete: beside appends, one at a time per handle.
-    Mutation,
-    /// The table alone: a schema change, or a writer from `writer()`.
-    Exclusive,
-}
-
-/// The writer slot: held by one exclusive writer, or by any number of
-/// appends beside at most one mutation. An exclusive writer that finds
-/// appends or a mutation in flight refuses new ones and waits for those to
-/// finish, so a steady stream of either cannot starve it.
+/// The writer slot: held by one exclusive writer, or shared by any number of
+/// same-schema appends. An exclusive writer that finds appends in flight
+/// refuses new ones and waits for those to finish, so a steady stream of
+/// appends cannot starve it.
 #[derive(Default)]
 pub(super) struct WriterSlot {
     state: Mutex<WriterSlotState>,
-    released: Condvar,
+    drained: Condvar,
 }
 
 #[derive(Default)]
 struct WriterSlotState {
     shared: usize,
-    /// An update or delete holds the slot.
-    mutating: bool,
-    /// Held, or claimed by a writer waiting for the others to drain.
+    /// Held, or claimed by a writer waiting for `shared` to drain.
     exclusive: bool,
 }
 
@@ -1693,50 +1438,36 @@ impl WriterSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Wait for the next release.
-    fn wait<'a>(&self, state: MutexGuard<'a, WriterSlotState>) -> MutexGuard<'a, WriterSlotState> {
-        self.released
-            .wait(state)
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// `false` when an exclusive writer holds or has claimed the slot,
-    /// including one that claims it while a mutation waits its turn.
-    fn acquire(&self, kind: SlotKind) -> bool {
+    /// `false` when an exclusive writer holds or has claimed the slot.
+    fn acquire(&self, shared: bool) -> bool {
         let mut state = self.lock();
         if state.exclusive {
             return false;
         }
-        match kind {
-            SlotKind::Shared => state.shared += 1,
-            SlotKind::Mutation => {
-                while state.mutating {
-                    state = self.wait(state);
-                    if state.exclusive {
-                        return false;
-                    }
-                }
-                state.mutating = true;
-            }
-            SlotKind::Exclusive => {
-                state.exclusive = true;
-                while state.shared > 0 || state.mutating {
-                    state = self.wait(state);
-                }
-            }
+        if shared {
+            state.shared += 1;
+            return true;
+        }
+        state.exclusive = true;
+        while state.shared > 0 {
+            state = self
+                .drained
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         true
     }
 
-    fn release(&self, kind: SlotKind) {
+    fn release(&self, shared: bool) {
         let mut state = self.lock();
-        match kind {
-            SlotKind::Shared => state.shared -= 1,
-            SlotKind::Mutation => state.mutating = false,
-            SlotKind::Exclusive => state.exclusive = false,
+        if !shared {
+            state.exclusive = false;
+            return;
         }
-        drop(state);
-        self.released.notify_all();
+        state.shared -= 1;
+        if state.shared == 0 {
+            self.drained.notify_all();
+        }
     }
 }
 
@@ -1840,11 +1571,10 @@ impl AppendQueue {
     /// Record what the leading `ticket` published for the tickets it took
     /// on, and wake them. Each sees the leader's error of the same kind, so
     /// refused credentials or a lost race read the same to every append
-    /// the publish carried. A run that takes on followers carries no
-    /// idempotency token, so it published each one.
-    fn publish_followers(&self, ticket: &mut AppendTicket<'_>, result: &Result<bool, BuildError>) {
+    /// the publish carried.
+    fn publish_followers(&self, ticket: &mut AppendTicket<'_>, result: &Result<(), BuildError>) {
         answer_followers(self, ticket, |_| match result {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(error) => Err(error.for_follower()),
         });
     }
@@ -2042,37 +1772,6 @@ impl SupertableWriter {
         batch: &RecordBatch,
         label: SourceLabel<'_>,
     ) -> Result<(), BuildError> {
-        self.buffer_labelled(batch, label)?;
-
-        // Auto-flush on held bytes (scalar + vector); the FTS weighting is a
-        // reserve-time concern, not held memory.
-        let threshold = (self.inner.options.commit_threshold_size_mb as usize)
-            .saturating_mul(1024)
-            .saturating_mul(1024);
-        if threshold > 0 && self.buffered_bytes() >= threshold {
-            // The threshold flush is a commit of the rows buffered so far, so
-            // it takes the label the way `commit` does — and puts it back on a
-            // failed flush, for the same reason `commit` does: the buffer is
-            // kept, so dropping the label would publish those same rows
-            // unnamed on the retry.
-            let stem = self.pending_stem.take();
-            if let Err(flush) = self.commit_appends_internal(stem.as_deref()) {
-                self.pending_stem = stem;
-                return Err(flush);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Buffer `batch` as [`Self::append_labelled`] does, without the flush
-    /// past the commit threshold: the rows wait in the buffer for whatever
-    /// takes them next.
-    fn buffer_labelled(
-        &mut self,
-        batch: &RecordBatch,
-        label: SourceLabel<'_>,
-    ) -> Result<(), BuildError> {
         let options = &self.inner.options;
         let manifest = self.inner.manifest.load();
 
@@ -2190,6 +1889,25 @@ impl SupertableWriter {
         // next one; a commit that finds the lanes current seals its pieces
         // from them instead of rebuilding.
         self.feed_live(&manifest, scalar_bytes_u64, fts_bytes_u64);
+
+        // Auto-flush on held bytes (scalar + vector); the FTS weighting is a
+        // reserve-time concern, not held memory.
+        let threshold = (self.inner.options.commit_threshold_size_mb as usize)
+            .saturating_mul(1024)
+            .saturating_mul(1024);
+        if threshold > 0 && self.buffered_bytes() >= threshold {
+            // The threshold flush is a commit of the rows buffered so far, so
+            // it takes the label the way `commit` does — and puts it back on a
+            // failed flush, for the same reason `commit` does: the buffer is
+            // kept, so dropping the label would publish those same rows
+            // unnamed on the retry.
+            let stem = self.pending_stem.take();
+            if let Err(flush) = self.commit_appends_internal(stem.as_deref()) {
+                self.pending_stem = stem;
+                return Err(flush);
+            }
+        }
+
         Ok(())
     }
 
@@ -2820,58 +2538,53 @@ impl SupertableWriter {
         // its scratch where it decides to (see
         // `commit_appends_with_taken_buffer`).
         let live = self.live.take();
+        let scratch = BuildScratchInputs {
+            scalar_bytes: self.buffer_visible_scalar_bytes,
+            vector_bytes: self.buffer_vector_bytes,
+            fts_bytes: self.buffer_fts_bytes,
+        };
+
         // Take the buffer so a concurrent append can't observe a half-drained
         // state, but keep the batches for restore on any later failure (S9).
-        let taken = self.take_buffer();
+        let saved_scalar = self.buffer_scalar_bytes;
+        let saved_visible_scalar = self.buffer_visible_scalar_bytes;
+        let saved_vector = self.buffer_vector_bytes;
+        let saved_fts = self.buffer_fts_bytes;
+        let saved_ingest = mem::take(&mut self.pending_ingest);
+        let buffer = mem::take(&mut self.buffer);
+        self.buffer_scalar_bytes = 0;
+        self.buffer_visible_scalar_bytes = 0;
+        self.buffer_vector_bytes = 0;
+        self.buffer_fts_bytes = 0;
 
-        match self.commit_appends_rebuilding(&taken.batches, stem, live, taken.scratch()) {
-            Ok(published) => {
+        match self.commit_appends_rebuilding(&buffer, stem, live, scratch) {
+            Ok(()) => {
                 self.live_disabled = false;
                 // Durable now, so the ingested work is real work. An
-                // all-empty-batch commit, or one whose token an earlier call
-                // already committed, publishes nothing and reports nothing.
-                let ingest = taken.ingest;
-                if let (Some(stats), true) = (&self.op_stats, published && ingest.rows > 0) {
+                // all-empty-batch commit publishes nothing and reports
+                // nothing.
+                if let (Some(stats), true) = (&self.op_stats, saved_ingest.rows > 0) {
                     stats.add_ingested_write(
-                        ingest.rows,
-                        ingest.scalar_bytes,
-                        ingest.vector_bytes,
-                        ingest.fts_text_bytes,
+                        saved_ingest.rows,
+                        saved_ingest.scalar_bytes,
+                        saved_ingest.vector_bytes,
+                        saved_ingest.fts_text_bytes,
                     );
                 }
                 Ok(())
             }
             Err(e) => {
-                self.restore_buffer(taken);
+                self.buffer = buffer;
+                self.buffer_scalar_bytes = saved_scalar;
+                self.buffer_visible_scalar_bytes = saved_visible_scalar;
+                self.buffer_vector_bytes = saved_vector;
+                self.buffer_fts_bytes = saved_fts;
+                self.pending_ingest = saved_ingest;
                 // The restored buffer is rebuilt in full on the retry.
                 self.live_disabled = true;
                 Err(e)
             }
         }
-    }
-
-    /// Empty the buffer into a [`TakenBuffer`], its byte counts and ingest
-    /// tally with it, for a commit or a stage to build from.
-    fn take_buffer(&mut self) -> TakenBuffer {
-        TakenBuffer {
-            batches: mem::take(&mut self.buffer),
-            scalar_bytes: mem::take(&mut self.buffer_scalar_bytes),
-            visible_scalar_bytes: mem::take(&mut self.buffer_visible_scalar_bytes),
-            vector_bytes: mem::take(&mut self.buffer_vector_bytes),
-            fts_bytes: mem::take(&mut self.buffer_fts_bytes),
-            ingest: mem::take(&mut self.pending_ingest),
-        }
-    }
-
-    /// Put a [`TakenBuffer`] back after the commit or stage built from it
-    /// failed.
-    fn restore_buffer(&mut self, taken: TakenBuffer) {
-        self.buffer = taken.batches;
-        self.buffer_scalar_bytes = taken.scalar_bytes;
-        self.buffer_visible_scalar_bytes = taken.visible_scalar_bytes;
-        self.buffer_vector_bytes = taken.vector_bytes;
-        self.buffer_fts_bytes = taken.fts_bytes;
-        self.pending_ingest = taken.ingest;
     }
 
     /// Hand the batch just buffered to the live lanes, opening them when
@@ -3026,9 +2739,8 @@ impl SupertableWriter {
         mut lanes: Vec<LiveLane>,
         buffer: &[BufferedBatch],
         stem: Option<&str>,
-        built_under: Arc<TableSchema>,
-    ) -> Result<bool, BuildError> {
-        let built_against = built_under.schema_id();
+        built_against: u32,
+    ) -> Result<(), BuildError> {
         let manifest = Arc::clone(&live.manifest);
         let sealing = Instant::now();
         let total_rows: usize = buffer.iter().map(|b| b.scalar.num_rows()).sum();
@@ -3059,9 +2771,6 @@ impl SupertableWriter {
             graph_ref: None,
             schema: None,
             expected_schema_id: Some(built_against),
-            built_schema: Some(built_under),
-            bootstrap_grid: false,
-            idempotency_token: self.idempotency_token.clone(),
         };
         let scalar_schema = manifest.scalar_schema();
         let stats = self.op_stats.clone();
@@ -3075,8 +2784,8 @@ impl SupertableWriter {
         // side by side, their dictionaries merged into the pieces' order,
         // then every piece built from its rows of them.
         let pool = &options.writer_pool;
-        fn seal_task_lost(what: &'static str) -> BuildError {
-            BuildError::Store(format!("{what} did not finish (it panicked)"))
+        fn seal_task_lost() -> BuildError {
+            BuildError::Store("a seal task ended without a result".into())
         }
         // What the budget granted the lanes past their thresholds is held
         // with the rest of their reservations, through the seal: the
@@ -3090,7 +2799,6 @@ impl SupertableWriter {
         let freeze_stats = stats.clone();
         let frozen: Vec<FrozenLane> = run_spawned(
             pool,
-            "lane freeze",
             lanes,
             move |_, lane| {
                 let _span = detail_span!(
@@ -3136,7 +2844,6 @@ impl SupertableWriter {
         let piece_stem = stem.map(str::to_owned);
         let sealed_pieces = run_spawned(
             pool,
-            "piece build",
             (0..n_pieces).collect(),
             move |i, _| {
                 let _span = detail_span!("piece.build", parent: &parent, piece = i).entered();
@@ -3213,9 +2920,9 @@ impl SupertableWriter {
             .op_stats
             .as_ref()
             .map(|_| commit_output_stats(&user_batch));
-        let published = self.publish_appended(user_batch, list_metadata)?;
-        if let (true, Some(stats), Some((n_superfiles, bytes, fts_terms))) =
-            (published, &self.op_stats, output_stats)
+        self.publish_appended(user_batch, list_metadata)?;
+        if let (Some(stats), Some((n_superfiles, bytes, fts_terms))) =
+            (&self.op_stats, output_stats)
         {
             stats.add_commit_outputs(n_superfiles, bytes, fts_terms);
             stats.add_planned_commit_requests(planned_data_objects(payload_bytes));
@@ -3234,12 +2941,11 @@ impl SupertableWriter {
         }
         // Released here, after the publish, like a commit-time build's guard.
         drop(live);
-        Ok(published)
+        Ok(())
     }
 
     /// [`Self::commit_appends_with_taken_buffer`], rebuilt when the table's
-    /// schema moved under the build, or another writer gave the table the
-    /// vector grid this build trained for itself. The commit that found it moved had
+    /// schema moved under the build. The commit that found it moved had
     /// refreshed the manifest first, so the next build resolves the buffer
     /// against the winner's schema; a buffer that cannot be resolved against
     /// it is refused whole.
@@ -3249,26 +2955,17 @@ impl SupertableWriter {
         stem: Option<&str>,
         mut live: Option<LiveLanes>,
         scratch: BuildScratchInputs,
-    ) -> Result<bool, BuildError> {
+    ) -> Result<(), BuildError> {
         let attempts = self.inner.options.max_commit_retries.max(1);
         // The live lanes can only serve the first attempt: a retry runs
         // because the schema moved, which is what they cannot follow.
         for attempt in 0..attempts {
             match self.commit_appends_with_taken_buffer(buffer, stem, live.take(), scratch) {
                 Err(BuildError::SchemaMoved { expected, current }) if attempt + 1 < attempts => {
-                    #[cfg(test)]
-                    self.inner.schema_rebuilds.fetch_add(1, Ordering::Relaxed);
                     warn!(
                         expected,
                         current,
                         "schema moved under the commit; rebuilding against the current one"
-                    );
-                }
-                Err(BuildError::GridMoved) if attempt + 1 < attempts => {
-                    #[cfg(test)]
-                    self.inner.grid_rebuilds.fetch_add(1, Ordering::Relaxed);
-                    warn!(
-                        "the table gained its vector grid under the commit; rebuilding against it"
                     );
                 }
                 other => return other,
@@ -3308,7 +3005,7 @@ impl SupertableWriter {
         // so `expected` cannot notice it and a stale handle would tighten
         // a column over a million committed nulls. The commit re-checks
         // the membership on every attempt — see
-        // [`CommitListMetadata::check_base`] — so the refresh here is
+        // [`CommitListMetadata::check_schema`] — so the refresh here is
         // what makes the common case a clean refusal rather than a lost
         // race.
         if let Some(storage) = self.inner.options.storage.clone() {
@@ -3358,23 +3055,20 @@ impl SupertableWriter {
     /// Body of [`Self::commit_appends_internal`] after the buffer has been
     /// taken. On `Err`, the caller restores `buffer` onto the writer. `stem`
     /// is the source label every superfile this commit produces is keyed
-    /// under, when the caller gave one. `Ok(true)` when this call published
-    /// the rows; `Ok(false)` when there were none, or the commit's token was
-    /// already committed by an earlier call.
+    /// under, when the caller gave one.
     fn commit_appends_with_taken_buffer(
         &self,
         buffer: &[BufferedBatch],
         stem: Option<&str>,
         live: Option<LiveLanes>,
         scratch: BuildScratchInputs,
-    ) -> Result<bool, BuildError> {
+    ) -> Result<(), BuildError> {
         // The schema this commit builds under: the table's, plus every
         // column the buffered batches add. Earlier batches are null-filled
         // to it, and the superfiles and the schema land in one list, which
         // is refused if the table's schema has moved since.
         let base = self.inner.manifest.load_full();
-        let built_under = base.table_schema();
-        let built_against = built_under.schema_id();
+        let built_against = base.table_schema().schema_id();
         let schema_change = union_schema(
             &base.table_schema(),
             buffer.iter().map(|b| &b.scalar),
@@ -3386,11 +3080,28 @@ impl SupertableWriter {
             None => base,
         };
         let scalar_schema = manifest.scalar_schema();
-        // A column the schema tightened after these rows were resolved
-        // refuses the whole commit here rather than building a batch Arrow
-        // rejects; the buffer is restored to the writer by the caller, as
-        // for any other failed commit.
-        let buffer = conform_buffer(buffer, &scalar_schema)?;
+        let buffer: Cow<'_, [BufferedBatch]> = if buffer
+            .iter()
+            .all(|b| b.scalar.schema().fields() == scalar_schema.fields())
+        {
+            Cow::Borrowed(buffer)
+        } else {
+            // A column the schema tightened after these rows were resolved
+            // refuses the whole commit here rather than building a batch
+            // Arrow rejects; the buffer is restored to the writer by the
+            // caller, as for any other failed commit.
+            Cow::Owned(
+                buffer
+                    .iter()
+                    .map(|b| {
+                        Ok(BufferedBatch {
+                            scalar: try_conform(&b.scalar, &scalar_schema)?,
+                            vectors: b.vectors.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<BufferedBatch>, SchemaError>>()?,
+            )
+        };
         let buffer: &[BufferedBatch] = &buffer;
 
         // Lanes fed every buffered row under the schema this commit builds
@@ -3408,7 +3119,7 @@ impl SupertableWriter {
                 // the failure.
                 match live.join() {
                     Ok(lanes) => {
-                        return self.commit_live(live, lanes, buffer, stem, built_under);
+                        return self.commit_live(live, lanes, buffer, stem, built_against);
                     }
                     Err(error) => {
                         debug!(%error, "live lane feed failed; the commit builds from the buffer");
@@ -3457,7 +3168,7 @@ impl SupertableWriter {
 
         let total_rows: usize = buffer.iter().map(|b| b.scalar.num_rows()).sum();
         if total_rows == 0 {
-            return Ok(false);
+            return Ok(());
         }
 
         // The commit's payload, read off the taken buffer before either
@@ -3481,9 +3192,6 @@ impl SupertableWriter {
             graph_ref: None,
             schema: schema_change,
             expected_schema_id: Some(built_against),
-            built_schema: Some(built_under),
-            bootstrap_grid: pending_gvi.is_some(),
-            idempotency_token: self.idempotency_token.clone(),
         };
 
         // Vector commit: same row-shard fanout as the legacy path. Each writer
@@ -3655,9 +3363,9 @@ impl SupertableWriter {
                 .as_ref()
                 .map(|_| commit_output_stats(&user_batch));
             let publish_t0 = time::Instant::now();
-            let published = self.publish_appended(user_batch, list_metadata)?;
-            if let (true, Some(stats), Some((superfiles, bytes, fts_terms))) =
-                (published, &self.op_stats, output_stats)
+            self.publish_appended(user_batch, list_metadata)?;
+            if let (Some(stats), Some((superfiles, bytes, fts_terms))) =
+                (&self.op_stats, output_stats)
             {
                 stats.add_commit_outputs(superfiles, bytes, fts_terms);
                 stats.add_planned_commit_requests(planned_data_objects(payload_bytes));
@@ -3677,42 +3385,9 @@ impl SupertableWriter {
             if self.inner.options.storage.is_some() {
                 schedule_background_storage_reclaim(Arc::clone(&self.inner));
             }
-            return Ok(published);
+            return Ok(());
         }
 
-        let user_batch =
-            self.build_scalar_superfiles(buffer, &manifest, pending_gvi.as_ref(), stem)?;
-        let superfiles = user_batch.new_entries.len();
-        // Same pre-move / post-Ok discipline as the vector arm above.
-        let output_stats = self
-            .op_stats
-            .as_ref()
-            .map(|_| commit_output_stats(&user_batch));
-        let published = self.publish_appended(user_batch, list_metadata)?;
-        if let (true, Some(stats), Some((n_superfiles, bytes, fts_terms))) =
-            (published, &self.op_stats, output_stats)
-        {
-            stats.add_commit_outputs(n_superfiles, bytes, fts_terms);
-            stats.add_planned_commit_requests(planned_data_objects(payload_bytes));
-        }
-        if self.inner.options.storage.is_some() {
-            schedule_background_storage_reclaim(Arc::clone(&self.inner));
-        }
-        debug!(superfiles, "published appended superfiles");
-
-        Ok(published)
-    }
-
-    /// Build the buffered rows of a table without vector columns into
-    /// superfiles under `manifest`, their uploads started: the build half of
-    /// an append commit, shared by [`Self::commit`] and [`Self::stage`].
-    fn build_scalar_superfiles(
-        &self,
-        buffer: &[BufferedBatch],
-        manifest: &Arc<ManifestSnapshot>,
-        pending_gvi: Option<&GlobalVectorIndex>,
-        stem: Option<&str>,
-    ) -> Result<SuperfilePublishBatch, BuildError> {
         let writer_pool = Arc::clone(&self.inner.options.writer_pool);
 
         // `scalar` is the whole buffer here: vector tables took the drain branch above, and text
@@ -3789,6 +3464,7 @@ impl SupertableWriter {
         let user_global_centroids: Option<std::sync::Arc<[f32]>> =
             if config::global().vector.user_centroids == CentroidAlignment::Global {
                 pending_gvi
+                    .as_ref()
                     .cloned()
                     .or_else(|| manifest.get_global_vector_index())
                     .filter(|g| g.grid.n_cent > 0 && g.grid.dim > 0)
@@ -3806,270 +3482,31 @@ impl SupertableWriter {
             build_piece(
                 PieceRows::Buffered(slice.as_slice()),
                 &user_options,
-                manifest,
+                &manifest,
                 user_options.vector_layout,
                 user_global_centroids.clone(),
             )
         })?;
-        prepare_user_superfile_batch(&self.inner, manifest, outputs, cell_hints, stem)
-    }
-
-    /// Stage `batch` alone: buffer it as an append does, then [`Self::stage`]
-    /// it. The writer serves this one batch, so it builds no live lanes for
-    /// it (staging builds from the buffer) and never flushes the buffer into
-    /// a commit of its own, however large the batch.
-    pub(crate) fn stage_batch(&mut self, batch: &RecordBatch) -> Result<StagedAppend, BuildError> {
-        self.live_disabled = true;
-        // A table that cannot stage at all is refused before the rows are
-        // buffered; a batch that adds a column is refused once buffered,
-        // against the schema the build sees.
-        check_stageable(&self.inner)?;
-        self.buffer_labelled(batch, SourceLabel::Unnamed)?;
-        self.stage()
-    }
-
-    /// Build and write the buffered rows' superfiles without publishing
-    /// them: the first half of an append commit, the second being
-    /// [`Self::commit_staged`]. The buffer is emptied as by a commit, and
-    /// restored on a failure.
-    ///
-    /// Refused for a table with vector columns (their commit trains and
-    /// stamps the table's cell grid, which a staged batch cannot carry), for
-    /// one with no storage (there is nowhere to put the superfiles meanwhile),
-    /// and for rows that would add a column to the schema: a schema change
-    /// rides in the commit that publishes it, so those rows are appended.
-    pub(crate) fn stage(&mut self) -> Result<StagedAppend, BuildError> {
-        let stem = self.pending_stem.take();
-        // Live lanes serve a commit of this buffer; staging builds from the
-        // buffer itself.
-        drop(self.live.take());
-        let taken = self.take_buffer();
-        match self.stage_buffer(&taken.batches, stem.as_deref(), taken.scratch()) {
-            Ok((batch, built_against)) => Ok(StagedAppend {
-                batch,
-                built_against,
-                payload_bytes: buffered_payload_bytes(&taken.batches),
-                ingest: taken.ingest,
-                staged_on: self.inner.handle_id,
-                state: AtomicU8::new(STAGED_FREE),
-            }),
-            Err(error) => {
-                self.pending_stem = stem;
-                self.restore_buffer(taken);
-                Err(error)
-            }
-        }
-    }
-
-    fn stage_buffer(
-        &self,
-        buffer: &[BufferedBatch],
-        stem: Option<&str>,
-        scratch: BuildScratchInputs,
-    ) -> Result<(SuperfilePublishBatch, u32), BuildError> {
-        let storage = check_stageable(&self.inner)?;
-        let manifest = self.inner.manifest.load_full();
-        let built_against = manifest.table_schema().schema_id();
-        if union_schema(
-            &manifest.table_schema(),
-            buffer.iter().map(|b| &b.scalar),
-            &self.inner.options.id_column,
-        )?
-        .is_some()
+        let superfiles = outputs.len();
+        let user_batch =
+            prepare_user_superfile_batch(&self.inner, &manifest, outputs, cell_hints, stem)?;
+        // Same pre-move / post-Ok discipline as the vector arm above.
+        let output_stats = self
+            .op_stats
+            .as_ref()
+            .map(|_| commit_output_stats(&user_batch));
+        self.publish_appended(user_batch, list_metadata)?;
+        if let (Some(stats), Some((n_superfiles, bytes, fts_terms))) =
+            (&self.op_stats, output_stats)
         {
-            return Err(BuildError::Unsupported(
-                "staged rows would add a column to the table's schema; append them instead".into(),
-            ));
+            stats.add_commit_outputs(n_superfiles, bytes, fts_terms);
+            stats.add_planned_commit_requests(planned_data_objects(payload_bytes));
         }
-        let buffer = conform_buffer(buffer, &manifest.scalar_schema())?;
-        if buffer.iter().all(|b| b.scalar.num_rows() == 0) {
-            return Ok((SuperfilePublishBatch::default(), built_against));
+        if self.inner.options.storage.is_some() {
+            schedule_background_storage_reclaim(Arc::clone(&self.inner));
         }
-        let _build_guard = reserve_build_scratch(
-            &self.inner.options.connection_memory_budget,
-            scratch.scalar_bytes,
-            scratch.vector_bytes,
-            scratch.fts_bytes,
-        )?;
-        let mut batch = self.build_scalar_superfiles(&buffer, &manifest, None, stem)?;
-        // Held until the commit, the superfiles' bytes would keep a whole
-        // load in memory: the reads after it fetch them from storage.
-        batch.skip_memory_fill();
-        batch.pending_cache_inserts.clear();
-        // Every superfile is written here, whether the build started its
-        // upload or left its bytes for the publish to write: the staged
-        // batch keeps none of them.
-        let uploads = mem::take(&mut batch.uploads);
-        let pending = &mut batch.pending_storage_writes;
-        let mut replaces = Vec::new();
-        bridge_on_runtime(
-            async {
-                let (written, uploaded) = tokio::join!(
-                    write_superfile_list(storage, &self.inner.options, pending, &mut replaces),
-                    await_uploads(uploads),
-                );
-                written.and(uploaded)
-            },
-            &self.inner.query_runtime(),
-        )?;
-        debug_assert!(batch.pending_storage_writes.is_empty());
-        Ok((batch, built_against))
-    }
+        debug!(superfiles, "published appended superfiles");
 
-    /// Set the idempotency token the next commit records with its rows.
-    /// Refused for a table with no storage, which keeps no list to record
-    /// it in.
-    /// The token names a write of `rows` rows: a later write reusing it
-    /// with another count is refused rather than skipped.
-    pub(crate) fn set_idempotency_token(
-        &mut self,
-        token: Option<IdempotencyToken<'_>>,
-        rows: u64,
-    ) -> Result<(), BuildError> {
-        if token.is_some() && self.inner.options.storage.is_none() {
-            return Err(BuildError::Unsupported(NO_STORAGE_FOR_TOKENS.into()));
-        }
-        self.idempotency_token = token.map(|token| token.to_owned_token(rows));
-        Ok(())
-    }
-
-    /// Publish staged appends in one commit: their superfiles join the
-    /// table together, or none do. Losing the commit race to another writer
-    /// is retried as any append's publish is, without building or writing
-    /// anything again; a commit that fails leaves `staged` free to commit
-    /// again. A staged append committed already is passed over, and one
-    /// another call is committing fails this one as write contention.
-    ///
-    /// A commit that fails once its publish began may still have landed:
-    /// the pointer write went through and only its answer was lost. The
-    /// next commit of any of those appends reads the pointer first and
-    /// passes over each append the table lists already. The listing is what
-    /// shows it, so a merge that folds those superfiles into others before
-    /// the retry leaves nothing to find, and the retry lists the rows again.
-    ///
-    /// Refused as [`BuildError::Unsupported`], with nothing published, when
-    /// a staged append was staged through another handle (another table,
-    /// or another open of this one), has superfiles that are no longer in
-    /// the table's storage (reclaimed as orphans meanwhile), or was built
-    /// under a schema other than the table's now. Those rows are staged
-    /// again.
-    pub(crate) fn commit_staged(&mut self, staged: &[StagedAppend]) -> Result<(), BuildError> {
-        let staged: Vec<&StagedAppend> = staged.iter().filter(|one| !one.is_empty()).collect();
-        if staged.is_empty() {
-            return Ok(());
-        }
-        // A handle's manifest is what tells whether an append landed, so only
-        // the handle that staged an append, or a clone of it, commits it.
-        if staged
-            .iter()
-            .any(|one| one.staged_on != self.inner.handle_id)
-        {
-            return Err(BuildError::Unsupported(
-                "a staged append was staged through another table handle; commit it through the \
-                 handle that staged it, or stage its rows again"
-                    .into(),
-            ));
-        }
-        let storage = check_stageable(&self.inner)?;
-        // Claimed for this call before anything else, so the same staged
-        // append in two commits lands in at most one; released unless the
-        // commit lands.
-        let mut claim = StagedClaim::take(&staged)?;
-        // A token this handle's table records means these rows are
-        // committed: the appends are settled as committed, and nothing is
-        // published again, whatever the schema or the superfiles' state now.
-        // A table that recorded it where this handle has not looked yet is
-        // found by the commit.
-        if let Some(token) = &self.idempotency_token
-            && self.inner.manifest.load().holds_idempotency_token(token)?
-        {
-            claim.keep();
-            return Ok(());
-        }
-        if claim.uncertain {
-            // With the claim held no other call is publishing these appends,
-            // so what the pointer names now settles whether a failed commit
-            // published them.
-            let inner = &self.inner;
-            let held = claim
-                .held
-                .iter()
-                .flat_map(|one| one.batch.new_entries.iter().map(|e| e.superfile_id))
-                .collect();
-            let listed = bridge_on_runtime(
-                async move {
-                    inner.refresh().await?;
-                    inner.manifest.load_full().listed_of(held).await
-                },
-                &inner.query_runtime(),
-            )
-            .map_err(|error| match error {
-                ManifestLoadError::PointerVanished => BuildError::TableGone,
-                error => {
-                    SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(error))
-                        .into()
-                }
-            })?;
-            claim.pass_over_listed(&listed);
-        }
-        let staged = claim.held.clone();
-        if staged.is_empty() {
-            return Ok(());
-        }
-        let current = self.inner.manifest.load().table_schema().schema_id();
-        if let Some(stale) = staged.iter().find(|one| one.built_against != current) {
-            return Err(BuildError::Unsupported(format!(
-                "a staged append was built under schema {}, and the table's is {current} now; \
-                 stage its rows again",
-                stale.built_against
-            )));
-        }
-        check_staged_superfiles_exist(storage, &staged, &self.inner.query_runtime())?;
-        let mut batch = SuperfilePublishBatch::default();
-        for one in &staged {
-            batch.absorb(one.batch.landed_copy());
-        }
-        let list_metadata = CommitListMetadata {
-            expected_schema_id: Some(current),
-            idempotency_token: self.idempotency_token.clone(),
-            ..CommitListMetadata::default()
-        };
-        let output_stats = self.op_stats.as_ref().map(|_| commit_output_stats(&batch));
-        claim.publishing();
-        let published = self.publish_appended(batch, list_metadata).map_err(
-            |error| match error {
-                BuildError::SchemaMoved { expected, current } => BuildError::Unsupported(format!(
-                    "the table's schema moved from {expected} to {current} while the staged \
-                     appends were committed; stage their rows again"
-                )),
-                error => error,
-            },
-        )?;
-        claim.keep();
-        if let Some(stats) = self.op_stats.as_ref().filter(|_| published) {
-            for one in &staged {
-                let ingest = one.ingest;
-                if ingest.rows > 0 {
-                    stats.add_ingested_write(
-                        ingest.rows,
-                        ingest.scalar_bytes,
-                        ingest.vector_bytes,
-                        ingest.fts_text_bytes,
-                    );
-                }
-            }
-            if let Some((n_superfiles, bytes, fts_terms)) = output_stats {
-                stats.add_commit_outputs(n_superfiles, bytes, fts_terms);
-            }
-            // Each staged append wrote its own superfiles, priced as its own
-            // append's would be.
-            let planned = staged
-                .iter()
-                .map(|one| planned_data_objects(one.payload_bytes))
-                .sum();
-            stats.add_planned_commit_requests(planned);
-        }
-        schedule_background_storage_reclaim(Arc::clone(&self.inner));
         Ok(())
     }
 
@@ -4077,41 +3514,26 @@ impl SupertableWriter {
     /// its term-index layer before taking its turn in the append queue, so
     /// only the manifest and root writes are serialized between appends. When
     /// the root is not one the queue published, its length is unknown until
-    /// the turn, so the layer is built then, once. False when the table
-    /// already records the publish's idempotency token, and nothing was
-    /// published.
+    /// the turn, so the layer is built then, once.
     fn publish_appended(
         &self,
         mut batch: SuperfilePublishBatch,
         list_metadata: CommitListMetadata,
-    ) -> Result<bool, BuildError> {
+    ) -> Result<(), BuildError> {
         let runtime = self.inner.query_runtime();
         let uploads = mem::take(&mut batch.uploads);
-        if self.kind != SlotKind::Shared || batch.new_entries.is_empty() {
+        if !self.shared || batch.new_entries.is_empty() {
             bridge_on_runtime(await_uploads(uploads), &runtime)?;
             return bridge_on_runtime(
                 persist_superfile_publish_batch_async(&self.inner, batch, list_metadata, None),
                 &runtime,
-            );
+            )
+            .map(drop);
         }
-        #[cfg(test)]
-        bridge_on_runtime(
-            self.inner.pause_at(PausePoint::AppendBeforePublish),
-            &runtime,
-        );
-        // A schema that already moved fails this publish, unless the table
-        // records its token: those rows are committed. A live commit's
+        // A schema that already moved fails this publish. A live commit's
         // uploads started as its pieces were built, so they are waited out
-        // before either is reported; nothing else is written for it.
-        let current = self.inner.manifest.load();
-        match list_metadata.token_committed_in(&current) {
-            Ok(false) => {}
-            held => {
-                settle_abandoned_uploads(&runtime, uploads);
-                return held.map(|_| false);
-            }
-        }
-        if let Err(error) = list_metadata.check_base(&current) {
+        // before the failure is reported; nothing else is written for it.
+        if let Err(error) = list_metadata.check_schema(&self.inner.manifest.load()) {
             settle_abandoned_uploads(&runtime, uploads);
             return Err(error.into());
         }
@@ -4189,7 +3611,7 @@ impl SupertableWriter {
         };
         let mut run = match self.inner.append_queue.lead_or_follow(&mut ticket, parked) {
             Turn::Lead(run) => run,
-            Turn::Published(result) => return result.map(|()| true),
+            Turn::Published(result) => return result,
         };
         drop(wait_span);
         let _turn_span = detail_span!("publish.turn", publishes = run.len()).entered();
@@ -4211,6 +3633,7 @@ impl SupertableWriter {
             ),
             &runtime,
         );
+        let published = published.map(drop);
         self.inner
             .append_queue
             .publish_followers(&mut ticket, &published);
@@ -4224,7 +3647,7 @@ impl Drop for SupertableWriter {
         // Release the writer slot. Uncommitted buffer is
         // intentionally lost — callers must invoke commit()
         // explicitly to publish.
-        self.inner.writer_slot.release(self.kind);
+        self.inner.writer_slot.release(self.shared);
     }
 }
 
@@ -4296,27 +3719,11 @@ impl ShardOutput {
     }
 }
 
-/// A writer's buffer, taken out of it for one commit or stage.
-struct TakenBuffer {
-    batches: Vec<BufferedBatch>,
-    scalar_bytes: usize,
-    visible_scalar_bytes: usize,
-    vector_bytes: usize,
-    fts_bytes: usize,
-    ingest: IngestTally,
-}
-
-impl TakenBuffer {
-    /// What building these batches holds in memory, to reserve.
-    fn scratch(&self) -> BuildScratchInputs {
-        BuildScratchInputs {
-            scalar_bytes: self.visible_scalar_bytes,
-            vector_bytes: self.vector_bytes,
-            fts_bytes: self.fts_bytes,
-        }
-    }
-}
-
+/// Reserve the build's estimated transient heap:
+///
+/// estimate = (2.5*scalar_raw_bytes + 6.5*vector_raw_bytes + 1.5*fts_text_raw_bytes)
+///
+/// returns `OverBudget` when a bounded budget can't fit it.
 /// The buffered bytes a commit-time build reserves its scratch for, by
 /// input class, as [`reserve_build_scratch`] weights them.
 #[derive(Clone, Copy)]
@@ -4326,11 +3733,6 @@ struct BuildScratchInputs {
     fts_bytes: usize,
 }
 
-/// Reserve the build's estimated transient heap:
-///
-/// estimate = (2.5*scalar_raw_bytes + 6.5*vector_raw_bytes + 1.5*fts_text_raw_bytes)
-///
-/// returns `OverBudget` when a bounded budget can't fit it.
 fn reserve_build_scratch(
     budget: &Arc<ConnectionMemoryBudget>,
     scalar_bytes: usize,
@@ -4614,7 +4016,7 @@ impl LiveLanes {
                 // A panic is caught here and reported as the lane's error: a
                 // pool with no panic handler aborts the process on a spawned
                 // job's panic.
-                let fed = catch_panic("live lane feed", || {
+                let fed = catch_unwind(AssertUnwindSafe(|| {
                     timed_kernel(&stats, || {
                         lane.builder.set_spill_threshold_bytes(threshold);
                         let mut base = first_row;
@@ -4646,8 +4048,8 @@ impl LiveLanes {
                         Ok::<(), BuildError>(())
                     })
                     .map(|()| lane)
-                })
-                .unwrap_or_else(|| Err(BuildError::Store("a live lane's feed panicked".into())));
+                }))
+                .unwrap_or_else(|_| Err(BuildError::Store("a live lane's feed panicked".into())));
                 // The receiver is gone only if the writer was dropped
                 // mid-feed; there is nobody left to tell.
                 let _ = tx.send((i, fed));
@@ -4763,33 +4165,6 @@ fn id_bounds<'a>(
     Ok((id_min, id_max, n_docs))
 }
 
-/// Map a build's finished `output` as zero-copy `Bytes` backed by the file
-/// ([`mmap_temp_file_bytes`]). On a table with a disk cache the file is
-/// charged to the table's disk budget for as long as it is the bytes' own:
-/// until the cache takes it over as a cache file, or the bytes drop. The
-/// charge never waits and never refuses the build: a file past the temp
-/// files' share of the budget is left uncounted.
-fn seal_build_output(options: &SupertableOptions, output: NamedTempFile) -> io::Result<Bytes> {
-    let charge = match options.disk_cache.as_ref() {
-        Some(cache) => {
-            let bytes = output.as_file().metadata()?.len();
-            let mut charge = cache.scratch_charge();
-            if charge.adopt(bytes) {
-                Some(charge)
-            } else {
-                debug!(
-                    bytes,
-                    "build output not counted against the disk budget: temp files hold their \
-                     share of it"
-                );
-                None
-            }
-        }
-        None => None,
-    };
-    mmap_charged_temp_file_bytes(output, charge)
-}
-
 /// Finish a fed shard builder into its superfile bytes and gather what the
 /// publish needs from it.
 ///
@@ -4806,10 +4181,10 @@ fn seal_shard(
     head_sink: Option<(term_index::HeadSink, usize)>,
     id_bounds: (i128, i128, u64),
     scalar_stats: HashMap<FieldId, ScalarStatsAgg>,
-    options: &SupertableOptions,
 ) -> Result<ShardOutput, BuildError> {
     let (id_min, id_max, n_docs) = id_bounds;
-    let mut output = NamedTempFile::new_in(options.scratch_dir())
+    let scratch_root = scratch_root();
+    let mut output = NamedTempFile::new_in(&scratch_root)
         .map_err(|error| BuildError::Store(format!("shard temp create: {error}")))?;
     {
         let mut writer = BufWriter::new(output.as_file_mut());
@@ -4820,7 +4195,7 @@ fn seal_shard(
     }
     // The file stays behind the bytes: a publish to local-filesystem
     // storage links it into place instead of writing the superfile again.
-    let bytes = seal_build_output(options, output)
+    let bytes = mmap_temp_file_bytes(output)
         .map_err(|error| BuildError::Store(format!("shard mmap: {error}")))?;
     let term_contribution = head_sink
         .map(|(sink, _)| sink.into_contribution(superfile_id, id_min))
@@ -4920,14 +4295,7 @@ fn build_piece(
     // `from_batches` borrows them. A column the file leaves out has none.
     let stored_refs: Vec<&RecordBatch> = stored_scalars.iter().collect();
     let scalar_stats = ScalarStatsAgg::from_batches(&stored, &stored_refs);
-    seal_shard(
-        builder,
-        superfile_id,
-        head_sink,
-        bounds,
-        scalar_stats,
-        options,
-    )
+    seal_shard(builder, superfile_id, head_sink, bounds, scalar_stats)
 }
 
 /// The sink a shard build hands its terms to, with the head depth, when
@@ -5581,14 +4949,13 @@ async fn write_superfile_terms(
                 // A term the dictionary lists but no cursor could describe
                 // keeps its presence and is given the ceiling that prunes
                 // nothing rather than one that could be wrong.
-                let (df, bound, location, tail, head, buckets) = match fact {
+                let (df, bound, location, tail, head) = match fact {
                     Some(f) => (
                         f.df,
                         f.bound,
                         term_index::Location::from_dict_value(f.entry),
                         f.head.tail,
                         f.head.docs,
-                        Some(f.head.buckets),
                     ),
                     None => (
                         0,
@@ -5596,18 +4963,9 @@ async fn write_superfile_terms(
                         term_index::Location::None,
                         f32::INFINITY,
                         Vec::new(),
-                        None,
                     ),
                 };
-                writer.push_with_buckets(
-                    &column_id.term_key(term),
-                    df,
-                    bound,
-                    location,
-                    tail,
-                    &head,
-                    buckets.as_deref(),
-                )?;
+                writer.push(&column_id.term_key(term), df, bound, location, tail, &head)?;
             }
             let done = n_in_chunk < TERM_INDEX_BATCH_TERMS;
             after = last_term;
@@ -5665,16 +5023,12 @@ pub(super) fn prepare_superfile(
 pub(super) fn prepare_superfile_named(
     inner: &SupertableInner,
     manifest: &ManifestSnapshot,
-    mut shard: ShardOutput,
+    shard: ShardOutput,
     stem: Option<&str>,
 ) -> Result<Option<PreparedSuperfile>, BuildError> {
     if shard.n_docs == 0 {
         return Ok(None);
     }
-    // A merge folds its statistics batch by batch, and the tables grow as
-    // they fold: hold the superfile's tables to their budget, as a build
-    // from rows does as it counts them.
-    ScalarStatsAgg::fit_value_tables(&mut shard.scalar_stats);
 
     let uri = SuperfileUri::new_v4();
 
@@ -5808,33 +5162,7 @@ fn finish_superfile_entry(
     Ok(Arc::new(staged))
 }
 
-/// The buffered batches at `scalar_schema`: borrowed when every one is
-/// already at it, conformed copies otherwise, refused when a batch cannot be
-/// brought to it.
-fn conform_buffer<'a>(
-    buffer: &'a [BufferedBatch],
-    scalar_schema: &Arc<Schema>,
-) -> Result<Cow<'a, [BufferedBatch]>, SchemaError> {
-    if buffer
-        .iter()
-        .all(|b| b.scalar.schema().fields() == scalar_schema.fields())
-    {
-        return Ok(Cow::Borrowed(buffer));
-    }
-    buffer
-        .iter()
-        .map(|b| {
-            Ok(BufferedBatch {
-                scalar: try_conform(&b.scalar, scalar_schema)?,
-                vectors: b.vectors.clone(),
-            })
-        })
-        .collect::<Result<Vec<BufferedBatch>, SchemaError>>()
-        .map(Cow::Owned)
-}
-
 /// Collected superfile entries + pending storage/cache writes for one publish.
-#[derive(Default)]
 pub(super) struct SuperfilePublishBatch {
     new_entries: Vec<Arc<SuperfileEntry>>,
     to_remove: Vec<Arc<SuperfileEntry>>,
@@ -5850,257 +5178,6 @@ pub(super) struct SuperfilePublishBatch {
     /// Superfile uploads already under way, started as each superfile was
     /// sealed; every one must land before the publish lists them.
     uploads: Vec<SuperfileUpload>,
-}
-
-/// An append's superfiles, built and written but not yet in the table: what
-/// [`crate::Supertable::stage`] returns and
-/// [`crate::Supertable::commit_staged`] publishes.
-///
-/// Staging is the build half of an append commit and committing the publish
-/// half, split so that many batches - staged one after another, or on
-/// several threads - land in the table in one commit instead of one commit
-/// each. A staged batch is a commit in flight for as long as it waits: its
-/// superfiles are in the table's storage and no manifest lists them, which is
-/// how a garbage-collection sweep tells an orphan, so a caller running `gc`
-/// on the table meanwhile gives it a safety gap longer than any batch waits
-/// between its stage and its commit (`optimize` uses a day). That gap is the
-/// guarantee: a commit checks that the superfiles are still in storage, which
-/// catches a batch that waited past a sweep, but a sweep can still delete one
-/// between that check and the publish, and the table then lists a superfile
-/// its reads fail on.
-///
-/// Only the handle that staged it, or a clone of that handle, commits a
-/// staged append: its manifest is the one that tells whether the append
-/// landed already.
-///
-/// A staged append holds its superfiles' term-index contributions, spilled
-/// to local scratch for a large batch, until it is dropped: drop each once
-/// it is committed.
-pub struct StagedAppend {
-    batch: SuperfilePublishBatch,
-    /// The schema the superfiles were built under; the commit is refused if
-    /// the table's has moved since.
-    built_against: u32,
-    /// The staged rows' payload, which prices the commit's writes as an
-    /// append's are (see [`planned_data_objects`]).
-    payload_bytes: u64,
-    ingest: IngestTally,
-    /// The handle that staged it; another one refuses to commit it.
-    staged_on: SupertableHandleId,
-    /// [`STAGED_FREE`], [`STAGED_COMMITTING`] while a commit holds it,
-    /// [`STAGED_COMMITTED`] once that commit lands, or [`STAGED_UNCERTAIN`]
-    /// after a commit that may have landed, so the batch's superfiles are
-    /// listed once.
-    state: AtomicU8,
-}
-
-/// A staged append no commit holds.
-const STAGED_FREE: u8 = 0;
-/// A staged append a commit holds while it publishes.
-const STAGED_COMMITTING: u8 = 1;
-/// A staged append whose commit landed.
-const STAGED_COMMITTED: u8 = 2;
-/// A staged append no commit holds, whose last commit failed once its
-/// publish began: the pointer write may have landed with only its answer
-/// lost, so the next commit reads the pointer before publishing it again.
-const STAGED_UNCERTAIN: u8 = 3;
-
-impl StagedAppend {
-    /// Rows the staged superfiles hold.
-    pub fn rows(&self) -> u64 {
-        self.ingest.rows
-    }
-
-    /// Whether nothing was staged (the batch had no rows).
-    pub fn is_empty(&self) -> bool {
-        self.batch.new_entries.is_empty()
-    }
-}
-
-impl fmt::Debug for StagedAppend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StagedAppend")
-            .field("superfiles", &self.batch.new_entries.len())
-            .field("rows", &self.ingest.rows)
-            .field("built_against", &self.built_against)
-            .field(
-                "state",
-                &match self.state.load(Ordering::Acquire) {
-                    STAGED_FREE => "staged",
-                    STAGED_COMMITTING => "committing",
-                    STAGED_UNCERTAIN => "uncertain",
-                    _ => "committed",
-                },
-            )
-            .finish()
-    }
-}
-
-/// The staged appends one [`SupertableWriter::commit_staged`] call holds:
-/// released when it is dropped, unless [`Self::keep`] says they landed.
-struct StagedClaim<'a> {
-    /// The appends this call publishes.
-    held: Vec<&'a StagedAppend>,
-    /// Whether any held append was [`STAGED_UNCERTAIN`] when taken, until a
-    /// pointer read settles which of them landed.
-    uncertain: bool,
-    /// Whether the publish began, after which a failure may have landed.
-    publishing: bool,
-}
-
-impl<'a> StagedClaim<'a> {
-    /// Claim every one of `staged` not committed already, or none: refused
-    /// as write contention when another commit holds one.
-    fn take(staged: &[&'a StagedAppend]) -> Result<Self, BuildError> {
-        let mut claim = StagedClaim {
-            held: Vec::with_capacity(staged.len()),
-            uncertain: false,
-            publishing: false,
-        };
-        for &one in staged {
-            let mut expected = STAGED_FREE;
-            loop {
-                match one.state.compare_exchange(
-                    expected,
-                    STAGED_COMMITTING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        claim.uncertain |= expected == STAGED_UNCERTAIN;
-                        claim.held.push(one);
-                        break;
-                    }
-                    Err(STAGED_COMMITTED) => break,
-                    Err(now @ (STAGED_FREE | STAGED_UNCERTAIN)) => expected = now,
-                    // `claim` drops here, releasing the ones this call took.
-                    Err(_) => return Err(BuildError::WriteContention),
-                }
-            }
-        }
-        Ok(claim)
-    }
-
-    /// Pass over each held append whose superfiles are among `listed`, the
-    /// ids the table lists now: a commit that failed published it anyway. It
-    /// is committed, and this call publishes the rest. An append's
-    /// superfiles are listed by one commit, so any one of them listed means
-    /// all were. The rest are settled as not published, so a failure before
-    /// this call's own publish releases them free.
-    fn pass_over_listed(&mut self, listed: &FxHashSet<Uuid>) {
-        self.held.retain(|one| {
-            let Some(superfile_id) = one
-                .batch
-                .new_entries
-                .iter()
-                .map(|e| e.superfile_id)
-                .find(|id| listed.contains(id))
-            else {
-                return true;
-            };
-            warn!(
-                %superfile_id,
-                "staged append already published by a commit that failed; not committing it again"
-            );
-            one.state.store(STAGED_COMMITTED, Ordering::Release);
-            false
-        });
-        self.uncertain = false;
-    }
-
-    /// The publish begins: from here a failure may have landed.
-    fn publishing(&mut self) {
-        self.publishing = true;
-    }
-
-    /// The commit landed: the appends are committed.
-    fn keep(mut self) {
-        for one in self.held.drain(..) {
-            one.state.store(STAGED_COMMITTED, Ordering::Release);
-        }
-    }
-}
-
-impl Drop for StagedClaim<'_> {
-    fn drop(&mut self) {
-        // An append taken uncertain stays so until a commit settles it. The
-        // others share the flag only when the pointer read that settles it
-        // failed, which costs their next commit one pointer read.
-        let released = if self.uncertain || self.publishing {
-            STAGED_UNCERTAIN
-        } else {
-            STAGED_FREE
-        };
-        for one in &self.held {
-            one.state.store(released, Ordering::Release);
-        }
-    }
-}
-
-/// The table's storage, when the table can stage an append: it has storage
-/// to hold the superfiles until the commit, and no vector columns (their
-/// commit trains and stamps the cell grid, which a staged batch cannot
-/// carry).
-fn check_stageable(inner: &SupertableInner) -> Result<&Arc<dyn StorageProvider>, BuildError> {
-    let Some(storage) = &inner.options.storage else {
-        return Err(BuildError::Unsupported(
-            "staging an append needs a storage-backed table".into(),
-        ));
-    };
-    if !inner.manifest.load().vector_configs().is_empty() {
-        return Err(BuildError::Unsupported(
-            "staging an append is not available on a table with vector columns".into(),
-        ));
-    }
-    Ok(storage)
-}
-
-/// Refuse `staged` unless every superfile it would list is in `storage`: one
-/// that waited past a `gc` sweep's safety gap had its superfiles deleted as
-/// orphans, and published would list superfiles no read can open. Best
-/// effort: the check is not atomic with the publish, so a sweep that runs
-/// between them still deletes a superfile the commit then lists. Committing
-/// well within the safety gap is what keeps them.
-fn check_staged_superfiles_exist(
-    storage: &Arc<dyn StorageProvider>,
-    staged: &[&StagedAppend],
-    runtime: &Runtime,
-) -> Result<(), BuildError> {
-    let keys: Vec<String> = staged
-        .iter()
-        .flat_map(|one| one.batch.new_entries.iter())
-        .map(|entry| entry.storage_path())
-        .collect();
-    let heads = keys.into_iter().map(|key| {
-        let storage = Arc::clone(storage);
-        async move {
-            storage
-                .head(&key)
-                .await
-                .map(drop)
-                .map_err(|error| (key, error))
-        }
-    });
-    let missing = bridge_on_runtime(
-        async {
-            stream::iter(heads)
-                .buffer_unordered(commit_write_concurrency().get())
-                .filter_map(|head| async move { head.err() })
-                .collect::<Vec<_>>()
-                .await
-        },
-        runtime,
-    );
-    let Some((key, error)) = missing.into_iter().next() else {
-        return Ok(());
-    };
-    Err(match error {
-        StorageError::NotFound { .. } => BuildError::Unsupported(format!(
-            "staged superfile {key} is not in this table's storage: the batch waited past a \
-             garbage-collection sweep that reclaimed it; stage its rows again"
-        )),
-        error => SupertableCommitError::from(error).into(),
-    })
 }
 
 /// A superfile upload running on the IO runtime.
@@ -6137,27 +5214,6 @@ impl SuperfilePublishBatch {
             .extend(other.pending_store_inserts);
         self.term_contributions.extend(other.term_contributions);
         self.uploads.extend(other.uploads);
-    }
-
-    /// A copy for a publish of superfiles already written, so a staged
-    /// batch can be committed again after a failed commit. Carries no bytes
-    /// and no cache fills: a staged batch keeps none (see
-    /// [`SupertableWriter::stage`]).
-    fn landed_copy(&self) -> SuperfilePublishBatch {
-        debug_assert!(self.uploads.is_empty(), "a staged batch holds no uploads");
-        debug_assert!(
-            self.pending_storage_writes.is_empty(),
-            "a staged batch's superfiles are written when it is staged"
-        );
-        SuperfilePublishBatch {
-            new_entries: self.new_entries.clone(),
-            to_remove: self.to_remove.clone(),
-            pending_storage_writes: Vec::new(),
-            pending_cache_inserts: Vec::new(),
-            pending_store_inserts: Vec::new(),
-            term_contributions: self.term_contributions.clone(),
-            uploads: Vec::new(),
-        }
     }
 
     /// Skip the in-memory reader-cache fill. Only for a storage-backed table,
@@ -6543,21 +5599,19 @@ pub(super) fn prepare_user_superfile_batch(
         .install(|| prepare_user_superfile_batch_in_scope(inner, manifest, outputs, hints, stem))
 }
 
-/// Publish `batch`. False when the table already records the batch's
-/// idempotency token from an earlier call, which committed these rows: this
-/// call publishes nothing, and the superfiles it uploaded are left for the
-/// orphan sweep.
+/// Publish `batch`, returning the term-index root of the manifest it
+/// published, if any.
 pub(super) async fn persist_superfile_publish_batch_async(
     inner: &SupertableInner,
     batch: SuperfilePublishBatch,
     list_metadata: CommitListMetadata,
     reserved_layers: Option<&mut [ReservedSegment]>,
-) -> Result<bool, BuildError> {
+) -> Result<Option<RoutingRef>, BuildError> {
     if batch.new_entries.is_empty() {
-        return Ok(true);
+        return Ok(None);
     }
     if let Some(storage) = inner.options.storage.as_ref().cloned() {
-        let landing = persist_commit_with_layer_async(
+        let new_manifest = persist_commit_with_layer_async(
             inner,
             storage,
             batch.new_entries,
@@ -6570,11 +5624,8 @@ pub(super) async fn persist_superfile_publish_batch_async(
         )
         .await
         .map_err(BuildError::from)?;
-        let new_manifest = match landing {
-            CommitLanding::Published(manifest) => manifest,
-            CommitLanding::TokenHeld => return Ok(false),
-        };
-        inner.advance_manifest(new_manifest);
+        let published_root = new_manifest.term_index_ref().cloned();
+        inner.manifest.store(new_manifest);
         apply_pending_store_inserts(inner, batch.pending_store_inserts);
         // Already async — await the warm-cache fill directly. Do NOT call
         // `warm_cache_after_commit` here: its sync `block_in_place` + nested
@@ -6589,11 +5640,17 @@ pub(super) async fn persist_superfile_publish_batch_async(
         ) {
             cache.sweep_for_budget(budget);
         }
-        return Ok(true);
+        return Ok(published_root);
     }
-    // Checked before the bytes go in, so a refused commit inserts nothing;
-    // checked again below against the manifest it actually replaces.
-    list_metadata.check_base(&inner.manifest.load())?;
+    let old = inner.manifest.load();
+    list_metadata.check_schema(&old)?;
+    // Local (no-storage) path: stamp list metadata onto the OCC base, then
+    // append — `with_appended` preserves the stamped fields.
+    let new = if list_metadata.is_empty() {
+        old.with_appended(batch.new_entries)
+    } else {
+        list_metadata.apply(&old).with_appended(batch.new_entries)
+    };
     // Insert the bytes BEFORE publishing the manifest, and fail on error:
     // with no storage attached the in-memory store is the ONLY copy, so
     // publishing first would expose entries whose bytes a reader can't
@@ -6607,18 +5664,9 @@ pub(super) async fn persist_superfile_publish_batch_async(
             .insert(uri, bytes)
             .map_err(|e| BuildError::Store(format!("store insert for {uri:?}: {e}")))?;
     }
-    // Local (no-storage) path: stamp list metadata onto the manifest this
-    // replaces, then append — `with_appended` preserves the stamped fields.
-    inner.update_manifest(|old| {
-        list_metadata.check_base(old)?;
-        let entries = batch.new_entries.clone();
-        Ok::<_, BuildError>(if list_metadata.is_empty() {
-            old.with_appended(entries)
-        } else {
-            list_metadata.apply(old).with_appended(entries)
-        })
-    })?;
-    Ok(true)
+    let published_root = new.term_index_ref().cloned();
+    inner.manifest.store(Arc::new(new));
+    Ok(published_root)
 }
 
 /// Rayon pool for hidden-maintenance CPU work (cell-split planning, child
@@ -6758,270 +5806,8 @@ fn drain_epoch_id(
     hasher.finalize().to_hex().to_string()
 }
 
-/// Directory, under a table's scratch directory, of its drains' spills: one
-/// subdirectory per drain epoch.
-const DRAIN_SCRATCH_SUBDIR: &str = "infino-drain";
-
-/// Share of the scratch disk a drain or merge leaves free, in divisor form
-/// (`total / this`): temp files that would eat into it are not written.
-const SCRATCH_DISK_RESERVE_DIVISOR: u64 = 20;
-
-/// Name prefix of the temp files a build makes in a scratch folder and
-/// deletes when it is done (the `tempfile` crate's).
-const UNFINISHED_TEMP_FILE_PREFIX: &str = ".tmp";
-
-/// Where `options`' table keeps its drain epochs: beside its disk cache when
-/// it has one, else under the process scratch root.
-fn drain_scratch_parent(options: &SupertableOptions) -> PathBuf {
-    options.resumable_scratch_dir().join(DRAIN_SCRATCH_SUBDIR)
-}
-
-fn drain_scratch_dir(options: &SupertableOptions, epoch_id: &str) -> PathBuf {
-    drain_scratch_parent(options).join(epoch_id)
-}
-
-/// Where a drain epoch's spill lived before drains kept it with their table.
-fn legacy_drain_scratch_dir(epoch_id: &str) -> PathBuf {
-    scratch_root().join(DRAIN_SCRATCH_SUBDIR).join(epoch_id)
-}
-
-/// Make `scratch` the epoch's spill directory, created if absent. An epoch
-/// whose spill is still at the process scratch root, where drains kept it
-/// before, is moved here, so a drain stopped before an upgrade resumes
-/// instead of spilling its batches again. Then, when the table has a scratch
-/// directory of its own, every other epoch in it is removed: a table's
-/// checkpoint names only one epoch, so the rest can never resume. Under the
-/// shared process scratch root the other epochs may be other tables', so
-/// they are left alone.
-fn prepare_drain_scratch(
-    options: &SupertableOptions,
-    epoch_id: &str,
-    scratch: &Path,
-) -> Result<(), BuildError> {
-    let legacy = legacy_drain_scratch_dir(epoch_id);
-    if legacy != scratch && !scratch.exists() && legacy.exists() {
-        if let Some(parent) = scratch.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| BuildError::Store(format!("drain scratch create: {error}")))?;
-        }
-        match fs::rename(&legacy, scratch) {
-            Ok(()) => info!(
-                from = %legacy.display(),
-                to = %scratch.display(),
-                "[supertable drain] moved this drain's spill beside its table"
-            ),
-            Err(error) => warn!(
-                from = %legacy.display(),
-                %error,
-                "[supertable drain] could not move this drain's spill; its batches are spilled again"
-            ),
-        }
-    }
-    fs::create_dir_all(scratch)
-        .map_err(|error| BuildError::Store(format!("drain scratch create: {error}")))?;
-    let Some(cache) = options.disk_cache.as_ref() else {
-        return Ok(());
-    };
-    let Ok(listing) = fs::read_dir(drain_scratch_parent(options)) else {
-        return Ok(());
-    };
-    for entry in listing.flatten() {
-        if entry.file_name() == epoch_id || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let path = entry.path();
-        match fs::remove_dir_all(&path) {
-            Ok(()) => {
-                // What the spill was charged on the disk budget goes with it.
-                drop(cache.take_parked_scratch(&path));
-                info!(
-                    path = %path.display(),
-                    "[supertable drain] removed the spill of an earlier drain that cannot resume"
-                );
-            }
-            Err(error) => {
-                warn!(path = %path.display(), %error, "[supertable drain] could not remove an earlier drain's spill")
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Whether `needed` bytes of temp files fit on a scratch disk with `free`
-/// of `total` bytes free, leaving `total / SCRATCH_DISK_RESERVE_DIVISOR`
-/// free after them.
-pub(in crate::supertable) fn scratch_disk_fits(free: u64, total: u64, needed: u64) -> bool {
-    needed.saturating_add(total / SCRATCH_DISK_RESERVE_DIVISOR) <= free
-}
-
-/// Bytes of temp files a scratch disk with `free` of `total` bytes free
-/// takes before they eat into its reserve.
-fn scratch_disk_room(free: u64, total: u64) -> u64 {
-    free.saturating_sub(total / SCRATCH_DISK_RESERVE_DIVISOR)
-}
-
-/// Delete the temp files in `dir` that a build was writing when its process
-/// died. Best-effort: one that cannot be removed is counted with the rest.
-fn remove_unfinished_temp_files(dir: &Path) {
-    let Ok(listing) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in listing.flatten() {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(UNFINISHED_TEMP_FILE_PREFIX))
-        {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// Bytes of the files under `dir`, the folders within it included.
-fn dir_bytes(dir: &Path) -> io::Result<u64> {
-    let mut bytes = 0u64;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let meta = entry.metadata()?;
-        bytes += if meta.is_dir() {
-            dir_bytes(&entry.path())?
-        } else {
-            meta.len()
-        };
-    }
-    Ok(bytes)
-}
-
-/// A drain epoch's spill folder and what its files are charged on the
-/// table's disk budget, the one its disk cache keeps to. The bytes are
-/// given back once the folder is deleted. A drain that ends with the folder
-/// still on disk parks them with the cache, so the spill stays counted
-/// until the next drain takes it over.
-struct DrainScratch {
-    path: PathBuf,
-    /// `None` when the table has no disk cache, or its budget could never
-    /// hold this drain's temp files: only the disk's free space limits them.
-    charge: Option<ScratchCharge>,
-}
-
-impl DrainScratch {
-    /// The spill folder at `path` with whatever an earlier drain left
-    /// parked for it.
-    fn parked(options: &SupertableOptions, path: PathBuf) -> Self {
-        let charge = options
-            .disk_cache
-            .as_ref()
-            .map(|cache| cache.take_parked_scratch(&path));
-        Self { path, charge }
-    }
-
-    /// Delete the spill folder at `path` and give back what an earlier drain
-    /// left parked for it.
-    fn remove_folder(options: &SupertableOptions, path: PathBuf) {
-        Self::parked(options, path).remove();
-    }
-
-    /// Charge the folder for the files it holds now: one walk corrects what
-    /// an earlier drain left parked, and after a restart, when nothing is
-    /// parked, charges a resumed spill in full. Called once the resume has
-    /// cut the spill back to its last checkpoint, so a batch that was being
-    /// written when the process died is not counted before it is replayed.
-    /// Temp files a build was writing then are removed first: nothing
-    /// resumes from them.
-    async fn count_folder(&mut self) -> Result<(), BuildError> {
-        if self.charge.is_none() {
-            return Ok(());
-        }
-        let folder = self.path.clone();
-        let on_disk = spawn_blocking(move || {
-            remove_unfinished_temp_files(&folder);
-            dir_bytes(&folder)
-        })
-        .await
-        .map_err(|error| BuildError::Store(format!("drain scratch size: {error}")))?
-        .map_err(|error| BuildError::Store(format!("drain scratch size: {error}")))?;
-        let charged = self.charge.as_mut().map_or(0, |charge| {
-            charge.shrink_to(on_disk);
-            charge.bytes()
-        });
-        self.grow(on_disk - charged, "before resuming its spill")
-            .await
-    }
-
-    /// Bytes charged for the folder now.
-    fn charged(&self) -> u64 {
-        self.charge.as_ref().map_or(0, ScratchCharge::bytes)
-    }
-
-    /// Charge `more` bytes the drain writes next, evicting cache files to
-    /// make room; `before` names the step for the error. Without room right
-    /// now the drain stops with [`BuildError::ScratchFull`]. When the budget
-    /// could not hold the drain's temp files even with no others charged,
-    /// waiting cannot help: the charge is dropped with a warning and the
-    /// drain goes on within the disk's free space alone, so a table whose
-    /// budget is smaller than one commit's spill still drains.
-    async fn grow(&mut self, more: u64, before: &str) -> Result<(), BuildError> {
-        let Some(charge) = self.charge.as_mut() else {
-            return Ok(());
-        };
-        match charge.try_grow(more).await {
-            ScratchRoom::Charged => Ok(()),
-            ScratchRoom::NoRoom(error) => Err(BuildError::ScratchFull(format!(
-                "drain stopped {before}: its table's disk budget has no room for {more} more \
-                 bytes of temp files ({error}); its spill stays on disk and the next drain goes \
-                 on from it"
-            ))),
-            ScratchRoom::NeverFits(error) => {
-                warn!(
-                    needed_bytes = charge.bytes().saturating_add(more),
-                    %error,
-                    "[supertable drain] the table's disk budget is too small for this drain's \
-                     temp files, which are one commit's spill at the least; they are not \
-                     counted against it and only the disk's free space limits them"
-                );
-                self.charge = None;
-                Ok(())
-            }
-        }
-    }
-
-    /// Stop charging the folder's files: the shard files left in it are
-    /// about to be linked into the disk cache, which charges them as its own.
-    fn hand_over_to_cache(&mut self) {
-        if let Some(charge) = self.charge.as_mut() {
-            charge.shrink_to(0);
-        }
-    }
-
-    /// Delete the folder, then give its bytes back. A folder that cannot be
-    /// deleted keeps them parked.
-    fn remove(mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.path)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            warn!("drain local checkpoint cleanup failed: {error}");
-            return;
-        }
-        drop(self.charge.take());
-    }
-}
-
-impl Drop for DrainScratch {
-    fn drop(&mut self) {
-        if let Some(charge) = self.charge.take() {
-            charge.park(&self.path);
-        }
-    }
-}
-
-/// Bytes one spilled row of `column` takes in a drain's spill, or `None` when
-/// `options` has no such vector column.
-fn drain_spill_row_bytes(options: &SupertableOptions, column: &str) -> Option<u64> {
-    let vc = options
-        .vector_columns
-        .iter()
-        .find(|vc| vc.column == column)?;
-    Some(record_bytes(vc.dim, vc.dim.div_ceil(u8::BITS as usize), vc.rerank_codec) as u64)
+fn drain_scratch_dir(epoch_id: &str) -> PathBuf {
+    scratch_root().join("infino-drain").join(epoch_id)
 }
 
 fn drain_local_checkpoint_path(scratch: &Path) -> PathBuf {
@@ -7080,31 +5866,6 @@ fn save_drain_local_checkpoint(
         .and_then(|directory| directory.sync_all())
         .map_err(|error| BuildError::Store(format!("drain checkpoint dir fsync: {error}")))?;
     Ok(())
-}
-
-/// The user superfiles the drain in progress on `hidden` reads, by id; empty
-/// when no drain is in progress. Compaction keeps them out of merges with
-/// any other superfile until that drain finishes (see
-/// `split_stats_by_drain_state`).
-pub(in crate::supertable) async fn pending_drain_sources(
-    hidden: &SupertableInner,
-) -> Result<HashSet<Uuid>, BuildError> {
-    let Some(state) = load_drain_remote_checkpoint(hidden).await? else {
-        return Ok(HashSet::new());
-    };
-    state
-        .checkpoint
-        .sources
-        .iter()
-        .map(|source| {
-            Uuid::parse_str(&source.superfile_id).map_err(|e| {
-                BuildError::Store(format!(
-                    "drain checkpoint names superfile {:?}: {e}",
-                    source.superfile_id
-                ))
-            })
-        })
-        .collect()
 }
 
 async fn load_drain_remote_checkpoint(
@@ -7208,256 +5969,6 @@ async fn create_drain_remote_checkpoint(
     };
     save_drain_remote_checkpoint(inner, &mut state).await?;
     Ok(state)
-}
-
-/// Share of the room a drain has for temp files that its spill may fill, in
-/// divisor form (`room / this`). The rest holds what the drain writes after
-/// the spill. Each cell's files are written beside its spill, which is
-/// removed once they are, and a cell is about the size of its spill. Then
-/// every shard file is written before the first is uploaded, and a cell's
-/// files are removed only after its shard is uploaded, so at the peak the
-/// folder holds every cell and every shard, a shard being its cells packed:
-/// twice the spill. A drain therefore charges its spill once more before
-/// it builds its cells.
-const DRAIN_SPILL_ROOM_DIVISOR: u64 = 2;
-
-/// What held a drain to fewer rows than were waiting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DrainRowLimit {
-    /// `vector.drain_max_rows`.
-    Configured,
-    /// What the free space on the scratch disk can spill.
-    ScratchDisk,
-    /// What the table's disk budget has left for temp files.
-    DiskBudget,
-}
-
-impl DrainRowLimit {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Configured => "vector.drain_max_rows",
-            Self::ScratchDisk => "scratch disk free space",
-            Self::DiskBudget => "disk budget room for temp files",
-        }
-    }
-}
-
-/// The most rows a new drain takes on: the least of `configured` when it is
-/// set (`0` is unset), and what `disk_room` and `budget_room`, each divided
-/// by [`DRAIN_SPILL_ROOM_DIVISOR`], hold at `spill_row_bytes` per spilled
-/// row. `disk_room` is `None` when the scratch disk does not limit the
-/// drain (see [`drain_disk_room`]), and `budget_room` when the table has no
-/// disk cache; either then sets no limit. `None` when nothing limits the
-/// drain.
-fn drain_row_limit(
-    configured: u64,
-    disk_room: Option<u64>,
-    budget_room: Option<u64>,
-    spill_row_bytes: u64,
-) -> Option<(u64, DrainRowLimit)> {
-    let rows = |room: u64| room / DRAIN_SPILL_ROOM_DIVISOR / spill_row_bytes.max(1);
-    let configured = (configured > 0).then_some((configured, DrainRowLimit::Configured));
-    let disk = disk_room.map(|room| (rows(room), DrainRowLimit::ScratchDisk));
-    let budget = budget_room.map(|room| (rows(room), DrainRowLimit::DiskBudget));
-    [configured, disk, budget]
-        .into_iter()
-        .flatten()
-        .min_by_key(|(limit, _)| *limit)
-}
-
-/// The oldest of `sources` (sorted by `birth_version`) a drain of at most
-/// `limit` rows takes, counting `copies_per_row` spilled copies of each row.
-/// Whole commit versions only: commit A marks every version up to the
-/// drain's newest as drained, so a version split across two drains would be
-/// marked drained with part of its rows left out. The first version is
-/// always taken, however many rows it has, so every drain makes progress.
-/// Returns the taken sources and the rows they hold.
-fn take_drain_sources(
-    sources: Vec<Arc<SuperfileEntry>>,
-    limit: u64,
-    copies_per_row: f32,
-) -> (Vec<Arc<SuperfileEntry>>, u64) {
-    debug_assert!(
-        sources
-            .windows(2)
-            .all(|w| w[0].birth_version <= w[1].birth_version)
-    );
-    let spilled = |rows: u64| (rows as f64 * f64::from(copies_per_row.max(1.0))) as u64;
-    let mut taken: Vec<Arc<SuperfileEntry>> = Vec::with_capacity(sources.len());
-    let mut rows = 0u64;
-    let mut sources = sources.into_iter().peekable();
-    while let Some(first) = sources.peek() {
-        let version = first.birth_version;
-        let mut group = Vec::new();
-        while let Some(source) = sources.next_if(|s| s.birth_version == version) {
-            group.push(source);
-        }
-        let group_rows: u64 = group.iter().map(|s| s.n_docs).sum();
-        if !taken.is_empty() && spilled(rows.saturating_add(group_rows)) > limit {
-            break;
-        }
-        rows = rows.saturating_add(group_rows);
-        taken.extend(group);
-    }
-    (taken, rows)
-}
-
-/// The row limit of [`drain_row_limit`] for a drain of `column` starting
-/// now, read from `options`, the scratch disk and, when the table has a disk
-/// cache, the room its budget has left for temp files. `None` when nothing
-/// limits the drain.
-fn drain_row_limit_now(options: &SupertableOptions, column: &str) -> Option<(u64, DrainRowLimit)> {
-    let spill_row_bytes = drain_spill_row_bytes(options, column)?;
-    let disk_room = disk_space(&drain_scratch_parent(options))
-        .map(|(free, total)| scratch_disk_room(free, total));
-    let cache = options.disk_cache.as_ref();
-    drain_row_limit(
-        options.drain_max_rows,
-        drain_disk_room(disk_room, cache.map(|cache| cache.unused_budget_bytes())),
-        cache.map(|cache| cache.scratch_room()),
-        spill_row_bytes,
-    )
-}
-
-/// The most rows a scratch disk with `space` (free and total bytes; `None`
-/// when unreadable) could hold of a drain of `column` that already has
-/// `on_disk` bytes of spill there, which count as room it has. Only the
-/// disk is asked: a drain the table's disk budget has no room for waits or
-/// goes on uncounted, and `vector.drain_max_rows` is not a reason to spill
-/// its batches again. `None` when the disk does not limit it.
-fn spilled_drain_row_limit(
-    options: &SupertableOptions,
-    column: &str,
-    space: Option<(u64, u64)>,
-    on_disk: u64,
-) -> Option<(u64, DrainRowLimit)> {
-    let spill_row_bytes = drain_spill_row_bytes(options, column)?;
-    let disk_room =
-        space.map(|(free, total)| scratch_disk_room(free, total).saturating_add(on_disk));
-    let unused_budget = options
-        .disk_cache
-        .as_ref()
-        .map(|cache| cache.unused_budget_bytes());
-    drain_row_limit(
-        0,
-        drain_disk_room(disk_room, unused_budget),
-        None,
-        spill_row_bytes,
-    )
-}
-
-/// The scratch disk's room as a limit on a drain's temp files: `disk_room`,
-/// or no limit when the table has a disk cache whose `unused_budget` the
-/// disk can hold. Temp files past the unused budget evict as many bytes of
-/// cache files as they write, so they take no more of the disk, and the
-/// budget alone limits the drain.
-fn drain_disk_room(disk_room: Option<u64>, unused_budget: Option<u64>) -> Option<u64> {
-    match (disk_room, unused_budget) {
-        (Some(room), Some(unused)) if unused <= room => None,
-        (room, _) => room,
-    }
-}
-
-/// The sources a new drain epoch of `column` takes from `undrained` (sorted
-/// by `birth_version`): the oldest commits up to the row limit of
-/// [`drain_row_limit_now`].
-fn new_drain_epoch_sources(
-    options: &SupertableOptions,
-    column: &str,
-    undrained: Vec<Arc<SuperfileEntry>>,
-) -> Vec<Arc<SuperfileEntry>> {
-    let Some((limit, why)) = drain_row_limit_now(options, column) else {
-        return undrained;
-    };
-    let waiting_superfiles = undrained.len();
-    let waiting_rows: u64 = undrained.iter().map(|s| s.n_docs).sum();
-    let (taken, taken_rows) = take_drain_sources(undrained, limit, drain_replica_target_factor());
-    if taken.len() < waiting_superfiles {
-        info!(
-            taken_superfiles = taken.len(),
-            waiting_superfiles,
-            taken_rows,
-            waiting_rows,
-            limit_rows = limit,
-            limit = why.label(),
-            "[supertable drain] taking the oldest commits up to the row limit; the rest wait for the next drain"
-        );
-    }
-    taken
-}
-
-/// The folders a drain epoch's spill can be in: beside its table, and where
-/// drains kept their spill before, when that is another folder.
-fn drain_spill_folders(options: &SupertableOptions, epoch_id: &str) -> Vec<PathBuf> {
-    let here = drain_scratch_dir(options, epoch_id);
-    let legacy = legacy_drain_scratch_dir(epoch_id);
-    if legacy == here {
-        vec![here]
-    } else {
-        vec![here, legacy]
-    }
-}
-
-/// Whether a recorded drain epoch over `recorded` (sorted by
-/// `birth_version`) is started over as a smaller one: it has uploaded no
-/// shard, and a drain starting now would take fewer commits. An epoch
-/// recorded when there was more room, or before drains were held to a row
-/// limit, could otherwise never finish, with every later commit waiting
-/// behind it.
-///
-/// An epoch that has spilled a batch starts over only when the scratch disk
-/// could not hold it even with its own spill counted as room (see
-/// [`spilled_drain_row_limit`]), since starting over spills its batches
-/// again. An epoch that uploaded a shard is resumed as recorded.
-async fn recorded_drain_starts_over(
-    options: &SupertableOptions,
-    column: &str,
-    checkpoint: &DrainRemoteCheckpoint,
-    recorded: &[Arc<SuperfileEntry>],
-) -> Result<bool, BuildError> {
-    if !checkpoint.completed_shards.is_empty() {
-        return Ok(false);
-    }
-    let folders = drain_spill_folders(options, &checkpoint.epoch_id);
-    let mut spilled = false;
-    for folder in &folders {
-        spilled |= load_drain_local_checkpoint(folder, &checkpoint.epoch_id)?
-            .is_some_and(|local| local.batches_done > 0);
-    }
-    let limit = if spilled {
-        let on_disk = spawn_blocking(move || {
-            folders
-                .iter()
-                .map(|folder| dir_bytes(folder).unwrap_or(0))
-                .sum()
-        })
-        .await
-        .map_err(|error| BuildError::Store(format!("drain scratch size: {error}")))?;
-        let space = disk_space(&drain_scratch_parent(options));
-        spilled_drain_row_limit(options, column, space, on_disk)
-    } else {
-        drain_row_limit_now(options, column)
-    };
-    let Some((limit, why)) = limit else {
-        return Ok(false);
-    };
-    let mut oldest_first = recorded.to_vec();
-    oldest_first.sort_by_key(|source| source.birth_version);
-    let (fitting, fitting_rows) =
-        take_drain_sources(oldest_first, limit, drain_replica_target_factor());
-    if fitting.len() == recorded.len() {
-        return Ok(false);
-    }
-    info!(
-        recorded_superfiles = recorded.len(),
-        fitting_superfiles = fitting.len(),
-        fitting_rows,
-        limit_rows = limit,
-        limit = why.label(),
-        spilled,
-        "[supertable drain] the recorded drain has uploaded nothing and no longer fits the row limit; starting a smaller one"
-    );
-    Ok(true)
 }
 
 fn make_drain_batches(
@@ -7631,54 +6142,6 @@ async fn materialized_user_rows_for_drain(
     materialized_ivf_rows_in_doc_order(vec_reader, column, stable_ids, tombstones).await
 }
 
-/// Drain every user commit waiting now into the hidden per-cell index.
-///
-/// One drain takes as many of the oldest waiting commits as it has room for
-/// on the scratch disk and in the table's disk budget (see
-/// [`drain_row_limit`]), so this runs drains until the commits that were
-/// waiting when it started are all in the hidden index. Commits that land
-/// meanwhile wait for the next call, so a table under load still reaches
-/// the steps after its drain. It stops early when a drain takes nothing on
-/// (another drain holds the table, or draining is turned off), and with a
-/// drain's error.
-pub(in crate::supertable) async fn drain_waiting_user_superfiles(
-    user_inner: Arc<SupertableInner>,
-    hidden_inner: Arc<SupertableInner>,
-) -> Result<(), BuildError> {
-    let drained = hidden_inner.manifest.load_full().get_drained_ranges();
-    let waiting: Vec<u64> = user_inner
-        .manifest
-        .load_full()
-        .get_all_superfiles_loaded()
-        .await
-        .map_err(|e| BuildError::Store(e.to_string()))?
-        .iter()
-        .map(|source| source.birth_version)
-        .filter(|version| !drained.contains(*version))
-        .collect();
-    let mut left = waiting.len();
-    loop {
-        drain_user_superfiles_to_hidden_cells(Arc::clone(&user_inner), Arc::clone(&hidden_inner))
-            .await?;
-        let drained = hidden_inner.manifest.load_full().get_drained_ranges();
-        let still_waiting = waiting
-            .iter()
-            .filter(|version| !drained.contains(**version))
-            .count();
-        if still_waiting == 0 {
-            return Ok(());
-        }
-        if still_waiting == left {
-            info!(
-                waiting_superfiles = still_waiting,
-                "[supertable drain] a drain took nothing on; the commits left wait for a later optimize"
-            );
-            return Ok(());
-        }
-        left = still_waiting;
-    }
-}
-
 /// Drain user superfiles into the hidden cell index.
 ///
 /// A drain lands in TWO manifest commits:
@@ -7786,7 +6249,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     let user_strategy = user_manifest.get_partition_strategy();
     let current_options_hash =
         options_hash::compute_options_hash(user_inner.options.as_ref(), &user_strategy).to_hex();
-    let resumed = if let Some(remote_state) = load_drain_remote_checkpoint(&hidden_inner).await? {
+    let (batches, mut remote_state) = if let Some(remote_state) =
+        load_drain_remote_checkpoint(&hidden_inner).await?
+    {
         // The recorded shard count, not this process's writer pool width,
         // decides the shards: the width follows the machine, and a drain
         // started on one machine is resumed by whichever one opens the table
@@ -7810,8 +6275,12 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             .filter(|source| drained.contains(source.birth_version))
             .count();
         if n_drained == remote_state.checkpoint.sources.len() {
-            let scratch = drain_scratch_dir(&user_inner.options, &remote_state.checkpoint.epoch_id);
-            DrainScratch::remove_folder(&user_inner.options, scratch);
+            let scratch = drain_scratch_dir(&remote_state.checkpoint.epoch_id);
+            if let Err(error) = fs::remove_dir_all(&scratch)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!("drain local checkpoint cleanup failed: {error}");
+            }
             refresh_slow_vector_state(&hidden_inner, false).await?;
             schedule_background_storage_reclaim(Arc::clone(&hidden_inner));
             return Ok(());
@@ -7843,47 +6312,23 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             }
             selected.push(Arc::clone(entry));
         }
-        if recorded_drain_starts_over(
-            &user_inner.options,
-            &column,
-            &remote_state.checkpoint,
-            &selected,
-        )
-        .await?
-        {
-            // What the epoch spilled goes with it: nothing resumes from it,
-            // and the disk it holds is what the smaller drain needs.
-            for folder in
-                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
-            {
-                DrainScratch::remove_folder(&user_inner.options, folder);
-            }
-            None
-        } else {
-            // The recorded layout, not the current `drain_batch_superfiles`,
-            // decides the batches: batch size is a tuning knob outside the
-            // options hash, and the epoch already committed to these batches.
-            let batches =
-                drain_batches_from_layout(selected, &remote_state.checkpoint.batch_layout)?;
-            let epoch_id = drain_epoch_id(
-                &current_options_hash,
-                &remote_state.checkpoint.sources,
-                &remote_state.checkpoint.batch_layout,
-                remote_state.checkpoint.shard_count,
-                consolidate,
-            );
-            if epoch_id != remote_state.checkpoint.epoch_id {
-                return Err(BuildError::Store(
-                    "drain checkpoint epoch hash is invalid".into(),
-                ));
-            }
-            Some((batches, remote_state))
+        // The recorded layout, not the current `drain_batch_superfiles`,
+        // decides the batches: batch size is a tuning knob outside the options
+        // hash, and the epoch already committed to these batches.
+        let batches = drain_batches_from_layout(selected, &remote_state.checkpoint.batch_layout)?;
+        let epoch_id = drain_epoch_id(
+            &current_options_hash,
+            &remote_state.checkpoint.sources,
+            &remote_state.checkpoint.batch_layout,
+            remote_state.checkpoint.shard_count,
+            consolidate,
+        );
+        if epoch_id != remote_state.checkpoint.epoch_id {
+            return Err(BuildError::Store(
+                "drain checkpoint epoch hash is invalid".into(),
+            ));
         }
-    } else {
-        None
-    };
-    let (batches, mut remote_state) = if let Some(resumed) = resumed {
-        resumed
+        (batches, remote_state)
     } else {
         let mut selected: Vec<Arc<SuperfileEntry>> = sources
             .iter()
@@ -7902,10 +6347,6 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 .cmp(&right.birth_version)
                 .then_with(|| left.superfile_id.cmp(&right.superfile_id))
         });
-        // A new epoch takes the oldest commits up to the row limit; the rest
-        // wait for the next drain. A resumed epoch above follows its
-        // checkpoint, so the limit only ever applies here.
-        let selected = new_drain_epoch_sources(&user_inner.options, &column, selected);
         let source_refs: Vec<DrainCheckpointSource> = selected
             .iter()
             .map(|entry| drain_checkpoint_source(entry))
@@ -7969,16 +6410,11 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     // The batch budget bounds source materialization. Kmeans rows accumulate
     // in per-cell disk spills; complete cell IVFs and final worker shards are
     // built only after every source batch is durable.
-    let drain_folder = drain_scratch_dir(&user_inner.options, &remote_state.checkpoint.epoch_id);
-    prepare_drain_scratch(
-        &user_inner.options,
-        &remote_state.checkpoint.epoch_id,
-        &drain_folder,
-    )?;
-    let mut drain_scratch = DrainScratch::parked(&user_inner.options, drain_folder.clone());
-    let spill_row_bytes = drain_spill_row_bytes(&user_inner.options, &column);
+    let drain_scratch = drain_scratch_dir(&remote_state.checkpoint.epoch_id);
+    fs::create_dir_all(&drain_scratch)
+        .map_err(|error| BuildError::Store(format!("drain scratch create: {error}")))?;
     let mut local_checkpoint =
-        load_drain_local_checkpoint(&drain_folder, &remote_state.checkpoint.epoch_id)?
+        load_drain_local_checkpoint(&drain_scratch, &remote_state.checkpoint.epoch_id)?
             .unwrap_or_else(|| DrainLocalCheckpoint::new(remote_state.checkpoint.epoch_id.clone()));
     if local_checkpoint.batches_done > n_batches {
         return Err(BuildError::Store(format!(
@@ -8082,7 +6518,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         cell_spills.insert(
             cell,
             MaterializedRowSpillWriter::resume(
-                &drain_folder,
+                &drain_scratch,
                 cell,
                 MaterializedRowSpillState {
                     n_rows: spill.n_rows,
@@ -8100,9 +6536,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         if completed_shards.contains(&cell_shard) {
             continue;
         }
-        packed_cells.push(restore_spilled_packed_cell(&drain_folder, cell, state)?);
+        packed_cells.push(restore_spilled_packed_cell(&drain_scratch, cell, state)?);
     }
-    drain_scratch.count_folder().await?;
 
     // Drain-side cell assignment. The default routes each row through a
     // centroid HNSW built ONCE for the whole drain (the coarse grid is stable
@@ -8203,34 +6638,6 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     for (batch_idx, (_, batch_sources)) in batches.iter().enumerate() {
         if batch_idx < local_checkpoint.batches_done {
             continue;
-        }
-        // On a table with a disk cache the batch's spill is charged to the
-        // table's disk budget first, which evicts cache files to make room.
-        // Then stop at the last checkpoint rather than fill the disk:
-        // everything else on it (the caches, other tables' work) fails once
-        // it is full. The drain resumes here once there is room.
-        if let Some(row_bytes) = spill_row_bytes {
-            let batch_rows: u64 = batch_sources.iter().map(|s| s.n_docs).sum();
-            let needed = (batch_rows as f64
-                * f64::from(drain_replica_target_factor())
-                * row_bytes as f64) as u64;
-            drain_scratch
-                .grow(
-                    needed,
-                    &format!("before batch {} of {n_batches}", batch_idx + 1),
-                )
-                .await?;
-            if let Some((free, total)) = disk_space(&drain_folder)
-                && !scratch_disk_fits(free, total, needed)
-            {
-                return Err(BuildError::Store(format!(
-                    "drain stopped before batch {} of {n_batches}: its spill needs {needed} bytes and \
-                     the scratch disk has {free} of {total} free, with {} kept in reserve; it \
-                     resumes from this batch once there is room",
-                    batch_idx + 1,
-                    total / SCRATCH_DISK_RESERVE_DIVISOR,
-                )));
-            }
         }
         let batch_t0 = std::time::Instant::now();
         // Timeline diagnostic only: snapshot GETs for this batch without
@@ -8396,7 +6803,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                         &mut added_per_cell,
                         &completed_shards,
                         shard_count,
-                        drain_folder.as_path(),
+                        drain_scratch.as_path(),
                         cell_id,
                         subsection,
                         stable_ids,
@@ -8488,7 +6895,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                             &mut added_per_cell,
                             &completed_shards,
                             shard_count,
-                            drain_folder.as_path(),
+                            drain_scratch.as_path(),
                             row.cluster,
                             row,
                         )?;
@@ -8686,7 +7093,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                             &mut added_per_cell,
                             &completed_shards,
                             shard_count,
-                            drain_folder.as_path(),
+                            drain_scratch.as_path(),
                             cell,
                             distinct_rows[row_idx],
                         )?;
@@ -8697,7 +7104,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                             &mut added_per_cell,
                             &completed_shards,
                             shard_count,
-                            drain_folder.as_path(),
+                            drain_scratch.as_path(),
                             assignment.primary,
                             row,
                         )?;
@@ -8746,7 +7153,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         local_checkpoint.added_per_cell = added_per_cell.clone();
         {
             let _span = detail_span!("drain_batch.checkpoint", batch = batch_idx + 1).entered();
-            save_drain_local_checkpoint(&drain_folder, &local_checkpoint)?;
+            save_drain_local_checkpoint(&drain_scratch, &local_checkpoint)?;
         }
         #[cfg(test)]
         maybe_fail_drain_for_test(
@@ -8785,20 +7192,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // — so the three reconcile exactly to the build wall total.
         let mut freeze_ms = 0.0f64;
         let mut upload_ms = 0.0f64;
-        // The cells and shards written from here take as much again as what
-        // the folder holds, the spill and, on a resumed drain, the cells
-        // built before it stopped: a cell replaces its spill, and every
-        // cell is packed once more into its shard (see
-        // `DRAIN_SPILL_ROOM_DIVISOR`).
-        drain_scratch
-            .grow(
-                drain_scratch
-                    .charged()
-                    .saturating_mul(DRAIN_SPILL_ROOM_DIVISOR - 1),
-                "before building its cells",
-            )
-            .await?;
-        let scratch = drain_folder.as_path();
+        let scratch = drain_scratch.as_path();
         let n_cells_total = added_per_cell.len();
         let total_rows: u64 = added_per_cell.values().map(|count| u64::from(*count)).sum();
         let n_superfiles = shard_count;
@@ -8882,7 +7276,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     (cal, clusters_for_freeze)
                 })
                 .await
-                .map_err(|e| BuildError::Store(e.to_string()))?;
+                .map_err(|e| BuildError::Store(format!("width-law freeze: {e}")))?;
             width_law = Some(frozen);
             running_clusters = clusters_back;
         }
@@ -8907,106 +7301,74 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     .map(move |(cell_id, source)| (shard_idx, cell_id, source))
             })
             .collect();
-        let build_one = |&(shard_idx, cell_id, source): &(usize, &u32, &DrainCellSource)| {
-            let cell = match source {
-                DrainCellSource::Packed(cell) => cell.clone(),
-                DrainCellSource::Rows(spill) => {
-                    let _cell_span = detail_span!(
-                        "drain_cell",
-                        parent: &cell_build_span,
-                        cell = *cell_id,
-                        rows = spill.n_rows(),
-                        score_ms = tracing::field::Empty,
-                        score_pool_queries = tracing::field::Empty,
-                        score_read_ms = tracing::field::Empty,
-                        score_estimate_ms = tracing::field::Empty,
-                        score_exact_ms = tracing::field::Empty,
-                        score_trim_ms = tracing::field::Empty,
-                        score_merge_ms = tracing::field::Empty,
-                        sample_ms = tracing::field::Empty,
-                        train_ms = tracing::field::Empty,
-                        n_cent = tracing::field::Empty,
-                        bucket_ms = tracing::field::Empty,
-                        fsync_ms = tracing::field::Empty,
-                        write_ms = tracing::field::Empty,
-                        crc_ms = tracing::field::Empty,
-                        checkpoint_ms = tracing::field::Empty,
-                    )
-                    .entered();
-                    // Calibration reads the spill the pack pass is
-                    // about to read anyway (before remove_files).
-                    if let Some(cal) = width_law_ref {
-                        let score_t0 = time::Instant::now();
-                        let profile = cal.score_cell(*cell_id, spill)?;
-                        record("score_ms", score_t0.elapsed().as_millis() as u64);
-                        record("score_pool_queries", profile.pool_queries as u64);
-                        record("score_read_ms", profile.read.as_millis() as u64);
-                        record("score_estimate_ms", profile.estimate.as_millis() as u64);
-                        record("score_exact_ms", profile.exact.as_millis() as u64);
-                        record("score_trim_ms", profile.trim.as_millis() as u64);
-                        record("score_merge_ms", profile.merge.as_millis() as u64);
-                    }
-                    let cell = build_spilled_packed_cell_from_rows(
-                        scratch,
-                        *cell_id,
-                        spill,
-                        &vector_config,
-                    )?;
-                    // The checkpoint below reopens these files on
-                    // resume, so they must reach disk first. Its
-                    // directory fsync makes the renames durable.
-                    let fsync_t0 = time::Instant::now();
-                    for path in [&cell.subsection_path, &cell.stable_ids_path] {
-                        File::open(path)
-                            .and_then(|file| file.sync_all())
-                            .map_err(|error| BuildError::Store(format!("cell fsync: {error}")))?;
-                    }
-                    record("fsync_ms", fsync_t0.elapsed().as_millis() as u64);
-                    let checkpoint_t0 = time::Instant::now();
-                    {
-                        let mut state = checkpoint.lock().map_err(|_| {
-                            BuildError::Store("drain checkpoint lock poisoned".into())
-                        })?;
-                        state.spills.remove(cell_id);
-                        state.built_cells.insert(
-                            *cell_id,
-                            DrainLocalCell {
-                                n_docs: cell.n_docs,
-                                subsection_len: cell.subsection_len,
-                                rerank_codec_id: cell.rerank_codec.codec_id(),
-                            },
-                        );
-                        save_drain_local_checkpoint(&drain_folder, &state)?;
-                    }
-                    record("checkpoint_ms", checkpoint_t0.elapsed().as_millis() as u64);
-                    spill.remove_files();
-                    cell
-                }
-            };
-            Ok::<_, BuildError>((shard_idx, *cell_id, cell))
-        };
-        // How many cells build at once is set by memory, not by the pool's
-        // threads: a cell holds its sample and the files it writes, which
-        // the page cache keeps charged to this process, so a pool's worth of
-        // large cells can pass the process's memory limit and stall every
-        // thread reclaiming pages.
-        let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_cell_memory_budget() {
-            Some(budget) => {
-                info!(
-                    budget_bytes = budget,
-                    cells = cell_tasks.len(),
-                    "[supertable drain] building cells within a memory budget"
-                );
-                fanout_within_memory(
-                    drain_pool,
-                    &cell_tasks,
-                    budget,
-                    |&(_, _, source)| drain_cell_build_bytes(source, &vector_config),
-                    build_one,
-                )?
-            }
-            None => fanout_shards(drain_pool, &cell_tasks, build_one)?,
-        };
+        let built_cells: Vec<(usize, u32, SpilledPackedCell)> =
+            fanout_shards(drain_pool, &cell_tasks, |&(shard_idx, cell_id, source)| {
+                let cell =
+                    match source {
+                        DrainCellSource::Packed(cell) => cell.clone(),
+                        DrainCellSource::Rows(spill) => {
+                            let _cell_span = detail_span!(
+                                "drain_cell",
+                                parent: &cell_build_span,
+                                cell = *cell_id,
+                                rows = spill.n_rows(),
+                                score_ms = tracing::field::Empty,
+                                sample_ms = tracing::field::Empty,
+                                train_ms = tracing::field::Empty,
+                                n_cent = tracing::field::Empty,
+                                bucket_ms = tracing::field::Empty,
+                                fsync_ms = tracing::field::Empty,
+                                write_ms = tracing::field::Empty,
+                                crc_ms = tracing::field::Empty,
+                                checkpoint_ms = tracing::field::Empty,
+                            )
+                            .entered();
+                            // Calibration reads the spill the pack pass is
+                            // about to read anyway (before remove_files).
+                            if let Some(cal) = width_law_ref {
+                                let score_t0 = time::Instant::now();
+                                cal.score_cell(*cell_id, spill)?;
+                                record("score_ms", score_t0.elapsed().as_millis() as u64);
+                            }
+                            let cell = build_spilled_packed_cell_from_rows(
+                                scratch,
+                                *cell_id,
+                                spill,
+                                &vector_config,
+                            )?;
+                            // The checkpoint below reopens these files on
+                            // resume, so they must reach disk first. Its
+                            // directory fsync makes the renames durable.
+                            let fsync_t0 = time::Instant::now();
+                            for path in [&cell.subsection_path, &cell.stable_ids_path] {
+                                File::open(path).and_then(|file| file.sync_all()).map_err(
+                                    |error| BuildError::Store(format!("cell fsync: {error}")),
+                                )?;
+                            }
+                            record("fsync_ms", fsync_t0.elapsed().as_millis() as u64);
+                            let checkpoint_t0 = time::Instant::now();
+                            {
+                                let mut state = checkpoint.lock().map_err(|_| {
+                                    BuildError::Store("drain checkpoint lock poisoned".into())
+                                })?;
+                                state.spills.remove(cell_id);
+                                state.built_cells.insert(
+                                    *cell_id,
+                                    DrainLocalCell {
+                                        n_docs: cell.n_docs,
+                                        subsection_len: cell.subsection_len,
+                                        rerank_codec_id: cell.rerank_codec.codec_id(),
+                                    },
+                                );
+                                save_drain_local_checkpoint(&drain_scratch, &state)?;
+                            }
+                            record("checkpoint_ms", checkpoint_t0.elapsed().as_millis() as u64);
+                            spill.remove_files();
+                            cell
+                        }
+                    };
+                Ok::<_, BuildError>((shard_idx, *cell_id, cell))
+            })?;
         let mut packed_per_shard: Vec<Vec<(u32, SpilledPackedCell)>> = shard_sources
             .iter()
             .map(|(_, cells)| Vec::with_capacity(cells.len()))
@@ -9158,12 +7520,12 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             for (cell, _) in cell_counts {
                 local_checkpoint.spills.remove(&cell);
                 if let Some(state) = local_checkpoint.built_cells.remove(&cell)
-                    && let Ok(packed) = restore_spilled_packed_cell(&drain_folder, cell, &state)
+                    && let Ok(packed) = restore_spilled_packed_cell(&drain_scratch, cell, &state)
                 {
                     remove_spilled_packed_cell(&packed);
                 }
             }
-            save_drain_local_checkpoint(&drain_folder, &local_checkpoint)?;
+            save_drain_local_checkpoint(&drain_scratch, &local_checkpoint)?;
         }
         trace::end(upload_span);
         upload_ms += upload_t0.elapsed().as_secs_f64() * 1e3;
@@ -9274,9 +7636,6 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
-            built_schema: None,
-            bootstrap_grid: false,
-            idempotency_token: None,
         };
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
         // Build the resident `hnsw` graph NOW, against a PROSPECTIVE manifest
@@ -9306,22 +7665,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // carries whichever it is, and the envelope states its kind, so adding
         // a kind here does not widen the manifest.
         let index_mode = crate::config::global().vector.search_mode;
-        #[cfg(test)]
-        let index_mode =
-            drain_index_mode_for_test(&remote_state.checkpoint.epoch_id).unwrap_or(index_mode);
         let building_graph = index_mode == crate::config::VectorSearchMode::HnswIvf;
         let building_flat = index_mode == crate::config::VectorSearchMode::FlatIvf;
-        // A graph or flat build reads the drained cells through the disk cache before the commit
-        // names them. Held until it does, or fails. Under `ivf`/`gfc` nothing is cached ahead.
-        let cached_ahead = if building_graph || building_flat {
-            hidden_inner
-                .options
-                .disk_cache
-                .as_ref()
-                .map(|cache| cache.cache_ahead_of_commit())
-        } else {
-            None
-        };
         // Warm the DISK CACHE with the just-drained cell bytes — already
         // resident in `pending_cache_inserts` — BEFORE the build, so the graph's
         // full re-read of these same cells is served from the local cache
@@ -9340,11 +7685,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             && !pending_cache_inserts.is_empty()
             && let Some(cache) = hidden_inner.options.disk_cache.as_ref()
         {
-            drain_scratch.hand_over_to_cache();
             warm_cache_after_commit(&hidden_inner, cache, mem::take(&mut pending_cache_inserts));
         }
-        #[cfg(test)]
-        run_drain_probe_for_test(&remote_state.checkpoint.epoch_id);
         let graph_ref = if building_graph {
             build_hnsw_graph_ref(storage.as_ref(), &prospective)
                 .instrument(detail_span!("drain.index_build", kind = "hnsw"))
@@ -9373,8 +7715,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         .instrument(detail_span!("drain.commit"))
         .await
         .map_err(BuildError::from)?;
-        hidden_inner.advance_manifest(new_manifest);
-        drop(cached_ahead);
+        hidden_inner.manifest.store(new_manifest);
         // Simulate a crash AFTER the membership commit landed but BEFORE settle.
         // With the atomic fix the commit already carries the graph, so the
         // just-drained rows stay visible without the settle; a test asserts
@@ -9398,10 +7739,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             && let Some(cache) = hidden_inner.options.disk_cache.as_ref()
         {
             let _span = detail_span!("drain.cache_warm").entered();
-            drain_scratch.hand_over_to_cache();
             warm_cache_after_commit(&hidden_inner, cache, pending_cache_inserts);
         }
-        drain_scratch.remove();
+        if let Err(error) = fs::remove_dir_all(&drain_scratch)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!("drain local checkpoint cleanup failed: {error}");
+        }
         info!(
             "[supertable drain] cell build: {} row(s), {} cell(s) -> {} packed shard superfile(s) for {} worker(s), {:.1}ms",
             total_rows,
@@ -10204,40 +8548,6 @@ fn assign_cells<'a>(
 /// the cell's row count (independent of any caller knob), via the shared
 /// [`fine_run_target_n_cent`] — the same sizing merge re-applies, so a cell's
 /// fine runs stay near target through drains and compactions alike.
-/// Share of the memory free when a drain starts building cells that those
-/// builds may hold at once, in divisor form. The rest is for the page cache
-/// of the spills they read, which the process's memory limit counts too,
-/// and for everything else the process is running.
-const DRAIN_CELL_MEMORY_SHARE_DIVISOR: u64 = 2;
-
-/// The memory a drain's cell builds may hold at once: a share of what is
-/// left under the process's memory limit (its cgroup's, else the host's)
-/// after the memory the process already holds. `None` when no limit can be
-/// read, which leaves the builds bound only by the pool's threads.
-fn drain_cell_memory_budget() -> Option<u64> {
-    let limit = total_memory_bytes()?;
-    let in_use = status_anon_rss_bytes().unwrap_or(0);
-    Some(limit.saturating_sub(in_use) / DRAIN_CELL_MEMORY_SHARE_DIVISOR)
-}
-
-/// The most memory building `source` holds at once (see
-/// [`cell_build_peak_bytes`]); a cell already packed costs nothing.
-fn drain_cell_build_bytes(source: &DrainCellSource, vector_config: &VectorConfig) -> u64 {
-    match source {
-        DrainCellSource::Packed(_) => 0,
-        DrainCellSource::Rows(spill) => {
-            let rows = spill.n_rows();
-            let (cell_config, n_cent) = drain_cell_vector_config(vector_config, rows);
-            let row_bytes = record_bytes(
-                cell_config.dim,
-                cell_config.dim.div_ceil(u8::BITS as usize),
-                spill.rerank_codec(),
-            );
-            cell_build_peak_bytes(cell_config.dim, n_cent, rows, row_bytes)
-        }
-    }
-}
-
 fn drain_cell_vector_config(cfg: &VectorConfig, n_rows: usize) -> (VectorConfig, usize) {
     debug_assert!(n_rows > 0);
     let rerank_codec = if cfg.rerank_codec.is_ivf_mergeable() {
@@ -10257,7 +8567,6 @@ fn drain_cell_vector_config(cfg: &VectorConfig, n_rows: usize) -> (VectorConfig,
 fn drain_pack_assigned_cell(
     group: AssignedCellGroup<'_>,
     cfg: &VectorConfig,
-    scratch: &Path,
 ) -> Result<PackedCellGroup, BuildError> {
     let AssignedCellGroup { cell_id, members } = group;
     if members.is_empty() {
@@ -10275,13 +8584,8 @@ fn drain_pack_assigned_cell(
         }
     }
     // Drain's fp32 in-memory stream pack (why fp32 support exists).
-    let subsection = build_merged_subsection_from_fp32(
-        cell_cfg,
-        cell_n_cent,
-        Arc::new(corpus),
-        &stable_ids,
-        scratch,
-    )?;
+    let subsection =
+        build_merged_subsection_from_fp32(cell_cfg, cell_n_cent, Arc::new(corpus), &stable_ids)?;
     Ok(PackedCellGroup {
         cell_id,
         subsection,
@@ -10346,7 +8650,7 @@ fn build_one_shard_from_packed_cells(
     let scalar_stats =
         ScalarStatsAgg::from_batches(&inner.manifest.load().scalar_schema(), &[&scalar]);
 
-    let scratch_root = inner.options.scratch_dir();
+    let scratch_root = scratch_root();
 
     // Stream the compacted superfile to a temp file, then mmap it back as
     // zero-copy `Bytes` (same idiom as the append-commit build path) instead of
@@ -10363,7 +8667,7 @@ fn build_one_shard_from_packed_cells(
     }
     // The file stays behind the bytes, so a publish to local-filesystem
     // storage links it into place instead of writing the shard again.
-    let bytes = seal_build_output(&inner.options, output)
+    let bytes = mmap_temp_file_bytes(output)
         .map_err(|error| BuildError::Store(format!("compacted shard mmap: {error}")))?;
 
     Ok(ShardOutput {
@@ -10906,7 +9210,6 @@ fn build_one_packed_shard_via_drain(
         return Ok(None);
     }
 
-    let scratch = inner.options.scratch_dir();
     // Drain packs this shard's cell IVFs; Parquet+FTS build overlaps it.
     let (packed_groups, body_and_fts) = rayon::join(
         || {
@@ -10917,7 +9220,7 @@ fn build_one_packed_shard_via_drain(
                         cell_id: *cell_id,
                         members: group.members.clone(),
                     };
-                    drain_pack_assigned_cell(owned, vc, &scratch)
+                    drain_pack_assigned_cell(owned, vc)
                 })
                 .collect::<Result<Vec<_>, BuildError>>()
         },
@@ -10940,11 +9243,12 @@ fn build_one_packed_shard_via_drain(
         .collect();
     builder.set_prebuilt_multi_cell_ivfs(subsections)?;
 
+    let scratch_root = scratch_root();
     // Stream the compacted superfile to a temp file, then mmap it back as
     // zero-copy `Bytes` (same idiom as the append-commit build path) instead of
     // materializing the merged superfile as an anon `Vec<u8>` — the merge
     // output is corpus-sized and OOMs a memory-tight host during compaction.
-    let mut output = NamedTempFile::new_in(&scratch)
+    let mut output = NamedTempFile::new_in(&scratch_root)
         .map_err(|error| BuildError::Store(format!("compacted shard temp create: {error}")))?;
     {
         let mut writer = BufWriter::new(output.as_file_mut());
@@ -10955,7 +9259,7 @@ fn build_one_packed_shard_via_drain(
     }
     // The file stays behind the bytes, so a publish to local-filesystem
     // storage links it into place instead of writing the shard again.
-    let bytes = seal_build_output(&inner.options, output)
+    let bytes = mmap_temp_file_bytes(output)
         .map_err(|error| BuildError::Store(format!("compacted shard mmap: {error}")))?;
 
     Ok(Some(ShardOutput {
@@ -11301,11 +9605,11 @@ fn pending_metadata_schema(metadata: &[u8]) -> Option<u32> {
 }
 
 /// Pass-scoped scratch for the bulk repack's row spills and packed cell
-/// subsections, under the table's scratch folder. Removed on success; an
-/// aborted pass leaves local-disk garbage only.
-fn repack_scratch_dir(options: &SupertableOptions) -> PathBuf {
-    options
-        .scratch_dir()
+/// subsections (the drain's `env::temp_dir()` convention — `TMPDIR`
+/// controls placement). Removed on success; an aborted pass leaves
+/// local-disk garbage only.
+fn repack_scratch_dir() -> PathBuf {
+    scratch_root()
         .join("infino-repack")
         .join(Uuid::new_v4().to_string())
 }
@@ -11581,12 +9885,7 @@ fn build_split_subcell(
     // ~13K-row child carrying a ~126K-row parent's `n_cent` over-fragments
     // its fine routing.
     let (cfg, cell_n_cent) = drain_cell_vector_config(&base_cfg, rows.len());
-    let sub = build_merged_subsection_from_materialized_in(
-        cfg,
-        cell_n_cent,
-        rows,
-        &inner.options.scratch_dir(),
-    )?;
+    let sub = build_merged_subsection_from_materialized(cfg, cell_n_cent, rows)?;
     let shard_id = packed_cell_shard(cell_id, shard_count) as u32;
     build_prepared_from_packed_cells(inner, shard_id, vec![(cell_id, sub, stable_ids)]).map(Some)
 }
@@ -11702,7 +10001,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         move || plan_split_wave(plan_inputs, &plan_clusters, metric, modality_d),
     )
     .await
-    .map_err(|e| BuildError::Store(e.to_string()))?;
+    .map_err(|e| BuildError::Store(format!("cell split batch planning: {e}")))?;
     let mut planned: Vec<PlannedCellSplit> = Vec::new();
     for item in planned_or_noop {
         match item {
@@ -11780,7 +10079,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         },
     )
     .await
-    .map_err(|e| BuildError::Store(e.to_string()))??;
+    .map_err(|e| BuildError::Store(format!("cell split batch child builds: {e}")))??;
     if built.iter().all(|b| b.prepared.is_empty()) {
         noop_cells.extend(built.iter().map(|b| b.cell));
         return Ok(SplitBatchOutcome::no_op_cells(noop_cells));
@@ -11908,9 +10207,6 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         graph_ref: None,
         schema: None,
         expected_schema_id: None,
-        built_schema: None,
-        bootstrap_grid: false,
-        idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
     let new_manifest = match persist_commit_async(
@@ -11930,7 +10226,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
             return Err(unpin_after_failed_publish(inner, BuildError::from(error)).await);
         }
     };
-    inner.advance_manifest(new_manifest);
+    inner.manifest.store(new_manifest);
     apply_pending_store_inserts(inner, pending_store_inserts);
 
     schedule_background_storage_reclaim(Arc::clone(inner));
@@ -12079,7 +10375,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
             let _ = fs::remove_dir_all(&self.path);
         }
     }
-    let scratch = repack_scratch_dir(&inner.options);
+    let scratch = repack_scratch_dir();
     fs::create_dir_all(&scratch)
         .map_err(|error| BuildError::Store(format!("repack scratch create: {error}")))?;
     let _scratch_guard = RepackScratchGuard {
@@ -12197,7 +10493,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
             })
             .instrument(plan_span)
             .await
-            .map_err(|e| BuildError::Store(e.to_string()))?;
+            .map_err(|e| BuildError::Store(format!("repack wave planning: {e}")))?;
         let mut planned: Vec<PlannedCellSplit> = Vec::new();
         for item in planned_or_noop {
             match item {
@@ -12324,7 +10620,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
             })
             .instrument(pack_span)
             .await
-            .map_err(|e| BuildError::Store(e.to_string()))??;
+            .map_err(|e| BuildError::Store(format!("repack wave child packs: {e}")))??;
 
         for split in repacked {
             for parent in &split.parent_ids {
@@ -12398,7 +10694,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         })
         .instrument(assemble_span)
         .await
-        .map_err(|e| BuildError::Store(e.to_string()))??;
+        .map_err(|e| BuildError::Store(format!("repack shard assembly: {e}")))??;
     let mut new_entries_by_cell: Vec<(u32, Arc<SuperfileEntry>)> = Vec::new();
     for (shard, prepared_shard) in &prepared {
         if let Some(cells) = bucket_cells.get(shard) {
@@ -12472,9 +10768,6 @@ pub(in crate::supertable) async fn split_repack_bulk(
         graph_ref: None,
         schema: None,
         expected_schema_id: None,
-        built_schema: None,
-        bootstrap_grid: false,
-        idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
     let new_manifest = match persist_commit_async(
@@ -12495,7 +10788,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
             return Err(unpin_after_failed_publish(inner, BuildError::from(error)).await);
         }
     };
-    inner.advance_manifest(new_manifest);
+    inner.manifest.store(new_manifest);
     apply_pending_store_inserts(inner, pending_store_inserts);
     schedule_background_storage_reclaim(Arc::clone(inner));
 
@@ -12841,7 +11134,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
         )
         .await
         .map_err(BuildError::from)?;
-        inner.advance_manifest(committed);
+        inner.manifest.store(committed);
     }
     Ok(())
 }
@@ -13060,7 +11353,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     })
     .instrument(detail_span!("recalibrate.freeze"))
     .await
-    .map_err(|e| BuildError::Store(e.to_string()))?;
+    .map_err(|e| BuildError::Store(format!("recalibration freeze: {e}")))?;
     // Centroid-router fanout calibration rides the SAME scan: build the router
     // over the settled fine centroids (byte-identical to the settle-published
     // one — same superfile × flat node order, `HnswParams::default`) and select
@@ -13138,7 +11431,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             dim,
             metric,
         ) {
-            Ok(router) if router.live_nodes > 0 => {
+            Ok(router) if !router.node_map.is_empty() => {
                 let queries = cal.frozen_queries().unwrap_or(&[]);
                 let (selection, max_fanout, register_floor, parity_gap) =
                     crate::supertable::query::vector::build_router_fanout_selection(
@@ -13159,7 +11452,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
                     .max(calib_k)
                     .max(1);
                 let ctx = opann::FanoutCalibCtx {
-                    total_fine: router.live_nodes.min(u32::MAX as usize) as u32,
+                    total_fine: router.node_map.len().min(u32::MAX as usize) as u32,
                     max_fanout,
                     register_floor,
                     parity_gap,
@@ -13234,7 +11527,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             })
             .instrument(shortlist_span.clone())
             .await
-            .map_err(|e| BuildError::Store(e.to_string()))?;
+            .map_err(|e| BuildError::Store(format!("recalibration shortlist: {e}")))?;
             pool_ms += pool_t0.elapsed().as_millis() as u64;
         }
     }
@@ -13315,7 +11608,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
                 })
                 .instrument(rescore_span.clone())
                 .await
-                .map_err(|e| BuildError::Store(e.to_string()))?;
+                .map_err(|e| BuildError::Store(format!("recalibration rescore: {e}")))?;
                 pool_ms += pool_t0.elapsed().as_millis() as u64;
             }
         }
@@ -13355,7 +11648,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             })
             .instrument(rescore_span.clone())
             .await
-            .map_err(|e| BuildError::Store(e.to_string()))?;
+            .map_err(|e| BuildError::Store(format!("recalibration depth observation: {e}")))?;
         }
         depth_ms += depth_t0.elapsed().as_millis() as u64;
     }
@@ -13377,7 +11670,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         cal.finish(&clusters, fanout_ctx)
     })
     .await
-    .map_err(|e| BuildError::Store(e.to_string()))?
+    .map_err(|e| BuildError::Store(format!("recalibration finish: {e}")))?
     else {
         return Ok(false);
     };
@@ -13487,9 +11780,6 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
-            built_schema: None,
-            bootstrap_grid: false,
-            idempotency_token: None,
         };
         let base = Arc::new(list_metadata.apply(&manifest));
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -13512,7 +11802,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         {
             Ok(new_manifest) => {
                 inner.note_superseded(&manifest, &new_manifest, &no_removals);
-                inner.advance_manifest(Arc::new(new_manifest));
+                inner.manifest.store(Arc::new(new_manifest));
                 info!(
                     "supertable optimize: probe laws recalibrated over {} cells at k={WIDTH_LAW_KS:?}: width {:?}, fine depth {:?}, rerank {:?}",
                     clusters.n_cent, routing.width_for_k, routing.fine_for_k, routing.rerank_for_k
@@ -13537,9 +11827,11 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
 }
 
 // OCC retry budget — read from
-// `SupertableOptions::max_commit_retries` (default 10): lost races in a
-// row with no other writer publishing. `MAX_COMMIT_ATTEMPTS` bounds the
-// attempts in all, so the loop ends whatever the configured value.
+// `SupertableOptions::max_commit_retries` (default 10) so
+// callers with high contention can raise it. The
+// `attempt + 1 < retries` check + the final
+// `WriteContentionExhausted` return keep the loop bounded
+// regardless of the configured value.
 
 /// Jittered exponential backoff between OCC retries.
 ///
@@ -13585,11 +11877,10 @@ pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
 ///     from storage (inheriting unchanged parts via
 ///     content-addressed Arc::clone). If it already lists this
 ///     commit's superfiles, the attempt published behind a lost
-///     response: return it. Otherwise sleep with jittered backoff that
-///     grows with the races this commit has lost, and loop.
-///  5. After `opts.max_commit_retries` lost races in a row with nobody
-///     publishing between them, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
-///     `CommitError::WriteContentionExhausted`.
+///     response: return it. Otherwise sleep with jittered
+///     backoff, loop.
+///  5. After `opts.max_commit_retries` exhausted: surface
+///     `CommitError::WriteContentionExhausted` to the caller.
 ///
 /// **Idempotency across retries.** Superfile URIs are UUID v4 —
 /// statically random, so a retry uses the same URIs as the
@@ -13686,19 +11977,29 @@ async fn build_and_publish_centroid_router_section(
             return None;
         }
     };
-    crate::supertable::query::vector::publish_centroid_router_section(
-        storage,
+    // Build the router graph + open readers ONCE and encode the section.
+    // Best-effort: a `None` just leaves the ref unstamped, and queries
+    // reconstruct the router in memory.
+    let bytes = crate::supertable::query::vector::compose_centroid_router_section(
         &inner.manifest.load(),
         entries,
         &section,
         &column,
         dim,
-        vcfg.centroid_graph_as_steps,
     )
-    .await
-    .inspect(|reference| {
-        tracing::debug!(uri = %reference.uri, "centroid-router: published");
-    })
+    .await;
+    match bytes {
+        Some(bytes) => slow_vector_state::write_resident_index_blob(storage, bytes)
+            .await
+            .inspect(|reference| {
+                tracing::debug!(uri = %reference.uri, "centroid-router: published section");
+            })
+            .map_err(
+                |error| tracing::warn!(%error, "centroid-router publish: section write failed"),
+            )
+            .ok(),
+        None => None,
+    }
 }
 
 /// The PREVIOUS generation's centroid section for `manifest`, through the
@@ -14126,7 +12427,7 @@ where
             {
                 Ok(()) => {
                     inner.note_superseded(&old, &new_manifest, &[]);
-                    inner.advance_manifest(Arc::new(new_manifest));
+                    inner.manifest.store(Arc::new(new_manifest));
                     return Ok(());
                 }
                 Err(SupertableCommitError::WriteContentionExhausted) => {
@@ -14271,8 +12572,6 @@ pub(in crate::supertable) async fn stamp_term_index(
     let reuse_path = reuse.path().to_path_buf();
     // Local bytes per slice byte the call's folds have measured, in thousandths.
     let disk_per_slice = Arc::new(AtomicU64::new(0));
-    // Tier object lengths the call's folds stored, for its streamed folds.
-    let tier_lens = Arc::new(Mutex::new(HashMap::new()));
     // The next fold's inputs, fetched while this one merges and uploads.
     let prefetch = Prefetch::default();
     // One renumbering fold per call. Commits that land while it runs are
@@ -14298,7 +12597,6 @@ pub(in crate::supertable) async fn stamp_term_index(
                 &prefetch,
                 &disk_per_slice,
             );
-            let tier_lens = &tier_lens;
             let (kept_batch, kept_fold, renumbered) = (&kept_batch, &kept_fold, &renumbered);
             async move {
                 published.store(false, Ordering::Relaxed);
@@ -14311,19 +12609,24 @@ pub(in crate::supertable) async fn stamp_term_index(
                     ..old.options.term_index_build_policy()
                 };
                 let live: HashSet<Uuid> = entries.iter().map(|e| e.superfile_id).collect();
-                let (mut root, mut repaired, sized) = match referenced_root(&old).await? {
+                let (mut root, mut repaired, sized, before_tiers) = match referenced_root(&old)
+                    .await?
+                {
                     Some(mut root) => {
                         match term_index::check_objects(storage, &mut root, seen, &live).await? {
-                            RootObjects::Present { sized } => (root, false, sized),
+                            RootObjects::Present {
+                                sized,
+                                before_tiers,
+                            } => (root, false, sized, before_tiers),
                             RootObjects::Missing => {
                                 warn!(
-                                    "term index: an object the root names will not load, or a layer predates level heads; indexing every superfile again"
+                                    "term index: an object the root names will not load; indexing every superfile again"
                                 );
-                                (Root::default(), true, false)
+                                (Root::default(), true, false, false)
                             }
                         }
                     }
-                    None => (Root::default(), true, false),
+                    None => (Root::default(), true, false, false),
                 };
                 let pool = Some(&*old.options.reader_pool);
                 let mut missing = unlisted(&root, &entries);
@@ -14356,6 +12659,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                             max_bytes,
                             fold_budget,
                             renumber,
+                            before_tiers,
                         )
                     };
                     let mut fold_max_bytes = term_index::fold_disk_bound(reuse_path, disk_per_slice, held)
@@ -14387,31 +12691,20 @@ pub(in crate::supertable) async fn stamp_term_index(
                             fold_max_bytes,
                             fold_budget,
                             renumber,
+                            before_tiers,
                         ) && term_index::fold_disk_bound(reuse_path, disk_per_slice, 0)
                             .is_some_and(|bound| bound >= fold_bytes.saturating_mul(2));
                         let downloaded = Arc::new(Notify::new());
-                        let next = match fold_budget.prefetches() {
-                            true => term_index::layers_after(
+                        if fold_budget.prefetches() {
+                            let next = term_index::layers_after(
                                 &root,
                                 &fold,
                                 &live,
                                 fold_max_bytes,
                                 fold_budget,
                                 renumber,
-                            ),
-                            false => Vec::new(),
-                        };
-                        // A fold that will stream reads nothing from local disk.
-                        let local_milli = disk_per_slice.load(Ordering::Relaxed);
-                        if !next.is_empty()
-                            && !fold_budget.streams(
-                                &next,
-                                fold.ranges(),
-                                fold.ranges() * term_index::FOLD_RANGES_PER_THREAD,
-                                local_milli,
-                                policy.one_mark_slices_per_range,
-                            )
-                        {
+                                before_tiers,
+                            );
                             *prefetch.0.lock().expect("prefetch") =
                                 Some(spawn(term_index::prefetch_layers(
                                     Arc::clone(storage),
@@ -14431,8 +12724,6 @@ pub(in crate::supertable) async fn stamp_term_index(
                             keep_uploads: keep,
                             disk_per_slice_milli: Some(Arc::clone(disk_per_slice)),
                             downloaded: Some(Arc::clone(&downloaded)),
-                            stream: Some(fold_budget),
-                            tier_lens: Arc::clone(tier_lens),
                         };
                         let renumbers = fold.renumbers();
                         info!(
@@ -14442,10 +12733,6 @@ pub(in crate::supertable) async fn stamp_term_index(
                             ranges = fold.ranges(),
                             renumbers,
                             budget_mib = fold_budget.memory_bytes >> 20,
-                            cache_mib = fold_budget.cache_bytes >> 20,
-                            input_mib = fold_bytes >> 20,
-                            slices = root.layers[fold.run()].iter().map(|layer| layer.slices.len()).sum::<usize>(),
-                            local_milli,
                             "term index fold plan"
                         );
                         let output_at = fold.run().start;
@@ -14785,23 +13072,14 @@ pub(in crate::supertable) async fn stamp_slow_vector_state(
     // rebuilt for the new membership. The inner `Option` is absent when the
     // router is off or a step failed.
     let centroid_graph_ref: Mutex<Option<(String, Option<RoutingRef>)>> = Mutex::new(None);
-    // What the last attempt published. Other writers move the pointer without
-    // changing what this stamp writes (a mutation records deleted ids in the
-    // hidden table), so a retry often builds the same bytes and need not
-    // upload them again.
-    let published_before: Mutex<Option<slow_vector_state::PublishedState>> = Mutex::new(None);
     stamp_within(
         inner,
         &storage,
         "slow vector-state",
         CommitRetryBudget::of_table(inner),
         |old| {
-            let (storage, pending_drain, centroid_graph_ref, published_before) = (
-                &storage,
-                &pending_drain,
-                &centroid_graph_ref,
-                &published_before,
-            );
+            let (storage, pending_drain, centroid_graph_ref) =
+                (&storage, &pending_drain, &centroid_graph_ref);
             async move {
                 let entries = old.get_all_superfiles();
                 if entries.is_empty() && pending_drain.is_none() {
@@ -14815,21 +13093,28 @@ pub(in crate::supertable) async fn stamp_slow_vector_state(
                 // generation's section.
                 let previous_section =
                     previous_centroid_section(&inner.options, storage.as_ref(), &old).await;
-                let before = published_before
-                    .lock()
-                    .expect("published state cache")
-                    .clone();
-                let published = slow_vector_state::write_state_for_stamp(
-                    storage.as_ref(),
-                    inner.options.metadata_disk_cache.as_ref(),
-                    entries,
-                    pending_drain.as_ref(),
-                    previous_section.as_deref(),
-                    before.as_ref(),
-                )
-                .await
+                let published = match pending_drain.as_ref() {
+                    Some(pending) => {
+                        slow_vector_state::write_state_with_pending_drain(
+                            storage.as_ref(),
+                            inner.options.metadata_disk_cache.as_ref(),
+                            entries,
+                            pending,
+                            previous_section.as_deref(),
+                        )
+                        .await
+                    }
+                    None => {
+                        slow_vector_state::write_state(
+                            storage.as_ref(),
+                            inner.options.metadata_disk_cache.as_ref(),
+                            entries,
+                            previous_section.as_deref(),
+                        )
+                        .await
+                    }
+                }
                 .map_err(|e| BuildError::Store(e.to_string()))?;
-                *published_before.lock().expect("published state cache") = Some(published.clone());
                 // The `hnsw` graph is built and stamped ONLY in the membership
                 // commit (Commit A), atomically with `drained_ranges`. This
                 // settle carries the prior ref forward untouched and NEVER
@@ -14899,24 +13184,13 @@ pub(in crate::supertable) async fn stamp_slow_vector_state(
                 {
                     return Ok(None);
                 }
-                // A graph stored as a base plus steps stays named across
-                // membership changes, so gc keeps its base and steps.
-                let last = centroid_graph.clone().map(|graph| {
-                    let kept = fine_graph_publish::wrote(&graph)
-                        || old.slow_vector_state_centroid_graph_last_blob() == Some(&graph);
-                    kept.then_some(graph)
-                });
-                let stamped = old.with_slow_vector_state(
+                Ok(Some(old.with_slow_vector_state(
                     published.uri,
                     published.content_hash,
                     published.centroids,
                     graphs_ref,
                     centroid_graph,
-                );
-                Ok(Some(match last {
-                    Some(last) => stamped.with_centroid_graph_last(last),
-                    None => stamped,
-                }))
+                )))
             }
         },
     )
@@ -15017,10 +13291,6 @@ fn column_that_starts_requiring_a_value(base: &TableSchema, next: &TableSchema) 
     })
 }
 
-/// Why a table with no storage refuses idempotency tokens.
-const NO_STORAGE_FOR_TOKENS: &str = "idempotency tokens need a table on storage: one with none keeps no manifest list to record \
-     them in";
-
 /// List-level metadata stamped onto the OCC base snapshot for one durable
 /// commit attempt. Applied inside every retry so contention refresh cannot
 /// drop grid / watermark / bootstrap stamps that must land with membership.
@@ -15056,26 +13326,6 @@ pub(crate) struct CommitListMetadata {
     /// schema it was not built for and ids are minted by one list at a
     /// time; the caller re-resolves against the winner and retries.
     pub(crate) expected_schema_id: Option<u32>,
-    /// The document at `expected_schema_id`, when the commit carries
-    /// superfiles built under it. A commit that adds no column lands on a
-    /// schema that has only gained nullable columns since (see
-    /// [`TableSchema::extends`]): its superfiles lack those columns, which
-    /// read as null, exactly as a rebuild would have written them. Without
-    /// it, any move is refused.
-    pub(crate) built_schema: Option<Arc<TableSchema>>,
-    /// The commit trained `global_vector_index` itself, from its own rows,
-    /// because the table had no grid, and placed its rows in that grid's
-    /// cells. Refused with [`SupertableCommitError::GridMoved`] on a base
-    /// that has a grid: another writer's first batch published first, and
-    /// stamping this grid over it would strand that writer's rows in cells
-    /// the table no longer routes by. The caller rebuilds against the
-    /// table's grid.
-    pub(crate) bootstrap_grid: bool,
-    /// The caller's idempotency token. The commit records it in the list it
-    /// publishes, and an attempt whose base already records it publishes
-    /// nothing: the rows it names are committed. Never grouped with another
-    /// publish, so the token marks exactly the rows its caller sent.
-    pub(crate) idempotency_token: Option<OwnedToken>,
 }
 
 impl CommitListMetadata {
@@ -15100,33 +13350,6 @@ impl CommitListMetadata {
             && self.split_checks_additions.is_none()
             && self.graph_ref.is_none()
             && self.schema.is_none()
-            && self.idempotency_token.is_none()
-    }
-
-    /// Whether `base` records this commit's idempotency token, so the rows
-    /// the commit carries are in the table already. Refused when the token
-    /// names a write of another row count.
-    pub(crate) fn token_committed_in(&self, base: &ManifestSnapshot) -> Result<bool, BuildError> {
-        match &self.idempotency_token {
-            Some(token) => Ok(base.holds_idempotency_token(token)?),
-            None => Ok(false),
-        }
-    }
-
-    /// How a commit whose token `manifest` records settled: published by
-    /// one of this call's attempts, `attempted` holding their ids, whose
-    /// answer was lost; or by an earlier call.
-    fn token_landing(&self, manifest: Arc<ManifestSnapshot>, attempted: &[u64]) -> CommitLanding {
-        let recorded_in = self.idempotency_token.as_ref().and_then(|token| {
-            match manifest.idempotency_token_status(token.as_token(), 0) {
-                TokenStatus::Committed { manifest_id, .. } => Some(manifest_id),
-                TokenStatus::Absent | TokenStatus::Expired => None,
-            }
-        });
-        match recorded_in {
-            Some(id) if attempted.contains(&id) => CommitLanding::Published(manifest),
-            _ => CommitLanding::TokenHeld,
-        }
     }
 
     /// Whether a publish under `self` can carry one under `other` too: both
@@ -15136,9 +13359,8 @@ impl CommitListMetadata {
     }
 
     /// Refuse `base` when the state this commit was decided against has
-    /// moved under it: its schema, its vector cell grid when the commit
-    /// trained one, and — for a document that makes a column start
-    /// requiring a value — its membership.
+    /// moved under it: its schema, and — for a document that makes a
+    /// column start requiring a value — its membership.
     ///
     /// The second check is not redundant. A column may only stop admitting
     /// nulls while the table holds no rows, and an append moves the
@@ -15148,17 +13370,14 @@ impl CommitListMetadata {
     /// committed with nulls in it. Re-reading it from `base` on every
     /// attempt ties the decision to the state the commit actually lands
     /// on.
-    pub(crate) fn check_base(&self, base: &ManifestSnapshot) -> Result<(), SupertableCommitError> {
-        if self.bootstrap_grid && base.get_global_vector_index().is_some() {
-            return Err(SupertableCommitError::GridMoved);
-        }
+    pub(crate) fn check_schema(
+        &self,
+        base: &ManifestSnapshot,
+    ) -> Result<(), SupertableCommitError> {
         if let Some(expected) = self.expected_schema_id {
-            let current = base.table_schema();
-            if current.schema_id() != expected && !self.lands_on_added_columns(&current) {
-                return Err(SupertableCommitError::SchemaMoved {
-                    expected,
-                    current: current.schema_id(),
-                });
+            let current = base.table_schema().schema_id();
+            if current != expected {
+                return Err(SupertableCommitError::SchemaMoved { expected, current });
             }
         }
         if let Some(next) = &self.schema
@@ -15170,20 +13389,6 @@ impl CommitListMetadata {
             )));
         }
         Ok(())
-    }
-
-    /// Whether this commit's superfiles may land on `current`, a schema its
-    /// expected one has moved to: they may when the commit adds no column
-    /// itself and `current` only added nullable columns since. A commit
-    /// that adds columns minted their ids from the schema it was built
-    /// under, and a peer that added columns meanwhile minted the same ids,
-    /// so it rebuilds instead.
-    fn lands_on_added_columns(&self, current: &TableSchema) -> bool {
-        self.schema.is_none()
-            && self
-                .built_schema
-                .as_ref()
-                .is_some_and(|built| current.extends(built))
     }
 
     /// Overlay stamped fields onto `base`. `ManifestSnapshot` is not
@@ -15242,19 +13447,6 @@ pub(in crate::supertable) async fn persist_commit_async(
         None,
     )
     .await
-    .map(|landing| match landing {
-        CommitLanding::Published(manifest) => manifest,
-        CommitLanding::TokenHeld => inner.manifest.load_full(),
-    })
-}
-
-/// How a commit settled.
-enum CommitLanding {
-    /// This call published the manifest.
-    Published(Arc<ManifestSnapshot>),
-    /// The table already records the commit's idempotency token from an
-    /// earlier call, which committed these rows; this one published nothing.
-    TokenHeld,
 }
 
 /// [`persist_commit_async`] appending `reserved_layer`, when given, as the
@@ -15269,28 +13461,14 @@ async fn persist_commit_with_layer_async(
     list_metadata: CommitListMetadata,
     term_contributions: Vec<TermContribution>,
     mut reserved_layers: Option<&mut [ReservedSegment]>,
-) -> Result<CommitLanding, SupertableCommitError> {
+) -> Result<Arc<ManifestSnapshot>, SupertableCommitError> {
     let storage_async = Arc::clone(&storage);
     let opts = Arc::clone(&inner.options);
     let max_retries = opts.max_commit_retries.max(1);
     let contributions: &[TermContribution] = &term_contributions;
     let drive = async move {
         let mut next_id_floor: u64 = 0;
-        // Ids this call's attempts tried to publish: a refreshed list that
-        // records the token under one of them is this call's own publish.
-        let mut attempted_ids = Vec::new();
-        // A lost race spends the retry budget only when no other writer
-        // published: then the table is stuck (a crash-orphaned list, a
-        // store that refuses the swap). When another writer did publish,
-        // the table made progress and the attempt is not counted; a busy
-        // table would otherwise exhaust the budget while committing fine.
-        // Every lost race still backs off, by how many this commit has lost:
-        // writers that all lost to one publish and retried at once would
-        // collide again and spend the CPU the next winner needs.
-        let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
-        let mut stalled: u32 = 0;
-        let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
-        for lost in 0..max_attempts {
+        for attempt in 0..max_retries {
             let old = inner.manifest.load_full();
             // A prior attempt found its id occupied by a crash-orphaned
             // manifest list — derive this attempt's successor past it.
@@ -15303,16 +13481,7 @@ async fn persist_commit_with_layer_async(
             // `base`: the stamps below may already carry this commit's own refs (a drain batch's
             // new graph), which would hide the ones they replace.
             let committed = Arc::clone(&old);
-            // A token the base already records means these rows are
-            // committed. Checked before the schema, whose move a retry of a
-            // committed write would otherwise be refused for.
-            if list_metadata
-                .token_committed_in(&old)
-                .map_err(SupertableCommitError::Build)?
-            {
-                return Ok(list_metadata.token_landing(old, &attempted_ids));
-            }
-            list_metadata.check_base(&old)?;
+            list_metadata.check_schema(&old)?;
             // Re-apply call-site stamps on every attempt. A pre-store of these
             // fields is not OCC-safe: contention refresh reloads from storage
             // and would drop them before a successful CAS.
@@ -15322,27 +13491,6 @@ async fn persist_commit_with_layer_async(
                 Arc::new(list_metadata.apply(&old))
             };
             let attempted_id = base.get_next_manifest_id();
-            attempted_ids.push(attempted_id);
-            // The token lands in the same list as the rows, so the pointer
-            // swap publishes both or neither.
-            let base = match &list_metadata.idempotency_token {
-                Some(token) => Arc::new(
-                    base.with_idempotency_token_recorded(
-                        token,
-                        attempted_id,
-                        idempotency::now_ms(),
-                        opts.idempotency_token_ttl,
-                    )
-                    .ok_or_else(|| {
-                        SupertableCommitError::Build(BuildError::Unsupported(
-                            "this table's manifest keeps no list to record an idempotency token \
-                             in"
-                            .into(),
-                        ))
-                    })?,
-                ),
-                None => base,
-            };
             let pending_writes = &mut pending_storage_writes;
             let pending_replaces = &mut pending_storage_replaces;
             match try_commit_attempt(
@@ -15364,48 +13512,31 @@ async fn persist_commit_with_layer_async(
             {
                 Ok(new_manifest) => {
                     inner.note_superseded(&committed, &new_manifest, entries_to_remove);
-                    return Ok(CommitLanding::Published(Arc::new(new_manifest)));
+                    return Ok(Arc::new(new_manifest));
                 }
                 Err(SupertableCommitError::WriteContentionExhausted) => {
-                    next_id_floor = next_id_floor.max(
-                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?,
-                    );
-                    // Progress since the last lost race, not since this
-                    // attempt's base: a writer that published while this one
-                    // waited moved the base, and losing the next attempt to
-                    // a writer still publishing is no sign the table is stuck.
-                    let seen_now = inner.manifest.load().get_manifest_id();
-                    let progressed = seen_now > seen_at_last_loss;
-                    seen_at_last_loss = seen_now;
-                    stalled = if progressed { 0 } else { stalled + 1 };
-                    // A refreshed list that records the token settles it: an
-                    // earlier attempt, or an earlier call, published these rows.
-                    let refreshed = inner.manifest.load_full();
-                    if list_metadata
-                        .token_committed_in(&refreshed)
-                        .map_err(SupertableCommitError::Build)?
-                    {
-                        warn!(
-                            manifest_id = refreshed.get_manifest_id(),
-                            "commit's idempotency token already published; not committing it again"
+                    let last_attempt = attempt + 1 == max_retries;
+                    // After the last attempt, refresh only to learn whether it
+                    // published: a plain refresh, since no retry needs the
+                    // orphan-skipping id floor, and none for a commit that adds
+                    // no superfiles, which can't show that it published.
+                    if !last_attempt {
+                        next_id_floor = next_id_floor.max(
+                            refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id)
+                                .await?,
                         );
-                        return Ok(list_metadata.token_landing(refreshed, &attempted_ids));
+                    } else if !new_entries.is_empty() {
+                        refresh_inner_state_async(inner, &storage_async).await?;
                     }
                     // Nothing is recorded for the deferred sweep here: the attempt that landed was
                     // an earlier one, whose base this loop no longer holds, and `published` may be
                     // several commits past it. What that commit replaced is left to the listing sweep.
-                    match published_by_earlier_attempt(inner, &new_entries).await {
-                        Ok(Some(published)) => return Ok(CommitLanding::Published(published)),
-                        Ok(None) => {}
-                        Err(e) => {
-                            inner.note_commit_error(&e);
-                            return Err(e);
-                        }
+                    if let Some(published) = published_by_earlier_attempt(inner, &new_entries) {
+                        return Ok(published);
                     }
-                    if stalled >= max_retries {
-                        break;
+                    if !last_attempt {
+                        sleep(backoff_delay(attempt)).await;
                     }
-                    sleep(backoff_delay(lost)).await;
                 }
                 Err(e) => {
                     inner.note_commit_error(&e);
@@ -15426,13 +13557,10 @@ async fn persist_commit_with_layer_async(
     drive.await
 }
 
-/// The refreshed manifest, when it already lists every one of `new_entries`.
-/// Call it after a contention refresh: a hit means the attempt that reported
-/// the lost race published, and committing again would list its superfiles
-/// twice. Superfile ids are minted per build, and one commit lists them all,
-/// so a manifest listing only some of them is refused as
-/// [`ManifestError::SuperfileAlreadyListed`]: neither committing them nor
-/// reporting them committed would be right.
+/// The refreshed manifest, when it already lists any of `new_entries`. Call
+/// it after a contention refresh: a hit means the attempt that reported the
+/// lost race published, and committing again would list its superfiles twice.
+/// Superfile ids are minted per build, so no other commit lists them.
 ///
 /// How a published attempt reports a lost race:
 ///  - the pointer PUT lands, but its response is a 500 or a timeout.
@@ -15441,39 +13569,18 @@ async fn persist_commit_with_layer_async(
 ///  - the commit sees `WriteContentionExhausted`, as for a real lost race.
 ///
 /// Always `None` for a commit that adds no superfiles.
-async fn published_by_earlier_attempt(
+fn published_by_earlier_attempt(
     inner: &SupertableInner,
     new_entries: &[Arc<SuperfileEntry>],
-) -> Result<Option<Arc<ManifestSnapshot>>, SupertableCommitError> {
+) -> Option<Arc<ManifestSnapshot>> {
     let refreshed = inner.manifest.load_full();
-    let listed = refreshed
-        .listed_of(new_entries.iter().map(|e| e.superfile_id).collect())
-        .await
-        .map_err(|e| SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(e)))?;
-    let (listed_ids, unlisted_ids): (Vec<Uuid>, Vec<Uuid>) = new_entries
-        .iter()
-        .map(|e| e.superfile_id)
-        .partition(|id| listed.contains(id));
-    let Some(&superfile_id) = listed_ids.first() else {
-        return Ok(None);
-    };
-    if let Some(&unlisted) = unlisted_ids.first() {
-        warn!(
-            %superfile_id,
-            %unlisted,
-            manifest_id = refreshed.get_manifest_id(),
-            "the manifest lists only some of a commit's superfiles; refusing it"
-        );
-        return Err(SupertableCommitError::ManifestError(
-            ManifestError::SuperfileAlreadyListed { superfile_id },
-        ));
-    }
+    let superfile_id = refreshed.first_listed(new_entries)?;
     warn!(
         %superfile_id,
         manifest_id = refreshed.get_manifest_id(),
         "commit already published by an earlier attempt; not committing it again"
     );
-    Ok(Some(refreshed))
+    Some(refreshed)
 }
 
 pub(in crate::supertable) fn persist_commit(
@@ -15497,7 +13604,7 @@ pub(in crate::supertable) fn persist_commit(
         term_contributions,
     );
     let new_manifest = bridge_on_runtime(drive, &inner.query_runtime())?;
-    inner.advance_manifest(new_manifest);
+    inner.manifest.store(new_manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
 }
@@ -16107,7 +14214,7 @@ pub(in crate::supertable) async fn refresh_inner_state_async(
             ));
         }
     };
-    inner.advance_manifest(manifest);
+    inner.manifest.store(manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
 }
@@ -16271,7 +14378,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         {
             Ok(()) => {
                 inner.note_superseded(&old, &new_manifest, &[]);
-                inner.advance_manifest(Arc::new(new_manifest));
+                inner.manifest.store(Arc::new(new_manifest));
                 inner.reconcile_tombstone_seqs();
                 return Ok(());
             }
@@ -16336,10 +14443,7 @@ async fn put_new_hedged(
 /// Persist `bytes` under the name `uri_for` derives from their content
 /// hash and return the reference a manifest records. Idempotent: an
 /// object that already exists under its hash name is the same bytes, so
-/// the store's `PreconditionFailed` is success. A store can refuse such a
-/// PUT before it has read the body and close the connection, which reaches
-/// here as a transport failure, so a failed PUT is also success when the
-/// object is stored.
+/// the store's `PreconditionFailed` is success.
 pub(in crate::supertable) async fn put_content_addressed(
     storage: &dyn StorageProvider,
     uri_for: impl FnOnce(&part_mod::ContentHash) -> String,
@@ -16347,14 +14451,17 @@ pub(in crate::supertable) async fn put_content_addressed(
 ) -> Result<RoutingRef, StorageError> {
     let content_hash = part_mod::ContentHash::of(&bytes);
     let uri = uri_for(&content_hash);
-    let len = bytes.len() as u64;
-    let span = detail_span!("put_content_addressed", len = len);
+    let span = detail_span!("put_content_addressed", len = bytes.len());
     let put = async {
-        match len >= CONTENT_ADDRESSED_MULTIPART_THRESHOLD_BYTES {
+        match (bytes.len() as u64) >= CONTENT_ADDRESSED_MULTIPART_THRESHOLD_BYTES {
             true => {
                 // A multipart upload overwrites unconditionally, so skip it when
                 // the hash-named object is already there.
-                if is_stored(storage, &uri, len).await {
+                if storage
+                    .head(&uri)
+                    .await
+                    .is_ok_and(|meta| meta.size == bytes.len() as u64)
+                {
                     return Ok(());
                 }
                 put_superfile_multipart(storage, &uri, bytes).await
@@ -16366,16 +14473,8 @@ pub(in crate::supertable) async fn put_content_addressed(
         Ok(()) | Err(StorageError::PreconditionFailed { .. }) => {
             Ok(RoutingRef { uri, content_hash })
         }
-        Err(StorageError::TransientExhausted { .. }) if is_stored(storage, &uri, len).await => {
-            Ok(RoutingRef { uri, content_hash })
-        }
         Err(e) => Err(e),
     }
-}
-
-/// Whether the object at `uri` is stored and `len` bytes long.
-async fn is_stored(storage: &dyn StorageProvider, uri: &str, len: u64) -> bool {
-    storage.head(uri).await.is_ok_and(|meta| meta.size == len)
 }
 
 async fn put_superfile_multipart(
@@ -16438,14 +14537,13 @@ async fn flush_superfile_multipart_parts(
 /// After a successful compaction manifest commit: warm-insert the merged
 /// output into the disk cache and schedule deferred reclaim of superseded
 /// superfiles. Superseded cache entries are left to the LRU — they are no
-/// longer manifest-visible and will age out. Each output comes with what
-/// its temp file is charged on the disk budget, if anything.
+/// longer manifest-visible and will age out.
 pub(in crate::supertable) async fn finalize_compaction_commit(
     inner: Arc<SupertableInner>,
     _storage: &Arc<dyn crate::storage::StorageProvider>,
     _new_entries: &[Arc<SuperfileEntry>],
     _entries_to_remove: &[Arc<SuperfileEntry>],
-    pending_cache_inserts: Vec<((SuperfileUri, Bytes), Option<ScratchCharge>)>,
+    pending_cache_inserts: Vec<(SuperfileUri, Bytes)>,
 ) {
     schedule_background_storage_reclaim(Arc::clone(&inner));
     let budget = inner.options.memory_budget_bytes;
@@ -16476,12 +14574,7 @@ pub(in crate::supertable) async fn finalize_compaction_commit(
     let permits = warm_permits();
     inner.query_runtime().spawn(async move {
         let _permit = permits.acquire_owned().await.expect("never closed");
-        for ((uri, bytes), temp_file_charge) in pending_cache_inserts {
-            // Given back right before the cache reserves the same bytes as
-            // its own, so the output is never counted twice.
-            drop(temp_file_charge);
-            warm_cache_insert(&cache, &uri, bytes).await;
-        }
+        warm_cache_inserts(&cache, pending_cache_inserts).await;
         // After the warm, not before it: swept ahead of the bytes landing, this
         // measures a cache that does not yet hold them and leaves it over
         // budget until some later commit happens to sweep.
@@ -16514,19 +14607,14 @@ fn warm_permits() -> Arc<Semaphore> {
 /// loop + warning text live in one place.
 async fn warm_cache_inserts(cache: &Arc<DiskCacheStore>, inserts: Vec<(SuperfileUri, Bytes)>) {
     for (uri, bytes) in inserts {
-        warm_cache_insert(cache, &uri, bytes).await;
-    }
-}
-
-/// One superfile of [`warm_cache_inserts`].
-async fn warm_cache_insert(cache: &Arc<DiskCacheStore>, uri: &SuperfileUri, bytes: Bytes) {
-    if let Err(e) = cache.insert_warm(uri, bytes).await {
-        tracing::warn!(
-            "supertable: warm cache pre-population failed for {}: {} \
-             (superfile is durable in storage; first query will cold-fetch)",
-            uri.0,
-            e
-        );
+        if let Err(e) = cache.insert_warm(&uri, bytes).await {
+            tracing::warn!(
+                "supertable: warm cache pre-population failed for {}: {} \
+                 (superfile is durable in storage; first query will cold-fetch)",
+                uri.0,
+                e
+            );
+        }
     }
 }
 
@@ -16586,23 +14674,20 @@ mod tests {
     }
 
     use std::{
-        fs::{self, File, OpenOptions},
+        fs,
         future::pending,
-        io::Write,
-        panic::{AssertUnwindSafe, catch_unwind},
         sync::{
-            Arc, Barrier,
+            Arc,
             atomic::{AtomicUsize, Ordering},
-            mpsc,
         },
         thread,
-        time::{Duration, Instant, UNIX_EPOCH},
+        time::{Duration, Instant},
     };
 
     use arrow::{compute::concat_batches, ipc::reader::StreamReader};
     use arrow_array::{
-        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Float64Array,
-        Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StructArray,
+        Array, Decimal128Array, FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch,
+        StringArray, StructArray,
     };
     use arrow_schema::{DataType, Field, Fields, Schema};
     use datafusion::prelude::{col, lit};
@@ -16631,18 +14716,15 @@ mod tests {
         supertable::{
             SupertableOptions,
             gc::superseded::reclaim,
-            handle::{Supertable, probe_open_before_registering},
+            handle::Supertable,
             manifest::{
                 CellVectorSummary, ClusterCentroids, SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX,
                 VectorSummary,
                 commit::{MANIFEST_DIR, POINTER_PATH, manifest_uri},
             },
             query::vector::assemble_hnsw_incremental,
-            reader_cache::{
-                config::DiskCacheConfig,
-                disk::{DiskCacheStore, give_back_temp_file_charge},
-            },
-            schema::change::{FieldPatch, SchemaChange},
+            reader_cache::{config::DiskCacheConfig, disk::DiskCacheStore},
+            schema::change::SchemaChange,
             slow_vector_state::STORAGE_PREFIX as SLOW_VECTOR_STATE_STORAGE_PREFIX,
             storage::{LocalFsStorageProvider, ObjectMeta},
             wal::{recovery::scan_and_recover, state_doc::SupertableHandleId},
@@ -16684,7 +14766,7 @@ mod tests {
         );
         let metadata = CommitListMetadata::schema_change(next, base.schema_id());
         metadata
-            .check_base(&empty)
+            .check_schema(&empty)
             .expect("an empty table admits it");
 
         writer
@@ -16699,7 +14781,7 @@ mod tests {
             "an append over known columns does not move the schema"
         );
         let err = metadata
-            .check_base(&filled)
+            .check_schema(&filled)
             .expect_err("the committed rows forbid it");
         assert!(
             matches!(
@@ -16836,16 +14918,6 @@ mod tests {
         expect_stamped(&loaded);
     }
 
-    /// Disk budget per byte of it that temp files may take.
-    const SCRATCH_SHARE_OF_BUDGET: u64 = 2;
-
-    /// Rows of room a spilled drain's own spill is checked to add.
-    const SPILLED_ROWS_ROOM: u64 = 1_000;
-    /// Free and total bytes of the scratch disk that check is made on.
-    const SPILLED_TEST_DISK: (u64, u64) = (1 << 30, 1 << 34);
-
-    /// Bytes of each file a process killed mid-drain leaves in its folder.
-    const CRASH_LEFTOVER_BYTES: usize = 4096;
     const COMMIT_AS_DRAIN_TEST_DIM: usize = 16;
     /// Small row count that still exercises multiple global cells.
     const COMMIT_AS_DRAIN_TEST_ROWS: usize = 8;
@@ -16953,7 +15025,7 @@ mod tests {
             .expect("the first append trains the grid");
 
         let early_rows = build_axis_vector_batch_range(rows, dim, 16, 24);
-        let mut early = table.append_writer().expect("shared");
+        let mut early = table.append_writer(&early_rows).expect("shared");
         early.append(&early_rows).expect("mints its ids first");
         table
             .append(&build_axis_vector_batch_range(rows, dim, 8, 16))
@@ -17465,9 +15537,6 @@ mod tests {
     struct CountingMultipartStorage {
         inner: LocalFsStorageProvider,
         multiparts: AtomicUsize,
-        /// A PUT of an object that is already stored fails as a dropped
-        /// connection does, not as a refused precondition.
-        drops_puts_of_stored: bool,
     }
 
     #[async_trait::async_trait]
@@ -17486,12 +15555,6 @@ mod tests {
             uri: &str,
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
-            if self.drops_puts_of_stored && self.inner.head(uri).await.is_ok() {
-                return Err(StorageError::TransientExhausted {
-                    uri: uri.into(),
-                    source: "error sending request".into(),
-                });
-            }
             self.inner.put_atomic(uri, bytes).await
         }
         async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
@@ -17522,7 +15585,6 @@ mod tests {
         let storage = CountingMultipartStorage {
             inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
             multiparts: AtomicUsize::new(0),
-            drops_puts_of_stored: false,
         };
         let bytes = Bytes::from(vec![
             7u8;
@@ -17536,42 +15598,6 @@ mod tests {
             .expect("second write");
         assert_eq!(first.uri, second.uri);
         assert_eq!(storage.multiparts.load(Ordering::SeqCst), 1);
-    }
-
-    /// Writing a content-addressed object that is already stored succeeds
-    /// when the store drops the connection instead of answering that the
-    /// object exists. A dropped PUT of an object that is not stored fails.
-    #[tokio::test(start_paused = true)]
-    async fn a_dropped_put_of_a_stored_content_addressed_object_succeeds() {
-        let dir = TempDir::new().expect("tempdir");
-        let storage = CountingMultipartStorage {
-            inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
-            multiparts: AtomicUsize::new(0),
-            drops_puts_of_stored: true,
-        };
-        let bytes = Bytes::from_static(b"bytes");
-        let first = put_content_addressed(&storage, |hash| format!("small/{hash}"), bytes.clone())
-            .await
-            .expect("first write");
-        let second = put_content_addressed(&storage, |hash| format!("small/{hash}"), bytes)
-            .await
-            .expect("second write");
-        assert_eq!(first.uri, second.uri);
-
-        // Another object's bytes sit under the name, so the object is not
-        // stored and the failure stands.
-        let other = Bytes::from_static(b"longer bytes");
-        let name = part_mod::ContentHash::of(&other);
-        storage
-            .inner
-            .put_overwrite(&format!("small/{name}"), Bytes::from_static(b"short"))
-            .await
-            .expect("other bytes");
-        let failed = put_content_addressed(&storage, |hash| format!("small/{hash}"), other).await;
-        assert!(matches!(
-            failed,
-            Err(StorageError::TransientExhausted { .. })
-        ));
     }
 
     #[test]
@@ -18053,12 +16079,9 @@ mod tests {
         )
         .await;
         assert!(first.is_err(), "first drain must stop at the failpoint");
-        let local = load_drain_local_checkpoint(
-            &drain_scratch_dir(&table.inner().options, &epoch_id),
-            &epoch_id,
-        )
-        .expect("load local checkpoint")
-        .expect("local checkpoint");
+        let local = load_drain_local_checkpoint(&drain_scratch_dir(&epoch_id), &epoch_id)
+            .expect("load local checkpoint")
+            .expect("local checkpoint");
         assert_eq!(local.batches_done, 1);
 
         drain_user_superfiles_to_hidden_cells(
@@ -18068,7 +16091,7 @@ mod tests {
         .await
         .expect("resume drain");
         assert!(
-            !drain_scratch_dir(&table.inner().options, &epoch_id).exists(),
+            !drain_scratch_dir(&epoch_id).exists(),
             "successful final CAS removes local checkpoint scratch"
         );
         assert!(
@@ -18077,1114 +16100,6 @@ mod tests {
                 .expect("load settled slow state")
                 .is_none(),
             "settled slow-CAS state contains no pending drain"
-        );
-    }
-
-    /// A source with `rows` rows committed at `birth_version`.
-    fn drain_source(id: u128, birth_version: u64, rows: u64) -> Arc<SuperfileEntry> {
-        let mut entry = (*fp_entry(id)).clone();
-        entry.birth_version = birth_version;
-        entry.n_docs = rows;
-        Arc::new(entry)
-    }
-
-    #[test]
-    fn a_drain_row_limit_is_the_smaller_of_config_and_disk() {
-        // 1,000 bytes free holds 500 at the spill's half share: 5 rows of 100.
-        assert_eq!(
-            drain_row_limit(0, Some(1_000), None, 100),
-            Some((5, DrainRowLimit::ScratchDisk))
-        );
-        assert_eq!(
-            drain_row_limit(3, Some(1_000), None, 100),
-            Some((3, DrainRowLimit::Configured))
-        );
-        assert_eq!(
-            drain_row_limit(9, Some(1_000), None, 100),
-            Some((5, DrainRowLimit::ScratchDisk))
-        );
-        assert_eq!(
-            drain_row_limit(7, None, None, 100),
-            Some((7, DrainRowLimit::Configured))
-        );
-        assert_eq!(
-            drain_row_limit(0, None, None, 100),
-            None,
-            "nothing limits it"
-        );
-        assert_eq!(
-            drain_row_limit(0, Some(0), None, 100),
-            Some((0, DrainRowLimit::ScratchDisk)),
-            "a full disk limits it to the first commit"
-        );
-    }
-
-    /// A drain sized from the disk leaves the disk's reserve free, so a
-    /// drain that passes the row limit also passes the check each batch
-    /// makes before it spills.
-    #[test]
-    fn a_drain_sized_from_the_disk_leaves_the_reserve_free() {
-        const TOTAL: u64 = 1_000;
-        const FREE: u64 = 60;
-        const ROW_BYTES: u64 = 1;
-        let room = scratch_disk_room(FREE, TOTAL);
-        assert_eq!(room, FREE - TOTAL / SCRATCH_DISK_RESERVE_DIVISOR);
-        let (rows, why) = drain_row_limit(0, Some(room), None, ROW_BYTES).expect("limited");
-        assert_eq!(why, DrainRowLimit::ScratchDisk);
-        assert!(scratch_disk_fits(FREE, TOTAL, rows * ROW_BYTES));
-        assert!(
-            !scratch_disk_fits(FREE, TOTAL, FREE / DRAIN_SPILL_ROOM_DIVISOR),
-            "half of what is free, the reserve not taken off, does not fit"
-        );
-        assert_eq!(
-            scratch_disk_room(TOTAL / SCRATCH_DISK_RESERVE_DIVISOR - 1, TOTAL),
-            0
-        );
-    }
-
-    /// The disk limits a drain only when it cannot hold what is left of the
-    /// table's disk budget: past that, temp files evict what they write.
-    #[test]
-    fn the_disk_limits_a_drain_only_when_it_cannot_hold_the_unused_budget() {
-        assert_eq!(drain_disk_room(Some(10), Some(10)), None);
-        assert_eq!(drain_disk_room(Some(10), Some(11)), Some(10));
-        assert_eq!(drain_disk_room(Some(10), None), Some(10), "no disk cache");
-        assert_eq!(drain_disk_room(None, Some(10)), None, "an unreadable disk");
-    }
-
-    #[test]
-    fn a_drain_row_limit_counts_both_the_disk_budget_and_the_free_disk() {
-        // A budget with more room than the disk has free: the disk limits.
-        assert_eq!(
-            drain_row_limit(0, Some(1_000), Some(10_000), 100),
-            Some((5, DrainRowLimit::ScratchDisk))
-        );
-        // A disk with more free than the budget has room: the budget limits.
-        assert_eq!(
-            drain_row_limit(0, Some(10_000), Some(1_000), 100),
-            Some((5, DrainRowLimit::DiskBudget))
-        );
-        assert_eq!(
-            drain_row_limit(0, None, Some(1_000), 100),
-            Some((5, DrainRowLimit::DiskBudget)),
-            "an unreadable disk leaves the budget's limit"
-        );
-        assert_eq!(
-            drain_row_limit(3, Some(10_000), Some(1_000), 100),
-            Some((3, DrainRowLimit::Configured))
-        );
-        assert_eq!(
-            drain_row_limit(0, Some(1_000), Some(0), 100),
-            Some((0, DrainRowLimit::DiskBudget)),
-            "a budget with no room limits it to the first commit"
-        );
-    }
-
-    #[test]
-    fn a_drain_takes_whole_commits_oldest_first_up_to_its_row_limit() {
-        let ids = |taken: &[Arc<SuperfileEntry>]| -> Vec<u128> {
-            taken.iter().map(|s| s.superfile_id.as_u128()).collect()
-        };
-        // Version 3 is one commit of two superfiles.
-        let sources = || {
-            vec![
-                drain_source(1, 2, 10),
-                drain_source(2, 3, 10),
-                drain_source(3, 3, 10),
-                drain_source(4, 5, 10),
-            ]
-        };
-        let (taken, rows) = take_drain_sources(sources(), 30, 1.0);
-        assert_eq!((ids(&taken), rows), (vec![1, 2, 3], 30));
-        // 25 rows would split version 3, so the drain stops before it.
-        let (taken, rows) = take_drain_sources(sources(), 25, 1.0);
-        assert_eq!((ids(&taken), rows), (vec![1], 10));
-        // The first commit is taken even when it alone passes the limit.
-        let (taken, rows) = take_drain_sources(sources(), 0, 1.0);
-        assert_eq!((ids(&taken), rows), (vec![1], 10));
-        // Everything fits: every source, in order.
-        let (taken, rows) = take_drain_sources(sources(), u64::MAX, 1.0);
-        assert_eq!((ids(&taken), rows), (vec![1, 2, 3, 4], 40));
-        // Replicas spill extra copies: 1.5 copies per row turn 30 rows into
-        // 45 spilled, past a limit of 40.
-        let (taken, rows) = take_drain_sources(sources(), 40, 1.5);
-        assert_eq!((ids(&taken), rows), (vec![1], 10));
-        let (taken, _) = take_drain_sources(Vec::new(), 10, 1.0);
-        assert!(taken.is_empty());
-    }
-
-    /// A drain held to one commit's rows drains one commit per run, oldest
-    /// first, and the drained ranges grow by exactly that commit each time,
-    /// until every row is in the hidden index.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_row_limited_drain_finishes_over_several_runs() {
-        const COMMITS: usize = 3;
-        let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
-                .with_storage(Arc::clone(&storage))
-                .with_drain_max_rows(COMMIT_AS_DRAIN_TEST_ROWS as u64),
-        )
-        .expect("create");
-        for _ in 0..COMMITS {
-            let mut writer = table.writer().expect("writer");
-            writer
-                .append(&build_axis_vector_batch(
-                    COMMIT_AS_DRAIN_TEST_ROWS,
-                    COMMIT_AS_DRAIN_TEST_DIM,
-                ))
-                .expect("append");
-            writer.commit().expect("commit");
-        }
-        let hidden = table
-            .inner()
-            .vector_index_table
-            .as_ref()
-            .expect("hidden table")
-            .clone();
-        let mut versions: Vec<u64> = table
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("user sources")
-            .iter()
-            .map(|s| s.birth_version)
-            .collect();
-        versions.sort_unstable();
-        versions.dedup();
-        assert_eq!(versions.len(), COMMITS);
-
-        for run in 1..=COMMITS {
-            drain_user_superfiles_to_hidden_cells(
-                Arc::clone(table.inner()),
-                Arc::clone(hidden.inner()),
-            )
-            .await
-            .expect("drain");
-            let drained = hidden.inner().manifest.load_full().get_drained_ranges();
-            for (i, version) in versions.iter().enumerate() {
-                assert_eq!(
-                    drained.contains(*version),
-                    i < run,
-                    "run {run}: commit {i} (version {version})"
-                );
-            }
-        }
-        let hidden_rows: u64 = hidden
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("hidden superfiles")
-            .iter()
-            .map(|s| s.n_docs)
-            .sum();
-        assert_eq!(hidden_rows, (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64);
-    }
-
-    /// A drain recorded over more commits than a drain starting now would
-    /// take (recorded when there was more room, or with no row limit) and
-    /// with nothing finished is started over as a smaller one, so it cannot
-    /// wait for room it will never get. Once it has uploaded a shard or
-    /// spilled a batch it is resumed as recorded.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_recorded_drain_that_no_longer_fits_starts_over_smaller() {
-        const COMMITS: usize = 3;
-        let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
-                .with_storage(Arc::clone(&storage))
-                .with_drain_max_rows(COMMIT_AS_DRAIN_TEST_ROWS as u64),
-        )
-        .expect("create");
-        for _ in 0..COMMITS {
-            let mut writer = table.writer().expect("writer");
-            writer
-                .append(&build_axis_vector_batch(
-                    COMMIT_AS_DRAIN_TEST_ROWS,
-                    COMMIT_AS_DRAIN_TEST_DIM,
-                ))
-                .expect("append");
-            writer.commit().expect("commit");
-        }
-        let hidden = table
-            .inner()
-            .vector_index_table
-            .as_ref()
-            .expect("hidden table")
-            .clone();
-        let user_manifest = table.inner().manifest.load_full();
-        let mut sources = user_manifest
-            .get_all_superfiles_loaded()
-            .await
-            .expect("user sources");
-        sources.sort_by_key(|source| (source.birth_version, source.superfile_id));
-        let versions: Vec<u64> = sources.iter().map(|s| s.birth_version).collect();
-        assert_eq!(versions.len(), COMMITS);
-
-        // The record a drain with no row limit leaves: every commit, one batch.
-        let options = &table.inner().options;
-        let options_hash = options_hash::compute_options_hash(
-            options.as_ref(),
-            &user_manifest.get_partition_strategy(),
-        )
-        .to_hex();
-        let source_refs: Vec<DrainCheckpointSource> = sources
-            .iter()
-            .map(|entry| drain_checkpoint_source(entry))
-            .collect();
-        let batch_layout = drain_batch_layout(&make_drain_batches(sources.clone(), usize::MAX));
-        let shard_count = packed_cell_shard_count(&hidden.inner().options);
-        let checkpoint = DrainRemoteCheckpoint {
-            schema: DRAIN_CHECKPOINT_SCHEMA,
-            epoch_id: drain_epoch_id(
-                &options_hash,
-                &source_refs,
-                &batch_layout,
-                shard_count,
-                options.drain_consolidate,
-            ),
-            options_hash,
-            sources: source_refs,
-            batch_layout,
-            shard_count,
-            completed_shards: Vec::new(),
-        };
-        create_drain_remote_checkpoint(hidden.inner(), checkpoint.clone())
-            .await
-            .expect("record the drain");
-        let column = vector_index_column(table.inner()).expect("vector column");
-        let starts_over = async |checkpoint: &DrainRemoteCheckpoint| {
-            recorded_drain_starts_over(options, &column, checkpoint, &sources)
-                .await
-                .expect("decide")
-        };
-
-        // A shard already uploaded is kept. So is a batch already spilled
-        // when only `vector.drain_max_rows` says the drain is too large:
-        // the disk holds it, and starting over would spill it again.
-        let mut uploaded = checkpoint.clone();
-        uploaded.completed_shards.push(DrainRemoteShard {
-            shard_id: 0,
-            superfile_id: "uploaded".into(),
-            cell_counts: Vec::new(),
-        });
-        assert!(!starts_over(&uploaded).await);
-        let scratch = drain_scratch_dir(options, &checkpoint.epoch_id);
-        fs::create_dir_all(&scratch).expect("scratch");
-        let mut spilled = DrainLocalCheckpoint::new(checkpoint.epoch_id.clone());
-        spilled.batches_done = 1;
-        save_drain_local_checkpoint(&scratch, &spilled).expect("local checkpoint");
-        assert!(!starts_over(&checkpoint).await);
-        // A spilled drain is measured against the disk alone, with what it
-        // has spilled counted as room: each byte of spill is room for half
-        // a byte more, the other half being its cells.
-        let row_bytes = drain_spill_row_bytes(options, &column).expect("vector column");
-        let rows_with = |on_disk: u64| {
-            spilled_drain_row_limit(options, &column, Some(SPILLED_TEST_DISK), on_disk)
-                .expect("the disk limits it")
-        };
-        let (rows, why) = rows_with(0);
-        assert_eq!(why, DrainRowLimit::ScratchDisk);
-        let held = SPILLED_ROWS_ROOM * row_bytes * DRAIN_SPILL_ROOM_DIVISOR;
-        assert_eq!(rows_with(held).0, rows + SPILLED_ROWS_ROOM);
-        assert_eq!(
-            spilled_drain_row_limit(options, &column, None, held),
-            None,
-            "an unreadable disk limits nothing"
-        );
-
-        // What it wrote before its first batch finished goes with it.
-        spilled.batches_done = 0;
-        save_drain_local_checkpoint(&scratch, &spilled).expect("local checkpoint");
-        assert!(starts_over(&checkpoint).await);
-
-        drain_user_superfiles_to_hidden_cells(
-            Arc::clone(table.inner()),
-            Arc::clone(hidden.inner()),
-        )
-        .await
-        .expect("drain");
-        assert!(!scratch.exists(), "the dropped drain's folder is removed");
-        let drained = hidden.inner().manifest.load_full().get_drained_ranges();
-        for (i, version) in versions.iter().enumerate() {
-            assert_eq!(
-                drained.contains(*version),
-                i == 0,
-                "commit {i} (version {version})"
-            );
-        }
-    }
-
-    /// Draining a table through its handle, as `optimize` does, leaves no
-    /// commit waiting, however few commits one drain has room for.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_row_limited_table_is_drained_in_one_call() {
-        const COMMITS: usize = 3;
-        let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
-                .with_storage(Arc::clone(&storage))
-                .with_drain_max_rows(COMMIT_AS_DRAIN_TEST_ROWS as u64),
-        )
-        .expect("create");
-        for _ in 0..COMMITS {
-            let mut writer = table.writer().expect("writer");
-            writer
-                .append(&build_axis_vector_batch(
-                    COMMIT_AS_DRAIN_TEST_ROWS,
-                    COMMIT_AS_DRAIN_TEST_DIM,
-                ))
-                .expect("append");
-            writer.commit().expect("commit");
-        }
-        let hidden = table
-            .inner()
-            .vector_index_table
-            .as_ref()
-            .expect("hidden table")
-            .clone();
-
-        drain_waiting_user_superfiles(Arc::clone(table.inner()), Arc::clone(hidden.inner()))
-            .await
-            .expect("drain");
-
-        let drained = hidden.inner().manifest.load_full().get_drained_ranges();
-        let sources = table
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("user sources");
-        assert_eq!(sources.len(), COMMITS);
-        assert!(
-            sources
-                .iter()
-                .all(|source| drained.contains(source.birth_version)),
-            "every commit is drained"
-        );
-        let hidden_rows: u64 = hidden
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("hidden superfiles")
-            .iter()
-            .map(|s| s.n_docs)
-            .sum();
-        assert_eq!(hidden_rows, (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64);
-    }
-
-    /// On a table whose disk budget has room for one commit's temp files at
-    /// a time, one `optimize` still drains every commit, a drain at a time,
-    /// and its compaction leaves the hidden index in as few files as on a
-    /// table with room for the whole drain at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn optimize_on_a_tight_disk_budget_drains_every_commit_and_merges_what_it_drained() {
-        const COMMITS: usize = 3;
-        let optimized = async |disk_budget_bytes: u64| {
-            let dir = TempDir::new().expect("tempdir");
-            let (table, cache) = drain_table_with_disk_cache(&dir, disk_budget_bytes);
-            for _ in 0..COMMITS {
-                commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-            }
-            let (hidden, _) = current_drain_epoch(&table).await;
-            table
-                .optimize(&OptimizeOptions::compact(CompactionSettings {
-                    min_fill_percent: 100,
-                    min_superfiles_for_merge: 2,
-                    ..CompactionSettings::default()
-                }))
-                .expect("optimize");
-            let hidden_files = hidden
-                .inner()
-                .manifest
-                .load_full()
-                .get_all_superfiles_loaded()
-                .await
-                .expect("hidden superfiles")
-                .len();
-            cache.assert_budget_consistent();
-            (hidden_index_rows(&hidden).await, hidden_files)
-        };
-        // A budget whose share for temp files holds one commit's spill and
-        // cells.
-        let one_commit = {
-            let dir = TempDir::new().expect("tempdir");
-            let (table, _) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
-            let row_bytes =
-                drain_spill_row_bytes(&table.inner().options, "emb").expect("vector column");
-            COMMIT_AS_DRAIN_TEST_ROWS as u64 * row_bytes * DRAIN_SPILL_ROOM_DIVISOR
-        };
-
-        let (roomy_rows, roomy_files) = optimized(roomy_disk_budget()).await;
-        let (tight_rows, tight_files) = optimized(one_commit * SCRATCH_SHARE_OF_BUDGET).await;
-        let all_rows = (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64;
-        assert_eq!(roomy_rows, all_rows);
-        assert_eq!(tight_rows, all_rows, "every commit is drained");
-        assert_eq!(tight_files, roomy_files, "and merged into as few files");
-    }
-
-    /// Compaction that runs while a row-limited drain is stopped partway must
-    /// leave that drain's sources alone. Merged with a later commit, a source
-    /// would hand the merged file a version the drain then marks drained, and
-    /// the later rows would never reach the hidden index; merged with another
-    /// of its sources, it would leave the manifest, and the resumed drain,
-    /// which looks its sources up there, would fail on every attempt. The
-    /// drain here has two sources, so both can happen. Every row lands.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compaction_during_a_stopped_drain_keeps_every_row() {
-        const COMMITS: usize = 5;
-        let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        // Two commits per drain, one superfile per batch.
-        let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
-                .with_storage(Arc::clone(&storage))
-                .with_drain_batch_superfiles(1)
-                .with_drain_max_rows(2 * COMMIT_AS_DRAIN_TEST_ROWS as u64),
-        )
-        .expect("create");
-        for _ in 0..COMMITS {
-            let mut writer = table.writer().expect("writer");
-            writer
-                .append(&build_axis_vector_batch(
-                    COMMIT_AS_DRAIN_TEST_ROWS,
-                    COMMIT_AS_DRAIN_TEST_DIM,
-                ))
-                .expect("append");
-            writer.commit().expect("commit");
-        }
-        let hidden = table
-            .inner()
-            .vector_index_table
-            .as_ref()
-            .expect("hidden table")
-            .clone();
-
-        // Stop the first drain after its batch, before it commits: its epoch
-        // stays pending.
-        let (_, epoch_id) = current_drain_epoch(&table).await;
-        inject_drain_test_failure(epoch_id, DrainTestFailurePhase::AfterBatch, 1);
-        drain_user_superfiles_to_hidden_cells(
-            Arc::clone(table.inner()),
-            Arc::clone(hidden.inner()),
-        )
-        .await
-        .expect_err("the drain stops at the failpoint");
-        let pending = pending_drain_sources(hidden.inner())
-            .await
-            .expect("pending");
-        assert_eq!(pending.len(), 2, "the drain took the two oldest commits");
-
-        // Compact everything that may be merged while the drain is stopped.
-        table
-            .compact_async(&CompactionSettings {
-                min_fill_percent: 100,
-                min_superfiles_for_merge: 2,
-                ..CompactionSettings::default()
-            })
-            .await
-            .expect("compact");
-        let after = table
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("user superfiles");
-        for id in &pending {
-            assert!(
-                after.iter().any(|s| s.superfile_id == *id),
-                "the stopped drain's source must not be merged away"
-            );
-        }
-        assert!(
-            after.len() < COMMITS,
-            "the later commits do merge with each other"
-        );
-
-        // Resume, then drain whatever is left.
-        for _ in 0..COMMITS {
-            drain_user_superfiles_to_hidden_cells(
-                Arc::clone(table.inner()),
-                Arc::clone(hidden.inner()),
-            )
-            .await
-            .expect("drain");
-        }
-        let drained = hidden.inner().manifest.load_full().get_drained_ranges();
-        assert!(
-            after.iter().all(|s| drained.contains(s.birth_version)),
-            "every user superfile is drained"
-        );
-        let hidden_rows: u64 = hidden
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("hidden superfiles")
-            .iter()
-            .map(|s| s.n_docs)
-            .sum();
-        assert_eq!(hidden_rows, (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64);
-    }
-
-    #[test]
-    fn a_scratch_disk_fits_only_with_the_reserve_left_free() {
-        // A 1,000-byte disk keeps 50 in reserve.
-        assert!(scratch_disk_fits(500, 1_000, 450));
-        assert!(!scratch_disk_fits(500, 1_000, 451));
-        assert!(scratch_disk_fits(50, 1_000, 0));
-        assert!(!scratch_disk_fits(49, 1_000, 0));
-    }
-
-    /// A table with a disk cache keeps its drain spill beside it. A drain
-    /// moves in an epoch's spill from where drains used to keep it, resumes
-    /// from it, and removes the spills of earlier epochs that cannot resume.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drain_keeps_its_spill_with_its_table() {
-        const COMMITS: usize = 3;
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
-        let cache = DiskCacheStore::new_unpinned(
-            Arc::clone(&storage),
-            DiskCacheConfig {
-                cache_root: dir.path().join("cache"),
-                ..Default::default()
-            },
-        )
-        .expect("cache store");
-        let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
-                .with_storage(Arc::clone(&storage))
-                .with_disk_cache(cache)
-                .with_drain_batch_superfiles(1),
-        )
-        .expect("create");
-        for _ in 0..COMMITS {
-            let mut writer = table.writer().expect("writer");
-            writer
-                .append(&build_axis_vector_batch(
-                    COMMIT_AS_DRAIN_TEST_ROWS,
-                    COMMIT_AS_DRAIN_TEST_DIM,
-                ))
-                .expect("append");
-            writer.commit().expect("commit");
-        }
-        let options = &table.inner().options;
-        assert!(
-            drain_scratch_parent(options).starts_with(dir.path().join("cache")),
-            "the spill lives beside the table's cache"
-        );
-        let (hidden, epoch_id) = current_drain_epoch(&table).await;
-
-        // Stop after one batch, then put that spill where drains used to
-        // keep it, as a process from before the move would have left it.
-        inject_drain_test_failure(epoch_id.clone(), DrainTestFailurePhase::AfterBatch, 1);
-        drain_user_superfiles_to_hidden_cells(
-            Arc::clone(table.inner()),
-            Arc::clone(hidden.inner()),
-        )
-        .await
-        .expect_err("the drain stops at the failpoint");
-        let here = drain_scratch_dir(options, &epoch_id);
-        let legacy = legacy_drain_scratch_dir(&epoch_id);
-        fs::create_dir_all(legacy.parent().expect("parent")).expect("legacy parent");
-        fs::rename(&here, &legacy).expect("move the spill to the old place");
-        // And an earlier epoch's spill that can never resume.
-        let stale = drain_scratch_parent(options).join("an-earlier-epoch");
-        fs::create_dir_all(&stale).expect("stale epoch");
-        fs::write(stale.join("cell-0.rows"), b"rows").expect("stale spill");
-
-        drain_user_superfiles_to_hidden_cells(
-            Arc::clone(table.inner()),
-            Arc::clone(hidden.inner()),
-        )
-        .await
-        .expect("resume");
-        assert!(
-            !legacy.exists(),
-            "the old spill was moved in, not left behind"
-        );
-        assert!(!stale.exists(), "the earlier epoch's spill is removed");
-        assert!(!here.exists(), "a finished drain removes its own spill");
-        let hidden_rows: u64 = hidden
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("hidden superfiles")
-            .iter()
-            .map(|s| s.n_docs)
-            .sum();
-        assert_eq!(hidden_rows, (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64);
-    }
-
-    /// A vector table over local storage under `dir`, with a disk cache of
-    /// `disk_budget_bytes` beside it, that drains one superfile per batch.
-    fn drain_table_with_disk_cache(
-        dir: &TempDir,
-        disk_budget_bytes: u64,
-    ) -> (Supertable, Arc<DiskCacheStore>) {
-        drain_table_of_with_disk_cache(
-            dir,
-            disk_budget_bytes,
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM),
-        )
-    }
-
-    /// Like [`drain_table_with_disk_cache`], over a table of `options`.
-    fn drain_table_of_with_disk_cache(
-        dir: &TempDir,
-        disk_budget_bytes: u64,
-        options: SupertableOptions,
-    ) -> (Supertable, Arc<DiskCacheStore>) {
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
-        let cache = DiskCacheStore::new_unpinned(
-            Arc::clone(&storage),
-            DiskCacheConfig {
-                cache_root: dir.path().join("cache"),
-                disk_budget_bytes,
-                ..Default::default()
-            },
-        )
-        .expect("cache store");
-        let table = Supertable::create(
-            options
-                .with_storage(storage)
-                .with_disk_cache(Arc::clone(&cache))
-                .with_drain_batch_superfiles(1),
-        )
-        .expect("create");
-        (table, cache)
-    }
-
-    /// A graph or flat build reads cells its drain's commit does not name yet, so until that
-    /// commit lands the disk cache takes no file for one no table names. An `ivf` drain caches
-    /// nothing ahead and leaves the order on.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drain_keeps_its_uncommitted_cells_from_counting_as_replaced() {
-        for (mode, order_on_before_commit) in [
-            (config::VectorSearchMode::Ivf, true),
-            (config::VectorSearchMode::HnswIvf, false),
-            (config::VectorSearchMode::FlatIvf, false),
-        ] {
-            replaced_order_during_a_drain(mode, order_on_before_commit).await;
-        }
-    }
-
-    /// A table's vector index registers on the store before the table does, so while the table
-    /// reopens over a full cache its own cached files would look replaced and go first. Until it
-    /// is open, eviction goes by last read.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reopening_table_keeps_its_cached_files_from_counting_as_replaced() {
-        let dir = TempDir::new().expect("tempdir");
-        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
-        commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-        drain_once(&table).await.expect("drain");
-        let user_files = user_superfile_uris(&table).await;
-        assert!(user_files.iter().all(|uri| cache.is_cached(uri)));
-        drop(table);
-
-        let during_open = Arc::new(StdMutex::new(None));
-        let seen = Arc::clone(&during_open);
-        let probed = Arc::clone(&cache);
-        probe_open_before_registering(
-            &cache,
-            Box::new(move || {
-                *seen.lock().expect("probe result") = Some(probed.takes_replaced_files_first());
-            }),
-        );
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
-        let reopened = Supertable::open(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
-                .with_storage(storage)
-                .with_disk_cache(Arc::clone(&cache))
-                .with_drain_batch_superfiles(1),
-        )
-        .expect("reopen");
-
-        assert_eq!(
-            *during_open.lock().expect("probe result"),
-            Some(false),
-            "not while the table opens"
-        );
-        assert!(
-            cache.takes_replaced_files_first(),
-            "and again once it is open"
-        );
-        assert!(user_files.iter().all(|uri| cache.is_cached(uri)));
-        drop(reopened);
-    }
-
-    /// Drain one commit building `mode`'s index, and check the cache's order before the drain
-    /// commits and after.
-    async fn replaced_order_during_a_drain(
-        mode: config::VectorSearchMode,
-        order_on_before_commit: bool,
-    ) {
-        let dir = TempDir::new().expect("tempdir");
-        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
-        commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-        assert!(
-            cache.takes_replaced_files_first(),
-            "every table names its files"
-        );
-        let (_hidden, epoch_id) = current_drain_epoch(&table).await;
-        build_index_in_drain_for_test(epoch_id.clone(), mode);
-        let before_commit = Arc::new(StdMutex::new(None));
-        let seen = Arc::clone(&before_commit);
-        let probed = Arc::clone(&cache);
-        probe_drain_before_commit(
-            epoch_id,
-            Box::new(move || {
-                *seen.lock().expect("probe result") = Some(probed.takes_replaced_files_first());
-            }),
-        );
-
-        drain_once(&table).await.expect("drain");
-
-        assert_eq!(
-            *before_commit.lock().expect("probe result"),
-            Some(order_on_before_commit),
-            "{mode:?}: on only when nothing waits for the drain's commit"
-        );
-        assert!(
-            cache.takes_replaced_files_first(),
-            "and again once it landed"
-        );
-    }
-
-    /// Rows enough for a drain to build its graph over.
-    const GRAPH_DRAIN_TEST_ROWS: usize = 256;
-
-    /// While a drain builds its graph over cells its commit does not name yet, eviction takes
-    /// the least recently used file, a live one older than those cells, and not the cells.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drain_building_its_graph_keeps_its_uncommitted_cells_from_eviction() {
-        let dir = TempDir::new().expect("tempdir");
-        // Sq16 rows, enough of them: the graph is built over nothing else.
-        let (table, cache) = drain_table_of_with_disk_cache(
-            &dir,
-            roomy_disk_budget(),
-            options_title_emb_sq16(COMMIT_AS_DRAIN_TEST_DIM),
-        );
-        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
-        let older = user_superfile_uris(&table).await;
-        assert!(
-            older.iter().all(|uri| cache.is_cached(uri)),
-            "the commit cached its files"
-        );
-        let (hidden, epoch_id) = current_drain_epoch(&table).await;
-        build_index_in_drain_for_test(epoch_id.clone(), config::VectorSearchMode::HnswIvf);
-        let evicted = Arc::new(StdMutex::new(None));
-        let seen = Arc::clone(&evicted);
-        let probed = Arc::clone(&cache);
-        let runtime = table.query_runtime();
-        let live = older.clone();
-        probe_drain_before_commit(
-            epoch_id,
-            Box::new(move || {
-                bridge_on_runtime(probed.evict_at_least(1), &runtime).expect("evict");
-                *seen.lock().expect("probe result") =
-                    Some(live.iter().filter(|uri| !probed.is_cached(uri)).count());
-            }),
-        );
-
-        drain_once(&table).await.expect("drain");
-
-        assert_eq!(
-            *evicted.lock().expect("probe result"),
-            Some(1),
-            "the least recently used file went, though the table still names it"
-        );
-        let hidden_manifest = hidden.inner().manifest.load_full();
-        assert!(
-            hidden_manifest.resident_vector_index_blob().is_some(),
-            "the drain built its graph"
-        );
-        let cells = hidden_manifest
-            .get_all_superfiles_loaded()
-            .await
-            .expect("hidden superfiles");
-        assert!(!cells.is_empty(), "the drain committed its cells");
-        assert!(
-            cells.iter().all(|cell| cache.is_cached(&cell.uri)),
-            "no cell went before the commit named it"
-        );
-    }
-
-    /// The superfiles `table` names.
-    async fn user_superfile_uris(table: &Supertable) -> Vec<SuperfileUri> {
-        table
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("user superfiles")
-            .iter()
-            .map(|entry| entry.uri)
-            .collect()
-    }
-
-    /// Commit `rows` rows of axis vectors to `table`.
-    fn commit_axis_vectors(table: &Supertable, rows: usize) {
-        let mut writer = table.writer().expect("writer");
-        writer
-            .append(&build_axis_vector_batch(rows, COMMIT_AS_DRAIN_TEST_DIM))
-            .expect("append");
-        writer.commit().expect("commit");
-    }
-
-    /// Run one drain of `table` into its hidden index.
-    async fn drain_once(table: &Supertable) -> Result<(), BuildError> {
-        let hidden = table
-            .inner()
-            .vector_index_table
-            .as_ref()
-            .expect("hidden table");
-        drain_user_superfiles_to_hidden_cells(Arc::clone(table.inner()), Arc::clone(hidden.inner()))
-            .await
-    }
-
-    /// Rows listed in `hidden`, the vector index of a table.
-    async fn hidden_index_rows(hidden: &Supertable) -> u64 {
-        hidden
-            .inner()
-            .manifest
-            .load_full()
-            .get_all_superfiles_loaded()
-            .await
-            .expect("hidden superfiles")
-            .iter()
-            .map(|s| s.n_docs)
-            .sum()
-    }
-
-    /// The disk budget of a cache whose budget no drain in these tests
-    /// comes near.
-    fn roomy_disk_budget() -> u64 {
-        DiskCacheConfig::default().disk_budget_bytes
-    }
-
-    /// A disk budget smaller than the spill of one commit.
-    const TINY_DISK_BUDGET_BYTES: u64 = 16;
-
-    /// A drain's temp files are charged to its table's disk budget while
-    /// they are on disk. A stopped drain leaves its spill charged, the next
-    /// one takes that charge over at the spill's size on disk without
-    /// counting it twice, and a finished drain gives everything back.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drain_charges_its_temp_files_to_the_disk_budget_and_gives_them_back() {
-        const COMMITS: usize = 3;
-        let dir = TempDir::new().expect("tempdir");
-        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
-        for _ in 0..COMMITS {
-            commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-        }
-        let (hidden, epoch_id) = current_drain_epoch(&table).await;
-        let here = drain_scratch_dir(&table.inner().options, &epoch_id);
-        let stop_after_batch = |batch: usize| {
-            inject_drain_test_failure(epoch_id.clone(), DrainTestFailurePhase::AfterBatch, batch)
-        };
-
-        // Stopped after its first batch, the drain leaves that batch's
-        // spill on disk and charged.
-        stop_after_batch(1);
-        drain_once(&table)
-            .await
-            .expect_err("stops at the failpoint");
-        let one_batch = cache.stats().scratch_bytes;
-        assert!(one_batch > 0, "the spill left on disk stays charged");
-        cache.assert_budget_consistent();
-
-        // The next drain takes the charge over at what the spill holds on
-        // disk, then adds its own batch.
-        let spilled = dir_bytes(&here).expect("spill size");
-        stop_after_batch(2);
-        drain_once(&table)
-            .await
-            .expect_err("stops at the failpoint");
-        assert_eq!(
-            cache.stats().scratch_bytes,
-            spilled + one_batch,
-            "the first batch's spill is counted once"
-        );
-        cache.assert_budget_consistent();
-
-        // A restarted process has nothing parked: the next drain's walk of
-        // the folder charges the spill it resumes from. What a process
-        // killed mid-batch leaves is not charged: rows written past the
-        // last checkpoint are cut off before the walk, and a temp file a
-        // build was writing is removed.
-        drop(cache.take_parked_scratch(&here));
-        assert_eq!(cache.stats().scratch_bytes, 0);
-        let spilled = dir_bytes(&here).expect("spill size");
-        let a_spill = fs::read_dir(&here)
-            .expect("spill folder")
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "rows"))
-            .expect("a cell's spilled rows");
-        OpenOptions::new()
-            .append(true)
-            .open(&a_spill)
-            .expect("open spill")
-            .write_all(&[0u8; CRASH_LEFTOVER_BYTES])
-            .expect("rows past the checkpoint");
-        let unfinished = here.join(format!("{UNFINISHED_TEMP_FILE_PREFIX}shard"));
-        fs::write(&unfinished, [0u8; CRASH_LEFTOVER_BYTES]).expect("unfinished temp file");
-        stop_after_batch(COMMITS);
-        drain_once(&table)
-            .await
-            .expect_err("stops at the failpoint");
-        assert_eq!(cache.stats().scratch_bytes, spilled + one_batch);
-        assert!(!unfinished.exists(), "the unfinished temp file is removed");
-
-        drain_once(&table).await.expect("the drain finishes");
-        assert!(!here.exists(), "a finished drain removes its spill");
-        assert_eq!(cache.stats().scratch_bytes, 0, "and gives its bytes back");
-        cache.assert_budget_consistent();
-        assert_eq!(
-            hidden_index_rows(&hidden).await,
-            (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64
-        );
-    }
-
-    /// A drain that finds no room for its next step in the disk budget
-    /// stops with its spill on disk and still charged, and goes on from it
-    /// once there is room.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drain_with_no_room_in_the_disk_budget_keeps_its_spill_charged() {
-        const COMMITS: usize = 3;
-        let dir = TempDir::new().expect("tempdir");
-        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
-        for _ in 0..COMMITS {
-            commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-        }
-        let (hidden, epoch_id) = current_drain_epoch(&table).await;
-        let here = drain_scratch_dir(&table.inner().options, &epoch_id);
-        inject_drain_test_failure(epoch_id, DrainTestFailurePhase::AfterBatch, 1);
-        drain_once(&table)
-            .await
-            .expect_err("stops at the failpoint");
-        let one_batch = cache.stats().scratch_bytes;
-        let spilled = dir_bytes(&here).expect("spill size");
-
-        // Other temp files leave room for the second batch and not the
-        // third: taking the first batch's charge over at its size on disk
-        // and adding the second batch's grows the drain's charge by
-        // `spilled`.
-        let mut others = cache.scratch_charge();
-        others
-            .grow(cache.scratch_room() - spilled)
-            .await
-            .expect("all but one batch's room");
-        let err = drain_once(&table).await.expect_err("no room");
-        assert!(matches!(err, BuildError::ScratchFull(_)), "{err}");
-        assert!(here.exists(), "the spill stays for the next drain");
-        assert_eq!(
-            cache.stats().scratch_bytes,
-            others.bytes() + spilled + one_batch,
-            "both batches' spill stays charged, once"
-        );
-        cache.assert_budget_consistent();
-
-        drop(others);
-        drain_once(&table).await.expect("the drain finishes");
-        assert_eq!(cache.stats().scratch_bytes, 0);
-        cache.assert_budget_consistent();
-        assert_eq!(
-            hidden_index_rows(&hidden).await,
-            (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64
-        );
-    }
-
-    /// A drain always takes at least one commit. When the disk budget is
-    /// smaller than that commit's spill, the drain still runs, within the
-    /// disk's free space, instead of stopping on every pass.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_commit_larger_than_the_disk_budget_still_drains() {
-        let dir = TempDir::new().expect("tempdir");
-        let (table, cache) = drain_table_with_disk_cache(&dir, TINY_DISK_BUDGET_BYTES);
-        commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-        let (hidden, _) = current_drain_epoch(&table).await;
-
-        drain_once(&table).await.expect("the drain runs uncharged");
-        assert_eq!(
-            hidden_index_rows(&hidden).await,
-            COMMIT_AS_DRAIN_TEST_ROWS as u64
-        );
-        assert_eq!(cache.stats().scratch_bytes, 0);
-        cache.assert_budget_consistent();
-    }
-
-    /// A drain with no room for its temp files does not stop the rest of
-    /// optimize: the pass still compacts what the drain is not holding.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn optimize_still_compacts_when_its_drain_has_no_room() {
-        /// Temp-file room left in the disk budget: enough for the merge of
-        /// the small commits, not for the large commit's spill.
-        const ROOM_BYTES: u64 = 256 * 1024;
-        /// Small commits after the large one, for compaction to merge.
-        const SMALL_COMMITS: usize = 3;
-        let dir = TempDir::new().expect("tempdir");
-        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
-        let row_bytes =
-            drain_spill_row_bytes(&table.inner().options, "emb").expect("vector column");
-        let large_rows = (ROOM_BYTES / row_bytes) as usize + 1;
-        commit_axis_vectors(&table, large_rows);
-        for _ in 0..SMALL_COMMITS {
-            commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-        }
-        let (hidden, _) = current_drain_epoch(&table).await;
-        let mut others = cache.scratch_charge();
-        others
-            .grow(cache.scratch_room() - ROOM_BYTES)
-            .await
-            .expect("all but the room");
-
-        let optimize = || {
-            table.optimize(&OptimizeOptions::compact(CompactionSettings {
-                min_fill_percent: 100,
-                min_superfiles_for_merge: 2,
-                ..CompactionSettings::default()
-            }))
-        };
-        optimize().expect("optimize goes on without the drain");
-        assert_eq!(hidden_index_rows(&hidden).await, 0, "the drain stopped");
-        let listed = table.inner().manifest.load().get_all_superfiles().len();
-        assert!(
-            listed < 1 + SMALL_COMMITS,
-            "the small commits were merged: {listed} superfiles"
-        );
-
-        // With room, the drain takes the large commit, then the rest.
-        drop(others);
-        optimize().expect("optimize");
-        drain_once(&table).await.expect("drain the merged commits");
-        assert_eq!(
-            hidden_index_rows(&hidden).await,
-            (large_rows + SMALL_COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64
         );
     }
 
@@ -19341,13 +16256,10 @@ mod tests {
             .await
             .expect("restore recorded layout");
         assert_eq!(
-            load_drain_local_checkpoint(
-                &drain_scratch_dir(&table.inner().options, &epoch_id),
-                &epoch_id
-            )
-            .expect("load local checkpoint")
-            .expect("local checkpoint")
-            .batches_done,
+            load_drain_local_checkpoint(&drain_scratch_dir(&epoch_id), &epoch_id)
+                .expect("load local checkpoint")
+                .expect("local checkpoint")
+                .batches_done,
             1,
             "the refused resume must not touch the finished batch"
         );
@@ -19359,7 +16271,7 @@ mod tests {
         .await
         .expect("resume under a different batch size");
         assert!(
-            !drain_scratch_dir(&table.inner().options, &epoch_id).exists(),
+            !drain_scratch_dir(&epoch_id).exists(),
             "the recorded epoch is the one that completed"
         );
         assert!(
@@ -19486,7 +16398,7 @@ mod tests {
         .await
         .expect("resume on another pool width");
         assert!(
-            !drain_scratch_dir(&table.inner().options, &epoch_id).exists(),
+            !drain_scratch_dir(&epoch_id).exists(),
             "the recorded epoch is the one that completed"
         );
         assert!(
@@ -19568,8 +16480,7 @@ mod tests {
             .expect("checkpointed shard remains live through GC");
 
         // Simulate replacement on a node without the local spill/cell files.
-        fs::remove_dir_all(drain_scratch_dir(&table.inner().options, &epoch_id))
-            .expect("drop local scratch");
+        fs::remove_dir_all(drain_scratch_dir(&epoch_id)).expect("drop local scratch");
         drain_user_superfiles_to_hidden_cells(
             Arc::clone(table.inner()),
             Arc::clone(hidden.inner()),
@@ -19879,75 +16790,6 @@ mod tests {
         .with_writer_pool(writer_pool_with(1))
     }
 
-    /// A build's output file is charged to the table's disk budget from the
-    /// moment it is sealed. The charge is given back when a disk cache takes
-    /// the file over, and otherwise when the bytes drop. An output past the
-    /// temp files' share of the budget is sealed uncounted.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_build_output_is_charged_to_the_disk_budget_until_it_is_taken_over() {
-        const OUTPUT_BYTES: usize = 4096;
-        let dir = TempDir::new().expect("tempdir");
-        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
-        let options = &table.inner().options;
-        let sealed = |bytes: usize| {
-            let mut output = NamedTempFile::new_in(options.scratch_dir()).expect("temp file");
-            output.write_all(&vec![0u8; bytes]).expect("write");
-            output.flush().expect("flush");
-            seal_build_output(options, output).expect("seal")
-        };
-
-        let output = sealed(OUTPUT_BYTES);
-        assert_eq!(cache.stats().scratch_bytes, OUTPUT_BYTES as u64);
-        cache.assert_budget_consistent();
-        drop(output);
-        assert_eq!(cache.stats().scratch_bytes, 0, "given back with the bytes");
-
-        let output = sealed(OUTPUT_BYTES);
-        give_back_temp_file_charge(&output);
-        assert_eq!(cache.stats().scratch_bytes, 0, "given back at the takeover");
-        drop(output);
-        assert_eq!(cache.stats().scratch_bytes, 0, "and not a second time");
-        cache.assert_budget_consistent();
-
-        let tiny_dir = TempDir::new().expect("tempdir");
-        let (tiny_table, tiny) = drain_table_with_disk_cache(&tiny_dir, TINY_DISK_BUDGET_BYTES);
-        let options = &tiny_table.inner().options;
-        let mut output = NamedTempFile::new_in(options.scratch_dir()).expect("temp file");
-        output.write_all(&[0u8; OUTPUT_BYTES]).expect("write");
-        output.flush().expect("flush");
-        let output = seal_build_output(options, output).expect("a build is never refused");
-        assert_eq!(output.len(), OUTPUT_BYTES);
-        assert_eq!(tiny.stats().scratch_bytes, 0, "left uncounted");
-        tiny.assert_budget_consistent();
-    }
-
-    /// A commit on a table with a disk cache leaves nothing charged for its
-    /// temp files once its outputs are in the cache, so they are counted
-    /// once. A commit on a table whose disk budget has no room for them
-    /// still commits every row.
-    #[test]
-    fn a_commit_charges_nothing_once_the_cache_holds_its_outputs() {
-        const COMMITS: usize = 2;
-        for budget in [roomy_disk_budget(), TINY_DISK_BUDGET_BYTES] {
-            let dir = TempDir::new().expect("tempdir");
-            let (table, cache) = drain_table_with_disk_cache(&dir, budget);
-            for _ in 0..COMMITS {
-                commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
-            }
-            let rows: u64 = table
-                .inner()
-                .manifest
-                .load_full()
-                .get_all_superfiles()
-                .iter()
-                .map(|superfile| superfile.n_docs)
-                .sum();
-            assert_eq!(rows, (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64);
-            assert_eq!(cache.stats().scratch_bytes, 0);
-            cache.assert_budget_consistent();
-        }
-    }
-
     fn build_axis_vector_batch(n: usize, dim: usize) -> RecordBatch {
         build_axis_vector_batch_range(n, dim, 0, dim)
     }
@@ -20002,11 +16844,6 @@ mod tests {
                 .cmp(&right.birth_version)
                 .then_with(|| left.superfile_id.cmp(&right.superfile_id))
         });
-        let column = user_manifest
-            .get_global_vector_index()
-            .expect("global vector index")
-            .column;
-        let sources = new_drain_epoch_sources(&table.inner().options, &column, sources);
         let batch_cfg = drain_batch_superfiles(&table.inner().options);
         let budget = if batch_cfg < 0 {
             usize::MAX
@@ -20430,45 +17267,6 @@ mod tests {
         }
     }
 
-    /// Retry budget for [`a_pointer_that_never_moves_still_exhausts_the_retries`].
-    const STUCK_POINTER_RETRIES: u32 = 3;
-
-    /// A pointer swap that keeps failing with nobody publishing still ends
-    /// the commit after `max_commit_retries` attempts: only a race lost to
-    /// a writer that published goes uncounted.
-    #[test]
-    fn a_pointer_that_never_moves_still_exhausts_the_retries() {
-        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
-        let directory = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let faults = FaultStorage::wrap(Arc::clone(&local));
-        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
-        let st = Supertable::create(options().with_storage(storage)).expect("create");
-
-        let mut w = st.writer().expect("writer");
-        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-            .expect("append buffers");
-        faults.fail_with(
-            FaultKind::Precondition,
-            FaultOp::PutIfMatch,
-            POINTER_PATH,
-            usize::MAX,
-        );
-        let err = w
-            .commit()
-            .expect_err("a pointer that never moves fails the commit");
-        assert!(
-            format!("{err:?}").contains("WriteContention"),
-            "a lost race: {err:?}"
-        );
-        assert_eq!(
-            faults.fired(),
-            STUCK_POINTER_RETRIES as usize,
-            "one pointer swap per counted attempt"
-        );
-    }
-
     /// Assert `handle` lists each superfile once, holding `LOST_RESPONSE_ROWS`
     /// rows in all.
     fn assert_lists_each_superfile_once(handle: &Supertable, name: &str) {
@@ -20488,926 +17286,6 @@ mod tests {
             manifest.n_docs_total(),
             LOST_RESPONSE_ROWS as u64,
             "{name}: every row is listed once"
-        );
-    }
-
-    /// Every superfile `handle` lists is listed once, and they hold `rows`.
-    fn assert_lists_superfiles_once_holding(handle: &Supertable, rows: usize, name: &str) {
-        let manifest = handle.inner().manifest.load_full();
-        let listed: Vec<Uuid> = manifest
-            .get_all_superfiles()
-            .iter()
-            .map(|e| e.superfile_id)
-            .collect();
-        let distinct: HashSet<Uuid> = listed.iter().copied().collect();
-        assert_eq!(
-            distinct.len(),
-            listed.len(),
-            "{name}: a superfile is listed twice: {listed:?}"
-        );
-        assert_eq!(manifest.n_docs_total(), rows as u64, "{name}: rows listed");
-    }
-
-    /// Arm the next pointer write to land and then fail, and the pointer
-    /// read-back that would settle it to fail as well, so the commit stays
-    /// uncertain.
-    fn land_pointer_write_unsettled(faults: &Arc<FaultStorage>) {
-        faults.fail_with(
-            FaultKind::LandedThenFailed,
-            FaultOp::PutIfMatch,
-            POINTER_PATH,
-            1,
-        );
-        let armed = Arc::clone(faults);
-        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
-            armed.fail_with(FaultKind::Transient, FaultOp::Get, POINTER_PATH, 1);
-        });
-    }
-
-    #[test]
-    fn a_pointer_write_that_landed_but_failed_reports_the_commit_landed() {
-        // The pointer PUT lands but answers with an error the storage
-        // client's retries never got past. The read-back finds this commit's
-        // list named, so the append returns `Ok`: a caller that retries on
-        // error would otherwise write the rows twice. Both a plain append
-        // and a staged commit settle this way.
-        let directory = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let faults = FaultStorage::wrap(Arc::clone(&local));
-        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
-        let st =
-            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
-
-        faults.fail_with(
-            FaultKind::LandedThenFailed,
-            FaultOp::PutIfMatch,
-            POINTER_PATH,
-            1,
-        );
-        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-            .expect("an append that landed returns Ok");
-        assert_eq!(faults.fired(), 1, "the pointer write failed after landing");
-        assert_lists_superfiles_once_holding(&st, LOST_RESPONSE_ROWS, "append");
-
-        let staged = [st
-            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-            .expect("stage")];
-        faults.fail_with(
-            FaultKind::LandedThenFailed,
-            FaultOp::PutIfMatch,
-            POINTER_PATH,
-            1,
-        );
-        st.commit_staged(&staged)
-            .expect("a staged commit that landed returns Ok");
-        assert_eq!(
-            faults.fired(),
-            2,
-            "the second pointer write failed after landing"
-        );
-        assert!(
-            format!("{:?}", staged[0]).contains("\"committed\""),
-            "{:?}",
-            staged[0]
-        );
-        let reopened =
-            Supertable::open(options_id_title_serial().with_storage(local)).expect("reopen");
-        for (handle, name) in [(&st, "handle"), (&reopened, "reopened handle")] {
-            assert_lists_superfiles_once_holding(handle, 2 * LOST_RESPONSE_ROWS, name);
-        }
-    }
-
-    #[test]
-    fn a_pointer_write_that_failed_without_landing_reports_the_error() {
-        // The pointer PUT fails before landing: the read-back finds the
-        // pointer where the commit found it, so the error stands and
-        // nothing is listed.
-        let directory = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let faults = FaultStorage::wrap(Arc::clone(&local));
-        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
-        let st =
-            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
-        faults.fail_with(FaultKind::Transient, FaultOp::PutIfMatch, POINTER_PATH, 1);
-        assert!(
-            st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-                .is_err()
-        );
-        assert_lists_superfiles_once_holding(&st, 0, "after the failed append");
-        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-            .expect("the retry appends");
-        assert_lists_superfiles_once_holding(&st, LOST_RESPONSE_ROWS, "after the retry");
-    }
-
-    /// A table on local storage behind a [`FaultStorage`], built from
-    /// `options`.
-    fn faulted_token_table(options: SupertableOptions) -> (TempDir, Arc<FaultStorage>, Supertable) {
-        let directory = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let faults = FaultStorage::wrap(local);
-        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
-        let st = Supertable::create(options.with_storage(storage)).expect("create");
-        (directory, faults, st)
-    }
-
-    /// The manifest `st` names after reading the pointer.
-    fn manifest_id_after_refresh(st: &Supertable) -> u64 {
-        bridge_on_runtime(st.refresh(), &st.inner().query_runtime()).expect("refresh");
-        st.inner().manifest.load().get_manifest_id()
-    }
-
-    fn token_status(st: &Supertable, token: IdempotencyToken<'_>) -> TokenStatus {
-        st.idempotency_token_status(token, 0)
-            .expect("the table answers for its tokens")
-    }
-
-    #[test]
-    fn a_tokened_append_left_uncertain_lands_once_when_retried() {
-        // The pointer write lands, then fails, and the read-back that would
-        // settle it fails too: the append can only report the error. The
-        // retry under the same token finds the token recorded and returns
-        // `Ok` without committing again, for both token forms.
-        for token in [
-            IdempotencyToken::Key("load-7"),
-            IdempotencyToken::Sequence {
-                scope: "loader",
-                seq: 1,
-            },
-        ] {
-            let (_directory, faults, st) = faulted_token_table(options_id_title_serial());
-            let batch = build_simple_batch(0, LOST_RESPONSE_ROWS);
-            land_pointer_write_unsettled(&faults);
-            assert!(
-                st.append_idempotent(&batch, None, Some(token)).is_err(),
-                "{token:?}: the unsettled pointer write is reported"
-            );
-            assert_eq!(faults.fired(), 2, "{token:?}: write and read-back failed");
-
-            st.append_idempotent(&batch, None, Some(token))
-                .unwrap_or_else(|e| panic!("{token:?}: the retry finds its token: {e:?}"));
-            let landed = manifest_id_after_refresh(&st);
-            assert_lists_superfiles_once_holding(&st, LOST_RESPONSE_ROWS, "after the retry");
-            assert!(
-                matches!(
-                    token_status(&st, token),
-                    TokenStatus::Committed { manifest_id, .. } if manifest_id == landed
-                ),
-                "{token:?}: recorded by the commit that landed"
-            );
-        }
-    }
-
-    #[test]
-    fn every_write_call_records_its_key_and_passes_over_a_repeat() {
-        // Each tokened write commits its rows once and records its key in
-        // the list that lists them; the same call again with the same key
-        // commits nothing and returns `Ok`.
-        let (_directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let rows: Vec<Value> = (0..LOST_RESPONSE_ROWS)
-            .map(|i| serde_json::json!({ "title": format!("doc {i} beta") }))
-            .collect();
-        type Call<'s> = Box<dyn Fn(IdempotencyToken<'_>) -> Result<(), InfinoError> + 's>;
-        let calls: Vec<(&str, Call<'_>)> = vec![
-            (
-                "append",
-                Box::new(|t| {
-                    st.append_idempotent(&build_simple_batch(0, LOST_RESPONSE_ROWS), None, Some(t))
-                }),
-            ),
-            (
-                "append_named",
-                Box::new(|t| {
-                    st.append_idempotent(
-                        &build_simple_batch(0, LOST_RESPONSE_ROWS),
-                        Some("source.parquet"),
-                        Some(t),
-                    )
-                }),
-            ),
-            (
-                "append_rows",
-                Box::new(|t| st.append_rows_idempotent(&rows, None, Some(t))),
-            ),
-            (
-                "append_rows_named",
-                Box::new(|t| st.append_rows_idempotent(&rows, Some("source.json"), Some(t))),
-            ),
-            (
-                "commit_staged",
-                Box::new(|t| {
-                    let staged = [st
-                        .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-                        .expect("stage")];
-                    st.commit_staged_idempotent(&staged, Some(t))
-                }),
-            ),
-        ];
-        for (n, (name, call)) in calls.iter().enumerate() {
-            let key = format!("write-{name}");
-            let token = IdempotencyToken::Key(&key);
-            call(token).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            let landed = manifest_id_after_refresh(&st);
-            assert_lists_superfiles_once_holding(&st, (n + 1) * LOST_RESPONSE_ROWS, name);
-            assert!(
-                matches!(
-                    token_status(&st, token),
-                    TokenStatus::Committed { manifest_id, seq: None, .. } if manifest_id == landed
-                ),
-                "{name}: the key is recorded by the commit that listed its rows"
-            );
-
-            call(token).unwrap_or_else(|e| panic!("{name}: repeat: {e:?}"));
-            assert_eq!(
-                manifest_id_after_refresh(&st),
-                landed,
-                "{name}: the repeat commits nothing"
-            );
-            assert_lists_superfiles_once_holding(
-                &st,
-                (n + 1) * LOST_RESPONSE_ROWS,
-                &format!("{name} repeated"),
-            );
-        }
-        assert_eq!(
-            token_status(&st, IdempotencyToken::Key("never-sent")),
-            TokenStatus::Absent
-        );
-    }
-
-    #[test]
-    fn a_sequence_commits_each_new_number_and_passes_over_the_rest() {
-        // A writer's numbers rise, not necessarily by one. A number the
-        // table holds, or one below it, commits nothing.
-        let (_directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let at = |seq| IdempotencyToken::Sequence {
-            scope: "writer-a",
-            seq,
-        };
-        let append = |seq| {
-            st.append_idempotent(
-                &build_simple_batch(0, LOST_RESPONSE_ROWS),
-                None,
-                Some(at(seq)),
-            )
-            .unwrap_or_else(|e| panic!("seq {seq}: {e:?}"));
-            manifest_id_after_refresh(&st)
-        };
-        let latest_seq = |seq| match token_status(&st, at(seq)) {
-            TokenStatus::Committed { seq, .. } => seq,
-            other => panic!("{other:?}"),
-        };
-
-        append(1);
-        let second = append(2);
-        assert_eq!(append(2), second, "a repeat of the latest commits nothing");
-        assert_eq!(append(1), second, "a late earlier number commits nothing");
-        assert_lists_superfiles_once_holding(&st, 2 * LOST_RESPONSE_ROWS, "after 1, 2");
-        assert_eq!(latest_seq(1), Some(2), "the status reports the latest");
-
-        assert!(append(5) > second, "a gap is fine");
-        assert_lists_superfiles_once_holding(&st, 3 * LOST_RESPONSE_ROWS, "after 5");
-        assert_eq!(latest_seq(3), Some(5));
-        assert_eq!(
-            token_status(
-                &st,
-                IdempotencyToken::Sequence {
-                    scope: "writer-b",
-                    seq: 1,
-                }
-            ),
-            TokenStatus::Absent,
-            "scopes are independent"
-        );
-    }
-
-    #[test]
-    fn two_handles_racing_one_token_commit_it_once() {
-        // A writer presumed dead and its replacement send the same token
-        // at once, through separate handles on the same table. One commits;
-        // the other loses the pointer race, finds the token in the winner's
-        // list, and returns `Ok` without committing again.
-        const ROUNDS: usize = 6;
-        let (directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let other = Supertable::open(options_id_title_serial().with_storage(local)).expect("open");
-        let mut committed = 0;
-        for round in 0..ROUNDS {
-            let key = format!("round-{round}");
-            let scope = format!("zombie-{round}");
-            for token in [
-                IdempotencyToken::Key(&key),
-                IdempotencyToken::Sequence {
-                    scope: &scope,
-                    seq: 1,
-                },
-            ] {
-                let start = Barrier::new(2);
-                thread::scope(|s| {
-                    for handle in [&st, &other] {
-                        let start = &start;
-                        s.spawn(move || {
-                            let batch = build_simple_batch(0, LOST_RESPONSE_ROWS);
-                            start.wait();
-                            handle
-                                .append_idempotent(&batch, None, Some(token))
-                                .unwrap_or_else(|e| panic!("{token:?}: {e:?}"));
-                        });
-                    }
-                });
-                committed += 1;
-                manifest_id_after_refresh(&st);
-                assert_lists_superfiles_once_holding(
-                    &st,
-                    committed * LOST_RESPONSE_ROWS,
-                    &format!("{token:?}"),
-                );
-                assert!(matches!(
-                    token_status(&other, token),
-                    TokenStatus::Committed { .. }
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn many_scopes_interleaved_keep_their_own_numbers() {
-        // Sixty-four writers commit in turn on one table; each scope's
-        // numbers are judged against that scope alone.
-        const SCOPES: usize = 64;
-        let (_directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let scopes: Vec<String> = (0..SCOPES).map(|i| format!("part-{i}")).collect();
-        let append = |scope: &str, seq| {
-            st.append_idempotent(
-                &build_simple_batch(0, 1),
-                None,
-                Some(IdempotencyToken::Sequence { scope, seq }),
-            )
-            .unwrap_or_else(|e| panic!("{scope} {seq}: {e:?}"));
-        };
-        for seq in [1, 2] {
-            for scope in &scopes {
-                append(scope, seq);
-            }
-        }
-        let settled = manifest_id_after_refresh(&st);
-        for scope in &scopes {
-            append(scope, 1);
-            append(scope, 2);
-        }
-        assert_eq!(
-            manifest_id_after_refresh(&st),
-            settled,
-            "every repeat commits nothing"
-        );
-        assert_lists_superfiles_once_holding(&st, 2 * SCOPES, "every scope twice");
-        for scope in &scopes {
-            assert!(
-                matches!(
-                    token_status(&st, IdempotencyToken::Sequence { scope, seq: 2 }),
-                    TokenStatus::Committed { seq: Some(2), .. }
-                ),
-                "{scope}"
-            );
-        }
-    }
-
-    #[test]
-    fn tokens_survive_every_other_kind_of_commit() {
-        // Writes that carry no token rewrite the list too: a plain append,
-        // a delete, an update, a compaction and an append that adds a
-        // column. Each carries the recorded tokens forward, so a retry
-        // after any of them still commits nothing.
-        let (_directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let key = IdempotencyToken::Key("kept");
-        let seq = IdempotencyToken::Sequence {
-            scope: "kept-writer",
-            seq: 3,
-        };
-        st.append_idempotent(&row("doc tokened"), None, Some(key))
-            .expect("keyed append");
-        st.append_idempotent(&row("doc sequenced"), None, Some(seq))
-            .expect("sequenced append");
-        let recorded = [token_status(&st, key), token_status(&st, seq)];
-
-        let wider = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("title", DataType::LargeUtf8, false),
-                Field::new("extra", DataType::LargeUtf8, true),
-            ])),
-            vec![
-                Arc::new(LargeStringArray::from(vec!["doc wider"])),
-                Arc::new(LargeStringArray::from(vec!["x"])),
-            ],
-        )
-        .expect("wider batch");
-        let others: Vec<(&str, Box<dyn Fn()>)> = vec![
-            (
-                "plain append",
-                Box::new(|| {
-                    for i in 0..3 {
-                        st.append(&row(&format!("doc plain {i}"))).expect("append");
-                    }
-                }),
-            ),
-            (
-                "delete",
-                Box::new(|| {
-                    st.delete(col("title").eq(lit("doc plain 0")))
-                        .expect("delete");
-                }),
-            ),
-            (
-                "update",
-                Box::new(|| {
-                    st.update(col("title").eq(lit("doc plain 1")), &row("doc updated"))
-                        .expect("update");
-                }),
-            ),
-            (
-                "compaction",
-                Box::new(|| {
-                    st.optimize(&OptimizeOptions::compact(CompactionSettings {
-                        min_fill_percent: 1,
-                        min_superfiles_for_merge: 2,
-                        ..CompactionSettings::default()
-                    }))
-                    .expect("optimize");
-                }),
-            ),
-            (
-                "column added",
-                Box::new(|| st.append(&wider).expect("append a wider batch")),
-            ),
-        ];
-        for (name, write) in &others {
-            let before = manifest_id_after_refresh(&st);
-            write();
-            assert!(
-                manifest_id_after_refresh(&st) > before,
-                "{name}: precondition: it committed"
-            );
-            assert_eq!(
-                [token_status(&st, key), token_status(&st, seq)],
-                recorded,
-                "{name}: the tokens are carried forward"
-            );
-            let settled = manifest_id_after_refresh(&st);
-            st.append_idempotent(&row("doc tokened"), None, Some(key))
-                .expect("keyed retry");
-            st.append_idempotent(&row("doc sequenced"), None, Some(seq))
-                .expect("sequenced retry");
-            assert_eq!(
-                manifest_id_after_refresh(&st),
-                settled,
-                "{name}: the retries commit nothing"
-            );
-        }
-    }
-
-    #[test]
-    fn an_expired_token_reports_expired_not_absent() {
-        // Retention drops a token once it is older than the table's ttl,
-        // at the next commit. Asked about from before that, the table
-        // cannot tell whether it held the token, and says so; asked about
-        // from after everything it dropped, the token is absent. The ttl is
-        // the one the latest tokened commit wrote into the list: a handle
-        // opened with a short one changes nothing until it records a token,
-        // and then it governs every token on the table.
-        let (directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let key = IdempotencyToken::Key("short-lived");
-        let seq = IdempotencyToken::Sequence {
-            scope: "short-lived-writer",
-            seq: 1,
-        };
-        st.append_idempotent(&row("doc a"), None, Some(key))
-            .expect("keyed append");
-
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let short = Supertable::open(
-            options_id_title_serial()
-                .with_idempotency_token_ttl(Duration::from_millis(1))
-                .with_storage(local),
-        )
-        .expect("open");
-        thread::sleep(Duration::from_millis(5));
-        short
-            .append(&row("doc b"))
-            .expect("an untokened commit keeps the list's ttl");
-        assert!(
-            matches!(token_status(&st, key), TokenStatus::Committed { .. }),
-            "a handle's own ttl does not expire tokens it did not record under"
-        );
-
-        short
-            .append_idempotent(&row("doc c"), None, Some(seq))
-            .expect("sequenced append writes the short ttl");
-        thread::sleep(Duration::from_millis(5));
-        st.append(&row("doc d"))
-            .expect("a later commit runs retention");
-        let after = idempotency::now_ms();
-
-        for token in [key, seq] {
-            assert_eq!(token_status(&st, token), TokenStatus::Expired, "{token:?}");
-            assert_eq!(
-                st.idempotency_token_status(token, after).expect("status"),
-                TokenStatus::Absent,
-                "{token:?}: nothing dropped was this recent"
-            );
-        }
-    }
-
-    #[test]
-    fn a_table_without_storage_refuses_a_token() {
-        // Tokens live in the manifest list, which only stored tables have.
-        let st = Supertable::create(options_id_title_serial()).expect("create");
-        let token = IdempotencyToken::Key("nowhere");
-        assert!(matches!(
-            st.append_idempotent(&row("doc"), None, Some(token)),
-            Err(InfinoError::Unsupported(_))
-        ));
-        assert!(matches!(
-            st.idempotency_token_status(token, 0),
-            Err(InfinoError::Unsupported(_))
-        ));
-        st.append_idempotent(&row("doc"), None, None)
-            .expect("no token, no storage needed");
-    }
-
-    #[test]
-    fn a_token_reused_with_other_rows_is_refused() {
-        // A token names one exact write. A retry that carries more rows than
-        // the write that committed under it is refused rather than passed
-        // over, so the new rows are not dropped in silence, on every write
-        // call and for both token forms.
-        for token in [
-            IdempotencyToken::Key("order-1"),
-            IdempotencyToken::Sequence {
-                scope: "loader",
-                seq: 1,
-            },
-        ] {
-            let (_directory, _faults, st) = faulted_token_table(options_id_title_serial());
-            st.append_idempotent(&build_simple_batch(0, 2), None, Some(token))
-                .expect("first write");
-            let landed = manifest_id_after_refresh(&st);
-            let more_rows: Vec<Value> = (0..3)
-                .map(|i| serde_json::json!({ "title": format!("doc {i} beta") }))
-                .collect();
-            let refusals = [
-                (
-                    "append",
-                    st.append_idempotent(&build_simple_batch(0, 3), None, Some(token)),
-                ),
-                (
-                    "append_rows",
-                    st.append_rows_idempotent(&more_rows, None, Some(token)),
-                ),
-                (
-                    "commit_staged",
-                    st.commit_staged_idempotent(
-                        &[st.stage(&build_simple_batch(0, 3)).expect("stage")],
-                        Some(token),
-                    ),
-                ),
-            ];
-            for (name, result) in refusals {
-                match result {
-                    Err(InfinoError::AlreadyExists(message)) => assert!(
-                        message.contains("2 rows") && message.contains("one exact write"),
-                        "{token:?} {name}: {message}"
-                    ),
-                    other => panic!("{token:?} {name}: expected a refusal, got {other:?}"),
-                }
-            }
-            assert_eq!(
-                manifest_id_after_refresh(&st),
-                landed,
-                "{token:?}: nothing committed"
-            );
-            assert_lists_superfiles_once_holding(&st, 2, &format!("{token:?}"));
-            st.append_idempotent(&build_simple_batch(0, 2), None, Some(token))
-                .unwrap_or_else(|e| panic!("{token:?}: the exact retry passes: {e:?}"));
-        }
-    }
-
-    #[test]
-    fn a_token_reused_through_a_stale_handle_is_refused() {
-        // A handle opened before the first write still holds a list without
-        // the token, so the reuse is found only when its commit reads the
-        // newer list. It is refused all the same, not reported as a backend
-        // failure a caller would retry.
-        let (directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let stale = Supertable::open(options_id_title_serial().with_storage(local)).expect("open");
-        let token = IdempotencyToken::Key("order-1");
-        st.append_idempotent(&build_simple_batch(0, 2), None, Some(token))
-            .expect("first write");
-        let landed = manifest_id_after_refresh(&st);
-        match stale.append_idempotent(&build_simple_batch(0, 3), None, Some(token)) {
-            Err(InfinoError::AlreadyExists(message)) => {
-                assert!(message.contains("2 rows"), "{message}");
-            }
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-        assert_eq!(manifest_id_after_refresh(&st), landed, "nothing committed");
-        assert_lists_superfiles_once_holding(&st, 2, "the first write alone");
-    }
-
-    #[test]
-    fn a_committed_retry_passes_over_a_breaking_schema_change() {
-        // The write lands but its answer is lost; another writer then
-        // retypes a column the write carried. The retry no longer fits the
-        // schema, but its token is checked first, so it returns `Ok` for the
-        // rows already committed rather than a schema error.
-        let (_directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("title", DataType::LargeUtf8, false),
-            Field::new("n", DataType::Int64, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(LargeStringArray::from(vec!["doc alpha"])),
-                Arc::new(Int64Array::from(vec![1])),
-            ],
-        )
-        .expect("batch");
-        let rows = vec![serde_json::json!({ "title": "doc beta", "n": 2 })];
-        let key = IdempotencyToken::Key("batch");
-        let rows_key = IdempotencyToken::Key("rows");
-        st.append_idempotent(&batch, None, Some(key))
-            .expect("first write");
-        st.append_rows_idempotent(&rows, None, Some(rows_key))
-            .expect("first rows write");
-
-        st.apply_schema(
-            &SchemaPatch::new(vec![FieldPatch::named("n").with_type(DataType::Utf8)]),
-            None,
-        )
-        .expect("retype n");
-        let settled = manifest_id_after_refresh(&st);
-        assert!(
-            st.append_idempotent(&batch, None, None).is_err(),
-            "the batch no longer fits the schema"
-        );
-
-        st.append_idempotent(&batch, None, Some(key))
-            .expect("the retry finds its token before the schema");
-        st.append_rows_idempotent(&rows, None, Some(rows_key))
-            .expect("the rows retry finds its token before the schema");
-        assert_eq!(
-            manifest_id_after_refresh(&st),
-            settled,
-            "the retries commit nothing"
-        );
-        assert_lists_superfiles_once_holding(&st, 2, "after the retries");
-    }
-
-    #[test]
-    fn a_token_recorded_by_this_calls_own_attempt_counts_as_published() {
-        // A commit that loses a pointer race refreshes and finds its token.
-        // When the entry names a list this call itself attempted, its answer
-        // was lost but its rows are its own, so it settles as published; any
-        // other list means an earlier call committed them.
-        let (_directory, _faults, st) = faulted_token_table(options_id_title_serial());
-        let token = IdempotencyToken::Key("own");
-        st.append_idempotent(&build_simple_batch(0, 2), None, Some(token))
-            .expect("write");
-        let landed = manifest_id_after_refresh(&st);
-        let manifest = st.inner().manifest.load_full();
-        let metadata = CommitListMetadata {
-            idempotency_token: Some(token.to_owned_token(2)),
-            ..CommitListMetadata::default()
-        };
-        assert!(matches!(
-            metadata.token_landing(Arc::clone(&manifest), &[landed - 1, landed]),
-            CommitLanding::Published(m) if m.get_manifest_id() == landed
-        ));
-        assert!(matches!(
-            metadata.token_landing(Arc::clone(&manifest), &[landed + 1]),
-            CommitLanding::TokenHeld
-        ));
-        assert!(matches!(
-            metadata.token_landing(manifest, &[]),
-            CommitLanding::TokenHeld
-        ));
-    }
-
-    #[test]
-    fn a_staged_commit_that_landed_but_failed_is_passed_over_by_the_retry() {
-        // The pointer PUT of a staged commit lands, but the caller gets an
-        // error: the commit reports failing with its rows in the table. A
-        // retry that adds a second staged append lists the first one's
-        // superfiles once and publishes the second, whether or not the
-        // handle refreshed in between (it then holds the manifest that lists
-        // the first, and publishing it again would be refused).
-        for refresh_between in [false, true] {
-            let directory = TempDir::new().expect("tempdir");
-            let local: Arc<dyn StorageProvider> =
-                Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-            let faults = FaultStorage::wrap(Arc::clone(&local));
-            let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
-            let st = Supertable::create(options_id_title_serial().with_storage(storage))
-                .expect("create");
-            let first = st
-                .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-                .expect("stage");
-            let second = st
-                .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-                .expect("stage");
-            let staged = [first, second];
-
-            land_pointer_write_unsettled(&faults);
-            assert!(
-                st.commit_staged(&staged[..1]).is_err(),
-                "refresh {refresh_between}: the failed pointer write is reported"
-            );
-            assert_eq!(
-                faults.fired(),
-                2,
-                "the pointer write failed after landing, and its read-back failed"
-            );
-            assert!(
-                format!("{:?}", staged[0]).contains("uncertain"),
-                "refresh {refresh_between}: {:?}",
-                staged[0]
-            );
-            if refresh_between {
-                let advanced =
-                    bridge_on_runtime(st.refresh(), &st.inner().query_runtime()).expect("refresh");
-                assert!(advanced, "the failed commit moved the pointer");
-            }
-
-            st.commit_staged(&staged)
-                .unwrap_or_else(|e| panic!("refresh {refresh_between}: retry: {e:?}"));
-            st.commit_staged(&staged)
-                .expect("committing both again passes over both");
-            let reopened =
-                Supertable::open(options_id_title_serial().with_storage(local)).expect("reopen");
-            for (handle, name) in [(&st, "staging handle"), (&reopened, "reopened handle")] {
-                assert_lists_superfiles_once_holding(
-                    handle,
-                    2 * LOST_RESPONSE_ROWS,
-                    &format!("refresh {refresh_between}: {name}"),
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_pointer_read_settles_which_uncertain_appends_landed() {
-        // After a commit fails past its publish, the next commit reads the
-        // pointer: an append it lists is committed, and one it does not is
-        // known unpublished, so a refusal before that commit's own publish
-        // leaves it free rather than uncertain.
-        let directory = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let faults = FaultStorage::wrap(Arc::clone(&local));
-        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
-        let st =
-            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
-        let staged: Vec<StagedAppend> = (0..3)
-            .map(|_| {
-                st.stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-                    .expect("stage")
-            })
-            .collect();
-        let state = |one: &StagedAppend| format!("{one:?}");
-
-        // The first lands but reports failing, and the pointer read-back
-        // that would settle it fails too; the second fails before its
-        // pointer write, so it did not land.
-        land_pointer_write_unsettled(&faults);
-        assert!(st.commit_staged(&staged[..1]).is_err());
-        faults.fail_with(FaultKind::Transient, FaultOp::PutIfMatch, POINTER_PATH, 1);
-        assert!(st.commit_staged(&staged[1..2]).is_err());
-        for one in &staged[..2] {
-            assert!(state(one).contains("\"uncertain\""), "{one:?}");
-        }
-
-        // The third's superfiles are gone, so this commit is refused after
-        // the pointer read and before its publish.
-        for entry in &staged[2].batch.new_entries {
-            fs::remove_file(directory.path().join(entry.storage_path()))
-                .expect("remove a staged superfile");
-        }
-        assert!(matches!(
-            st.commit_staged(&staged),
-            Err(InfinoError::Unsupported(_))
-        ));
-        assert!(
-            state(&staged[0]).contains("\"committed\""),
-            "{:?}",
-            staged[0]
-        );
-        assert!(state(&staged[1]).contains("\"staged\""), "{:?}", staged[1]);
-        assert!(state(&staged[2]).contains("\"staged\""), "{:?}", staged[2]);
-
-        st.commit_staged(&staged[..2])
-            .expect("the unpublished one commits");
-        assert_lists_superfiles_once_holding(&st, 2 * LOST_RESPONSE_ROWS, "settled");
-    }
-
-    #[test]
-    fn a_staged_commit_that_failed_before_publishing_stays_free() {
-        // A commit refused before its publish began cannot have landed, so
-        // its appends need no pointer read on the next commit.
-        let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let st =
-            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
-        let staged = [st
-            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-            .expect("stage")];
-        for entry in &staged[0].batch.new_entries {
-            fs::remove_file(directory.path().join(entry.storage_path()))
-                .expect("remove a staged superfile");
-        }
-        assert!(matches!(
-            st.commit_staged(&staged),
-            Err(InfinoError::Unsupported(_))
-        ));
-        assert!(
-            format!("{:?}", staged[0]).contains("staged"),
-            "{:?}",
-            staged[0]
-        );
-    }
-
-    #[test]
-    fn an_earlier_attempt_counts_as_published_only_when_it_lists_every_superfile() {
-        // One commit lists all of its superfiles, so a manifest listing some
-        // of them is neither this commit landing nor a clean base to publish
-        // onto: it is refused.
-        let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let st =
-            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
-        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-            .expect("append");
-        let listed = st.inner().manifest.load().get_all_superfiles()[0].clone();
-        let mut unlisted_entry = (*listed).clone();
-        unlisted_entry.superfile_id = Uuid::new_v4();
-        let unlisted = Arc::new(unlisted_entry);
-
-        let attempt = |entries: &[Arc<SuperfileEntry>]| {
-            bridge_on_runtime(
-                published_by_earlier_attempt(st.inner(), entries),
-                &st.inner().query_runtime(),
-            )
-        };
-        let published = attempt(&[Arc::clone(&listed)]).expect("all listed");
-        assert!(published.is_some(), "every superfile listed: published");
-        let published = attempt(&[Arc::clone(&unlisted)]).expect("none listed");
-        assert!(published.is_none(), "no superfile listed: not published");
-        match attempt(&[listed, unlisted]) {
-            Err(SupertableCommitError::ManifestError(ManifestError::SuperfileAlreadyListed {
-                ..
-            })) => {}
-            other => panic!("some listed: expected SuperfileAlreadyListed, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_earlier_attempt_is_found_in_a_part_not_yet_loaded() {
-        // A lazily opened table reads its parts only when a read needs them;
-        // a superfile listed in a part not yet read is listed all the same.
-        let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let st = Supertable::create(options_id_title_serial().with_storage(Arc::clone(&storage)))
-            .expect("create");
-        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
-            .expect("append");
-        let listed = st.inner().manifest.load().get_all_superfiles()[0].clone();
-
-        let lazy = Supertable::open(
-            options_id_title_serial()
-                .with_storage(storage)
-                .with_eager_load_threshold(0),
-        )
-        .expect("open lazily");
-        assert!(
-            lazy.inner().manifest.load().resident_superfiles().is_none(),
-            "no part is read yet"
-        );
-        let published = bridge_on_runtime(
-            published_by_earlier_attempt(lazy.inner(), &[listed]),
-            &lazy.inner().query_runtime(),
-        )
-        .expect("the parts load");
-        assert!(
-            published.is_some(),
-            "listed in a part not yet read: published"
         );
     }
 
@@ -21544,384 +17422,6 @@ mod tests {
             err.to_string().contains("consumer memory mode"),
             "unexpected refusal: {err}"
         );
-    }
-
-    // ---- updates and deletes beside appends ----------------------------
-
-    /// How long a delete may take beside an append in flight before the
-    /// test reads it as waiting for that append.
-    const MUTATION_BESIDE_APPEND_WAIT: Duration = Duration::from_secs(5);
-    /// Rows seeded for the mutator of the mixed-workload test to retire.
-    const SEEDED_ROWS: usize = 40;
-    /// Appending threads in the mixed-workload test.
-    const APPEND_THREADS: usize = 4;
-    /// Appends each of those threads commits.
-    const APPENDS_PER_THREAD: usize = 10;
-    /// Updates each of two threads makes to the one row they share.
-    const SAME_ROW_UPDATES: usize = 25;
-
-    /// Every live title, sorted.
-    fn all_titles(st: &Supertable) -> Vec<String> {
-        titles_with(st, &[])
-            .into_iter()
-            .map(|row| row[0].clone().expect("every row has a title"))
-            .collect()
-    }
-
-    /// A delete runs beside an append in flight instead of waiting for it to
-    /// commit.
-    #[test]
-    fn a_delete_runs_beside_an_append_in_flight() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = storage_backed_st(&dir);
-        st.append(&build_title_batch(&["doomed", "kept"]))
-            .expect("append");
-        let mut in_flight = st.acquire_writer(SlotKind::Shared).expect("append writer");
-        in_flight
-            .append(&build_title_batch(&["in flight"]))
-            .expect("buffer");
-
-        let (finished, heard) = mpsc::channel();
-        let deleting = {
-            let st = st.clone();
-            thread::spawn(move || {
-                let outcome = st.delete(col("title").eq(lit("doomed")));
-                let _ = finished.send(());
-                outcome
-            })
-        };
-        let beside = heard.recv_timeout(MUTATION_BESIDE_APPEND_WAIT).is_ok();
-        // Committed either way, so a delete that waited still finishes.
-        in_flight.commit().expect("commit the append in flight");
-        drop(in_flight);
-        let stats = deleting.join().expect("join").expect("delete");
-
-        assert!(beside, "the delete waited for the append in flight");
-        assert_eq!(stats.n_tombstoned(), 1);
-        assert_eq!(all_titles(&st), ["in flight", "kept"]);
-    }
-
-    /// Appending threads and a thread updating and deleting rows already
-    /// committed leave the table as the operations would one after another:
-    /// every appended row once, no retired row, one replacement per update.
-    #[test]
-    fn mixed_appends_and_mutations_match_a_serial_replay() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = storage_backed_st(&dir);
-        let seeded: Vec<String> = (0..SEEDED_ROWS).map(|i| format!("seed {i}")).collect();
-        let seeded_refs: Vec<&str> = seeded.iter().map(String::as_str).collect();
-        st.append(&build_title_batch(&seeded_refs)).expect("seed");
-
-        let appenders: Vec<_> = (0..APPEND_THREADS)
-            .map(|thread_no| {
-                let st = st.clone();
-                thread::spawn(move || {
-                    for k in 0..APPENDS_PER_THREAD {
-                        st.append(&build_title_batch(&[&format!("app {thread_no} {k}")]))
-                            .expect("append");
-                    }
-                })
-            })
-            .collect();
-        let mutator = {
-            let st = st.clone();
-            thread::spawn(move || {
-                for i in 0..SEEDED_ROWS {
-                    let target = col("title").eq(lit(format!("seed {i}")));
-                    let stats = if i % 2 == 0 {
-                        st.delete(target).expect("delete")
-                    } else {
-                        st.update(target, &build_title_batch(&[&format!("updated {i}")]))
-                            .expect("update")
-                    };
-                    assert_eq!(stats.matched(), 1, "seed {i} matched once");
-                }
-            })
-        };
-        for appender in appenders {
-            appender.join().expect("join appender");
-        }
-        mutator.join().expect("join mutator");
-
-        let mut expected: Vec<String> = (0..APPEND_THREADS)
-            .flat_map(|thread_no| {
-                (0..APPENDS_PER_THREAD).map(move |k| format!("app {thread_no} {k}"))
-            })
-            .chain(
-                (0..SEEDED_ROWS)
-                    .filter(|i| i % 2 == 1)
-                    .map(|i| format!("updated {i}")),
-            )
-            .collect();
-        expected.sort();
-        assert_eq!(all_titles(&st), expected);
-    }
-
-    /// Two threads updating the same row take turns: each update finds the
-    /// one live version, so none is refused and one row is left.
-    #[test]
-    fn updates_of_one_row_from_two_threads_take_turns() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = storage_backed_st(&dir);
-        st.append(&build_title_batch(&["row start"]))
-            .expect("append");
-        let updaters: Vec<_> = (0..2)
-            .map(|thread_no| {
-                let st = st.clone();
-                thread::spawn(move || {
-                    for k in 0..SAME_ROW_UPDATES {
-                        let stats = st
-                            .update(
-                                col("title").like(lit("row%")),
-                                &build_title_batch(&[&format!("row {thread_no} {k}")]),
-                            )
-                            .expect("update");
-                        assert_eq!(stats.matched(), 1, "one live version");
-                    }
-                })
-            })
-            .collect();
-        for updater in updaters {
-            updater.join().expect("join");
-        }
-        assert_eq!(all_titles(&st).len(), 1);
-    }
-
-    // ---- appends that add columns beside appends ----------------------
-
-    /// A batch of one row: `title`, plus `column` holding `value`.
-    fn titled_with(title: &str, column: &str, value: ArrayRef) -> RecordBatch {
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("title", DataType::LargeUtf8, false),
-                Field::new(column, value.data_type().clone(), true),
-            ])),
-            vec![Arc::new(LargeStringArray::from(vec![title])), value],
-        )
-        .expect("batch")
-    }
-
-    /// One string value, as a column.
-    fn text(value: &str) -> ArrayRef {
-        Arc::new(LargeStringArray::from(vec![value]))
-    }
-
-    /// `(title, column...)` for every live row, sorted by title, each value
-    /// read as text and `None` for null.
-    fn titles_with(st: &Supertable, columns: &[&str]) -> Vec<Vec<Option<String>>> {
-        let mut selected = vec!["title"];
-        selected.extend_from_slice(columns);
-        let sql = format!(
-            "SELECT {} FROM supertable ORDER BY title",
-            selected.join(", ")
-        );
-        let batches = st.reader().expect("reader").query_sql(&sql).expect("query");
-        batches
-            .iter()
-            .flat_map(|batch| {
-                (0..batch.num_rows())
-                    .map(|row| {
-                        (0..batch.num_columns())
-                            .map(|c| {
-                                let column = batch.column(c);
-                                (!column.is_null(row)).then(|| {
-                                    column
-                                        .as_any()
-                                        .downcast_ref::<LargeStringArray>()
-                                        .expect("text column")
-                                        .value(row)
-                                        .to_string()
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    /// Runs `held` on its own thread up to the publish of the next append on
-    /// `paused` (so `held` must append through `paused`), runs `meanwhile`
-    /// to completion, then lets the held append publish. Returns what `held`
-    /// returned: the race every commit-precondition test sets up.
-    fn publish_after<T: Send + 'static>(
-        paused: &Supertable,
-        held: impl FnOnce() -> T + Send + 'static,
-        meanwhile: impl FnOnce(),
-    ) -> T {
-        let (built, publish) = paused.inner().arm_pause(PausePoint::AppendBeforePublish);
-        let held = thread::spawn(held);
-        built.recv().expect("the held append built its superfiles");
-        meanwhile();
-        publish.notify_one();
-        held.join().expect("join the held append")
-    }
-
-    /// An append that adds a column commits while another append, built
-    /// before it, waits to publish: the column add does not wait for it, and
-    /// the waiting append lands on the wider schema without a rebuild, its
-    /// rows reading the new column as null.
-    #[test]
-    fn a_column_add_does_not_rebuild_appends_in_flight() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = storage_backed_st(&dir);
-        st.append(&build_title_batch(&["before"])).expect("append");
-        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
-        let in_flight = {
-            let st = st.clone();
-            thread::spawn(move || st.append(&build_title_batch(&["in flight"])))
-        };
-        built.recv().expect("the append built its superfiles");
-
-        let (added, heard) = mpsc::channel();
-        let adding = {
-            let st = st.clone();
-            thread::spawn(move || {
-                let outcome = st.append(&titled_with("wide", "extra", text("x")));
-                let _ = added.send(());
-                outcome
-            })
-        };
-        let beside = heard.recv_timeout(MUTATION_BESIDE_APPEND_WAIT).is_ok();
-        publish.notify_one();
-        in_flight.join().expect("join").expect("append in flight");
-        adding.join().expect("join").expect("column add");
-
-        assert!(beside, "the column add waited for the append in flight");
-        assert_eq!(
-            st.inner().schema_rebuilds.load(Ordering::Relaxed),
-            0,
-            "the append in flight was rebuilt"
-        );
-        assert_eq!(
-            titles_with(&st, &["extra"]),
-            [
-                vec![Some("before".to_string()), None],
-                vec![Some("in flight".to_string()), None],
-                vec![Some("wide".to_string()), Some("x".to_string())],
-            ]
-        );
-    }
-
-    /// Two appends adding different columns race: the one that publishes
-    /// second rebuilds, because both minted their column's id from the same
-    /// schema, and each value reads back under its own column's name.
-    #[test]
-    fn racing_column_adds_rebuild_once_and_keep_their_columns_apart() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = storage_backed_st(&dir);
-        st.append(&build_title_batch(&["before"])).expect("append");
-        let first = {
-            let st = st.clone();
-            move || st.append(&titled_with("a row", "first", text("one")))
-        };
-        publish_after(&st, first, || {
-            st.append(&titled_with("b row", "second", text("two")))
-                .expect("the second add commits");
-        })
-        .expect("the first add commits");
-
-        assert_eq!(st.inner().schema_rebuilds.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            titles_with(&st, &["first", "second"]),
-            [
-                vec![Some("a row".to_string()), Some("one".to_string()), None],
-                vec![Some("b row".to_string()), None, Some("two".to_string())],
-                vec![Some("before".to_string()), None, None],
-            ]
-        );
-    }
-
-    /// Two appends add the same column in different types: whichever
-    /// publishes second is refused when it rebuilds against the first's.
-    #[test]
-    fn racing_adds_of_one_column_in_two_types_refuse_the_second() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = storage_backed_st(&dir);
-        st.append(&build_title_batch(&["before"])).expect("append");
-        let first = {
-            let st = st.clone();
-            move || st.append(&titled_with("a row", "score", text("high")))
-        };
-        let refused = publish_after(&st, first, || {
-            st.append(&titled_with(
-                "b row",
-                "score",
-                Arc::new(Int64Array::from(vec![7])),
-            ))
-            .expect("the integer add commits");
-        })
-        .expect_err("the text add is refused");
-        assert!(
-            refused.to_string().contains("score"),
-            "unexpected refusal: {refused}"
-        );
-    }
-
-    // ---- what a commit checks against the manifest it lands on --------
-
-    /// `CommitListMetadata` for superfiles built under `built`, adding the
-    /// columns `adds` names when given.
-    fn built_under(built: &Arc<TableSchema>, adds: Option<Arc<TableSchema>>) -> CommitListMetadata {
-        CommitListMetadata {
-            schema: adds,
-            expected_schema_id: Some(built.schema_id()),
-            built_schema: Some(Arc::clone(built)),
-            ..CommitListMetadata::default()
-        }
-    }
-
-    /// A commit that adds no column lands on a schema that only gained a
-    /// nullable column since its build. One that adds columns, or that does
-    /// not carry the schema it was built under, is refused as moved.
-    #[test]
-    fn a_commit_lands_on_added_columns_only_when_it_adds_none() {
-        let st = Supertable::create(options_id_title()).expect("create");
-        st.append(&build_title_batch(&["before"])).expect("append");
-        let built = st.inner().manifest.load().table_schema();
-        st.append(&titled_with("wide", "extra", text("x")))
-            .expect("add a column");
-        let moved = st.inner().manifest.load_full();
-        assert_ne!(moved.table_schema().schema_id(), built.schema_id());
-
-        built_under(&built, None)
-            .check_base(&moved)
-            .expect("no column of its own: lands on the added one");
-        assert!(matches!(
-            built_under(&built, Some(moved.table_schema())).check_base(&moved),
-            Err(SupertableCommitError::SchemaMoved { .. })
-        ));
-        let without_schema = CommitListMetadata {
-            built_schema: None,
-            ..built_under(&built, None)
-        };
-        assert!(matches!(
-            without_schema.check_base(&moved),
-            Err(SupertableCommitError::SchemaMoved { .. })
-        ));
-    }
-
-    /// A commit that trained the table's grid is refused on a base that has
-    /// one, and lands on one that has none.
-    #[test]
-    fn a_commit_that_trained_the_grid_is_refused_once_the_table_has_one() {
-        let st = Supertable::create(options_title_emb_sq16(32)).expect("create");
-        let trained = CommitListMetadata {
-            bootstrap_grid: true,
-            ..CommitListMetadata::default()
-        };
-        trained
-            .check_base(&st.inner().manifest.load())
-            .expect("no grid yet");
-        st.append(&build_axis_vector_batch(64, 32))
-            .expect("the first batch trains the grid");
-        assert!(matches!(
-            trained.check_base(&st.inner().manifest.load()),
-            Err(SupertableCommitError::GridMoved)
-        ));
-        CommitListMetadata::default()
-            .check_base(&st.inner().manifest.load())
-            .expect("a commit that trained nothing lands on the grid");
     }
 
     // ---- single-writer end-to-end (serial pool) ----------------------
@@ -22491,8 +17991,7 @@ mod tests {
         };
         for group in assigned {
             let n_members = group.members.len();
-            let packed =
-                drain_pack_assigned_cell(group, &cfg, &scratch_root()).expect("drain pack");
+            let packed = drain_pack_assigned_cell(group, &cfg).expect("drain pack");
             assert_eq!(packed.stable_ids.len(), n_members);
             assert_eq!(packed.subsection.n_docs as usize, n_members);
         }
@@ -22525,149 +18024,6 @@ mod tests {
     }
 
     // ---- rayon-shard parallelism -------------------------------------
-
-    /// Rows in the IPC-decoded commit-sizing test: a typical append's shape,
-    /// scaled down.
-    const IPC_SIZED_ROWS: usize = 2048;
-    /// Vector width in the IPC-decoded commit-sizing tests.
-    const IPC_SIZED_DIM: i32 = 768;
-    /// Writer pool width in the IPC-decoded append test, wider than the
-    /// superfile count its batch splits into.
-    const IPC_APPEND_POOL: usize = 16;
-    /// Split target, in MiB, in the IPC-decoded append test: small enough
-    /// that its batch spans several superfiles.
-    const IPC_APPEND_SPLIT_MB: u64 = 1;
-
-    #[test]
-    fn an_ipc_decoded_commit_is_sized_by_its_own_bytes() {
-        // An append arrives as one Arrow IPC message, and every column decodes
-        // as a slice of that one message buffer. The commit must be sized by
-        // the bytes the batch holds, not by the shared buffer once per column.
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("url", DataType::Utf8, false),
-            Field::new("dump", DataType::Utf8, false),
-            Field::new("score", DataType::Float64, false),
-            Field::new("tokens", DataType::Int32, false),
-            Field::new(
-                "embedding",
-                DataType::FixedSizeList(
-                    Arc::new(Field::new("item", DataType::Float32, false)),
-                    IPC_SIZED_DIM,
-                ),
-                false,
-            ),
-        ]));
-        let text = |prefix: &str| -> ArrayRef {
-            Arc::new(StringArray::from_iter_values(
-                (0..IPC_SIZED_ROWS).map(|i| format!("{prefix}-{i:08}")),
-            ))
-        };
-        let values = Float32Array::from_iter_values(
-            (0..IPC_SIZED_ROWS * IPC_SIZED_DIM as usize).map(|i| i as f32),
-        );
-        let embedding = FixedSizeListArray::new(
-            Arc::new(Field::new("item", DataType::Float32, false)),
-            IPC_SIZED_DIM,
-            Arc::new(values),
-            None,
-        );
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                text("id"),
-                text("https://example.com/page"),
-                text("CC-MAIN"),
-                Arc::new(Float64Array::from_iter_values(
-                    (0..IPC_SIZED_ROWS).map(|i| i as f64),
-                )),
-                Arc::new(Int32Array::from_iter_values(
-                    (0..IPC_SIZED_ROWS).map(|i| i as i32),
-                )),
-                Arc::new(embedding),
-            ],
-        )
-        .expect("batch");
-
-        let decoded = ipc_round_trip(&batch);
-
-        let vector_index = decoded.schema().index_of("embedding").expect("embedding");
-        let vectors = Arc::new(
-            decoded
-                .column(vector_index)
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .expect("fixed-size list")
-                .values()
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .expect("f32 values")
-                .clone(),
-        );
-        let mut scalar = decoded.clone();
-        scalar.remove_column(vector_index);
-        let buffered = [BufferedBatch {
-            scalar,
-            vectors: vec![vectors],
-        }];
-
-        // What the batch holds: its own bytes, before any IPC round trip.
-        let own_bytes: usize = batch
-            .columns()
-            .iter()
-            .map(|c| c.to_data().get_slice_memory_size().expect("slice size"))
-            .sum();
-        let measured = commit_buffered_bytes(&buffered);
-        assert_eq!(
-            measured, own_bytes,
-            "commit sized by bytes the batch does not hold"
-        );
-    }
-
-    #[test]
-    fn an_ipc_decoded_append_commits_as_many_superfiles_as_the_batch_itself() {
-        // The same rows appended as built and as decoded from one IPC message
-        // must commit to the same number of superfiles, through the whole
-        // append path: resolving the batch, minting `_id`, and moving the
-        // vectors out of the scalar batch.
-        let dim = IPC_SIZED_DIM as usize;
-        let schema = schema_id_title_emb(dim);
-        let titles = LargeStringArray::from_iter_values(
-            (0..IPC_SIZED_ROWS).map(|i| format!("https://example.com/page-{i:08}")),
-        );
-        let values =
-            Float32Array::from_iter_values((0..IPC_SIZED_ROWS * dim).map(|i| (i % 97) as f32));
-        let DataType::FixedSizeList(item, _) = fixed_list_f32(dim) else {
-            unreachable!("fixed_list_f32 builds a fixed-size list");
-        };
-        let embedding = FixedSizeListArray::new(item, IPC_SIZED_DIM, Arc::new(values), None);
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(titles), Arc::new(embedding)],
-        )
-        .expect("batch");
-
-        let superfiles_after_append = |batch: &RecordBatch| -> usize {
-            let options = options_with_vector(dim)
-                .with_writer_pool(writer_pool_with(IPC_APPEND_POOL))
-                .with_superfile_buffer_split_mb(IPC_APPEND_SPLIT_MB);
-            let table = Supertable::create(options).expect("create");
-            let mut writer = table.writer().expect("writer");
-            writer.append(batch).expect("append");
-            writer.commit().expect("commit");
-            table.reader().expect("reader").n_superfiles()
-        };
-        let built = superfiles_after_append(&batch);
-        let decoded = superfiles_after_append(&ipc_round_trip(&batch));
-        assert!(
-            built > 1,
-            "the batch must span several superfiles for the count to mean anything, got {built}"
-        );
-        assert_eq!(
-            decoded, built,
-            "an IPC-decoded append committed to {decoded} superfiles, the batch itself to {built}"
-        );
-    }
 
     #[test]
     fn commit_superfile_count_follows_bytes_not_pool_size() {
@@ -23588,12 +18944,8 @@ mod tests {
         let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
         let st = Supertable::create(live_options(2, 1, 4096, false).with_storage(storage))
             .expect("create");
-        let mut w = st.acquire_writer(SlotKind::Shared).expect("shared writer");
-        assert_eq!(
-            w.kind,
-            SlotKind::Shared,
-            "the writer shares the slot with other appends"
-        );
+        let mut w = st.acquire_writer(true).expect("shared writer");
+        assert!(w.shared, "the writer shares the slot with other appends");
         for b in 0..SHARED_LIVE_BATCHES {
             let batch = live_batch(b, SHARED_LIVE_ROWS);
             match stem {
@@ -23856,53 +19208,6 @@ mod tests {
             .as_ref()
             .expect("cache attached");
         assert_cache_copies_are_links(storage.as_ref(), cache, entries.iter().map(Arc::as_ref));
-    }
-
-    /// A commit to a table with a disk cache makes its temporary files in
-    /// the cache's scratch folder and leaves none behind.
-    #[cfg(unix)]
-    #[test]
-    fn a_commit_keeps_its_temporary_files_with_its_table() {
-        const ROWS_PER_BATCH: usize = 500;
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
-        let cache = DiskCacheStore::new_unpinned(
-            Arc::clone(&storage),
-            DiskCacheConfig {
-                cache_root: dir.path().join("cache"),
-                ..Default::default()
-            },
-        )
-        .expect("cache store");
-        // No term index, whose build spills to the same folder.
-        let st = Supertable::create(
-            options_id_title()
-                .with_term_index(false)
-                .with_storage(Arc::clone(&storage))
-                .with_disk_cache(cache),
-        )
-        .expect("create");
-        let scratch = st.inner().options.scratch_dir();
-        assert!(scratch.starts_with(dir.path().join("cache")));
-        // A file made in a directory moves the directory's modification time.
-        File::open(&scratch)
-            .and_then(|d| d.set_modified(UNIX_EPOCH))
-            .expect("backdate the scratch folder");
-
-        let mut w = st.writer().expect("writer");
-        w.append(&live_batch(0, ROWS_PER_BATCH)).expect("append");
-        w.commit().expect("commit");
-
-        let modified = fs::metadata(&scratch)
-            .and_then(|m| m.modified())
-            .expect("modification time");
-        assert!(modified > UNIX_EPOCH, "the build's files were made there");
-        assert_eq!(
-            fs::read_dir(&scratch).expect("read scratch").count(),
-            0,
-            "nothing is left behind"
-        );
     }
 
     /// The commit-time split cuts the buffer where [`piece_bounds`] puts
@@ -24637,93 +19942,29 @@ supertable:
         );
     }
 
-    /// Runs `exclusive` while `held` (an append or a mutation) is open, and
-    /// checks that it claims the slot (new appends are refused) and gets it
-    /// once `held` is dropped.
-    fn assert_waits_for_writer_in_flight<F>(st: &Supertable, held: SupertableWriter, exclusive: F)
+    /// Runs `exclusive` while a shared append is open, and checks that it
+    /// claims the slot (new appends are refused) and gets it once the append
+    /// is dropped.
+    fn assert_waits_for_appends_in_flight<F>(st: &Supertable, exclusive: F)
     where
         F: FnOnce() -> Result<SupertableWriter, BuildError> + Send,
     {
+        let shared = st.append_writer(&row("held")).expect("shared");
         thread::scope(|scope| {
             let waiting = scope.spawn(move || exclusive().map(drop));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while st.append_writer().is_ok() {
+            while st.append_writer(&row("probe")).is_ok() {
                 assert!(
                     Instant::now() < deadline,
                     "the exclusive writer never claimed the slot"
                 );
                 thread::yield_now();
             }
-            drop(held);
+            drop(shared);
             assert!(
                 waiting.join().expect("join").is_ok(),
-                "the exclusive writer gets the slot once the writer in flight drains"
+                "the exclusive writer gets the slot once the append drains"
             );
-        });
-    }
-
-    /// An exclusive writer claims the slot from a mutation in flight and
-    /// gets it once the mutation is done, as it does from appends.
-    #[test]
-    fn an_exclusive_writer_waits_for_a_mutation_in_flight() {
-        let st = Supertable::create(options_id_title()).expect("create");
-        assert_waits_for_writer_in_flight(&st, st.mutation_writer().expect("mutation"), || {
-            st.writer()
-        });
-    }
-
-    /// A mutation runs beside appends but not beside an exclusive writer.
-    #[test]
-    fn a_mutation_shares_the_slot_with_appends_and_not_an_exclusive_writer() {
-        let st = Supertable::create(options_id_title()).expect("create");
-        let append = st.append_writer().expect("append");
-        let mutation = st.mutation_writer().expect("a mutation beside an append");
-        assert_eq!(mutation.kind, SlotKind::Mutation);
-        drop((append, mutation));
-
-        let _exclusive = st.writer().expect("exclusive");
-        assert!(matches!(
-            st.mutation_writer(),
-            Err(BuildError::SupertableInUse)
-        ));
-    }
-
-    /// A mutation waiting for another to finish gives up when an exclusive
-    /// writer claims the slot meanwhile, rather than running under it.
-    #[test]
-    fn a_mutation_waiting_its_turn_gives_up_to_an_exclusive_writer() {
-        let st = Supertable::create(options_id_title()).expect("create");
-        let first = st.mutation_writer().expect("first mutation");
-        let st = &st;
-        thread::scope(|scope| {
-            let second = scope.spawn(move || st.mutation_writer().map(drop));
-            let (got, holding) = mpsc::channel();
-            let (release, released) = mpsc::channel::<()>();
-            let exclusive = scope.spawn(move || {
-                let writer = st.writer().expect("exclusive");
-                got.send(()).expect("report the slot");
-                released.recv().expect("wait for the release");
-                drop(writer);
-            });
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while st.append_writer().is_ok() {
-                assert!(
-                    Instant::now() < deadline,
-                    "the exclusive writer never claimed the slot"
-                );
-                thread::yield_now();
-            }
-            drop(first);
-            holding.recv().expect("the exclusive writer holds the slot");
-            // The exclusive writer holds the slot from its claim until it is
-            // released below, so the second mutation, waiting or just
-            // arriving, can only have given up.
-            assert!(matches!(
-                second.join().expect("join"),
-                Err(BuildError::SupertableInUse)
-            ));
-            release.send(()).expect("release");
-            exclusive.join().expect("join");
         });
     }
 
@@ -24731,30 +19972,35 @@ supertable:
     fn an_exclusive_writer_waits_for_appends_in_flight_and_turns_new_ones_away() {
         let st = Supertable::create(options_id_title()).expect("create");
 
-        let first = st.append_writer().expect("shared");
-        let second = st.append_writer().expect("appends share the slot");
+        let first = st.append_writer(&row("a")).expect("shared");
+        let second = st.append_writer(&row("b")).expect("appends share the slot");
         drop((first, second));
 
-        assert_waits_for_writer_in_flight(&st, st.append_writer().expect("shared"), || st.writer());
+        assert_waits_for_appends_in_flight(&st, || st.writer());
 
         let _exclusive = st.writer().expect("exclusive");
         assert!(matches!(
-            st.append_writer(),
+            st.append_writer(&row("c")),
             Err(BuildError::SupertableInUse)
         ));
         assert!(matches!(st.writer(), Err(BuildError::SupertableInUse)));
     }
 
-    /// An append that adds a column shares the slot with the appends in
-    /// flight: they land on its column without a rebuild.
     #[test]
-    fn an_append_that_adds_a_column_shares_the_slot() {
+    fn an_append_that_adds_a_column_takes_the_exclusive_slot() {
         let st = Supertable::create(options_id_title()).expect("create");
-        let _in_flight = st.append_writer().expect("shared");
-        let wider = st
-            .append_writer()
-            .expect("a column-adding append shares the slot");
-        assert_eq!(wider.kind, SlotKind::Shared);
+        let wider = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("title", DataType::LargeUtf8, false),
+                Field::new("extra", DataType::LargeUtf8, true),
+            ])),
+            vec![
+                Arc::new(LargeStringArray::from(vec!["e"])),
+                Arc::new(LargeStringArray::from(vec!["x"])),
+            ],
+        )
+        .expect("wider batch");
+        assert_waits_for_appends_in_flight(&st, || st.append_writer(&wider));
     }
 
     #[test]
@@ -24854,7 +20100,7 @@ supertable:
                 "its own publish first, then the parked ones oldest first"
             );
             lead.followers = vec![1, 2];
-            queue.publish_followers(&mut lead, &Ok(true));
+            queue.publish_followers(&mut lead, &Ok(()));
             drop(lead);
             for follower in followers {
                 assert!(
@@ -25168,99 +20414,14 @@ supertable:
         }
     }
 
-    /// A vector table's first appends share the slot: each trains a grid,
-    /// and all but the first to publish rebuild against that one.
     #[test]
-    fn the_first_appends_to_a_vector_table_share_the_slot() {
+    fn the_first_append_to_a_vector_table_is_exclusive() {
         let st = Supertable::create(options_title_emb_sq16(32)).expect("create");
-        let _first = st.append_writer().expect("writer");
-        let second = st.append_writer().expect("no grid yet, still shared");
-        assert_eq!(second.kind, SlotKind::Shared);
-    }
-
-    /// Dimension of the vectors the first-batch race tests write.
-    const RACE_DIM: usize = 32;
-    /// Rows in each racing first batch.
-    const RACE_ROWS: usize = 256;
-
-    /// The centroids of the grid `st` routes by.
-    fn grid_of(st: &Supertable) -> Vec<f32> {
-        st.inner()
-            .manifest
-            .load()
-            .get_global_vector_index()
-            .expect("the table has its grid")
-            .grid
-            .centroids
-    }
-
-    /// Races two first vector batches from different directions: `late`
-    /// trains its grid and is held at its publish while `early` publishes
-    /// its own. Returns the grid `early` published, after checking `late`
-    /// rebuilt once against it rather than stamping its own over it, which
-    /// would leave `early`'s rows in cells the table no longer routes by.
-    fn race_first_vector_batches(late: &Supertable, early: &Supertable) -> Vec<f32> {
-        let held = {
-            let late = late.clone();
-            move || {
-                late.append(&build_axis_vector_batch_range(
-                    RACE_ROWS,
-                    RACE_DIM,
-                    0,
-                    RACE_DIM / 2,
-                ))
-            }
-        };
-        let mut first_grid = Vec::new();
-        publish_after(late, held, || {
-            early
-                .append(&build_axis_vector_batch_range(
-                    RACE_ROWS,
-                    RACE_DIM,
-                    RACE_DIM / 2,
-                    RACE_DIM,
-                ))
-                .expect("the early batch publishes first");
-            first_grid = grid_of(early);
-        })
-        .expect("the late batch commits");
-        assert_eq!(late.inner().grid_rebuilds.load(Ordering::Relaxed), 1);
-        first_grid
-    }
-
-    /// Two handles on one table, standing in for two processes, race the
-    /// table's first vector batch: the table keeps the grid published first.
-    #[test]
-    fn racing_first_vector_batches_across_handles_keep_the_first_grid() {
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let options = || options_title_emb_sq16(RACE_DIM).with_storage(Arc::clone(&storage));
-        let late = Supertable::create(options()).expect("create");
-        let early = Supertable::open(options()).expect("open");
-
-        let first_grid = race_first_vector_batches(&late, &early);
-        let reopened = Supertable::open(options()).expect("open");
-        assert_eq!(
-            grid_of(&reopened),
-            first_grid,
-            "the table routes by the grid published first"
-        );
-        assert_eq!(
-            reopened.reader().expect("reader").n_docs_total(),
-            (2 * RACE_ROWS) as u64
-        );
-    }
-
-    /// The same race between two threads of one handle.
-    #[test]
-    fn racing_first_vector_batches_in_one_handle_keep_the_first_grid() {
-        let st = Supertable::create(options_title_emb_sq16(RACE_DIM)).expect("create");
-        let first_grid = race_first_vector_batches(&st, &st);
-        assert_eq!(grid_of(&st), first_grid);
-        assert_eq!(
-            st.reader().expect("reader").n_docs_total(),
-            (2 * RACE_ROWS) as u64
+        let batch = build_axis_vector_batch(8, 32);
+        let _first = st.append_writer(&batch).expect("writer");
+        assert!(
+            matches!(st.append_writer(&batch), Err(BuildError::SupertableInUse)),
+            "no grid yet, so the append trains it alone"
         );
     }
 

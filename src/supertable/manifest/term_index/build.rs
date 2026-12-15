@@ -21,7 +21,7 @@
 //! existing layer gives exactly what walking the superfile again would.
 
 use std::{
-    cmp::{Ordering, Reverse},
+    cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashMap, VecDeque, btree_map::Entry},
     fmt,
     fs::{self, File},
@@ -30,10 +30,7 @@ use std::{
     ops::Range,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
 
@@ -41,22 +38,15 @@ use bytes::Bytes;
 use memmap2::Mmap;
 use rayon::{ThreadPool, current_num_threads, prelude::*};
 use tempfile::TempDir;
-use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::debug;
 use uuid::Uuid;
 
 use super::{
-    FOLD_CURSOR_BYTES, REMOTE_TIER_WINDOW_BYTES, REMOTE_TIER_WINDOW_MAX_BYTES, RemoteSlice,
-    TermIndexError,
+    FOLD_CURSOR_BYTES, TermIndexError,
     format::{
-        Layer, Location, Posting, Root, Run, Slice, SliceDictionary, SliceHeader, SliceRef,
-        TierRef, encode_run, encode_slice, legacy_bound_as_key, push_checked_run, push_posting,
-        read_posting,
-    },
-    level_head::{
-        BucketMaxTf, HeadRef, KeyedEntry, LEVEL_GROWTH, LEVEL0_ENTRIES, LevelBlock, LevelRef,
-        cut_head, decode_framed_block, decode_segment, encode_segment, framed_block_len,
-        head_depth, head_order, level_ranges, push_framed_block,
+        Layer, Location, Posting, Root, Run, SLICE_HEADER_LEN, Slice, SliceDictionary, SliceRef,
+        TierRef, encode_run, encode_slice, legacy_bound_as_key, push_posting, read_posting,
     },
     tier::{
         BLOCK_ENTRIES, ColumnScoring, EncodedChunk, HeadGroup, SplicedBlock, TierChunk,
@@ -78,9 +68,10 @@ use crate::{
     },
 };
 
-/// Target slice size. A smaller slice means a larger root; a larger one
-/// means a larger block index for a lookup's first read, and a larger whole
-/// read for prefix scans and background promotions.
+/// Target slice size. A cold lookup fetches one slice, so this is the
+/// cold cost of a term; a smaller slice means a larger root. **Pending
+/// measurement** — the plan's first milestone replaces this with a
+/// measured value.
 pub(crate) const SLICE_TARGET_BYTES: usize = 8 * 1024 * 1024;
 
 /// A tier of at most this many entries rides in its run instead of a
@@ -106,9 +97,6 @@ pub(crate) struct BuildPolicy {
     /// superfiles' heads together exceed it, every head is cut to the
     /// same shallower depth. `0` keeps no tiers.
     pub(crate) tier_entries_per_term: u64,
-    /// Whether the build keeps a level head per term and layer; off, the
-    /// ranked path opens by its ceilings alone (or a tier the build keeps).
-    pub(crate) level_heads: bool,
     /// Entries a superfile keeps per term in its head; see [`HEAD_DEPTH`].
     pub(crate) head_depth_per_superfile: usize,
     /// Where the build encodes tiers in parallel; the process-wide pool
@@ -149,17 +137,6 @@ pub(crate) struct BuildPolicy {
     /// Marks a merge cuts each key range from, about; see
     /// [`MARKS_PER_RANGE`].
     pub(crate) merge_marks_per_range: usize,
-    /// Slices per key range from which a merge cuts its ranges at one mark
-    /// per slice; see [`ONE_MARK_SLICES_PER_RANGE`].
-    pub(crate) one_mark_slices_per_range: usize,
-    /// Bytes a merge first reads from a streamed tier object at a time, and
-    /// what the window grows to while the reads stay sequential; see
-    /// [`REMOTE_TIER_WINDOW_BYTES`] and [`REMOTE_TIER_WINDOW_MAX_BYTES`].
-    pub(crate) remote_tier_window_bytes: u64,
-    pub(crate) remote_tier_window_max_bytes: u64,
-    /// A merged term whose source head holds more entries than this is
-    /// folded a block at a time; see [`HEAD_STREAM_MIN_ENTRIES`].
-    pub(crate) head_stream_min_entries: u64,
     /// Whether a merge carries tier blocks over from its sources' chunks
     /// (see `splice_term`); off, every term takes the decoding path. Tests
     /// compare the two paths byte for byte.
@@ -260,7 +237,6 @@ impl Default for BuildPolicy {
         Self {
             slice_target_bytes: SLICE_TARGET_BYTES,
             tier_entries_per_term: u64::MAX,
-            level_heads: true,
             head_depth_per_superfile: HEAD_DEPTH_MAX,
             pool: None,
             spill_to_disk: false,
@@ -270,10 +246,6 @@ impl Default for BuildPolicy {
             scoring_by_superfile: Arc::new(HashMap::new()),
             tier_read_window_bytes: TIER_READ_WINDOW_BYTES,
             merge_marks_per_range: MARKS_PER_RANGE,
-            one_mark_slices_per_range: ONE_MARK_SLICES_PER_RANGE,
-            remote_tier_window_bytes: REMOTE_TIER_WINDOW_BYTES,
-            remote_tier_window_max_bytes: REMOTE_TIER_WINDOW_MAX_BYTES,
-            head_stream_min_entries: HEAD_STREAM_MIN_ENTRIES,
             merge_ranges_max: None,
             #[cfg(test)]
             splice_tiers: true,
@@ -311,298 +283,6 @@ struct TermInput {
     /// Tiers still to decode and renumber (a merge's sources), so the
     /// decoding runs in the parallel batch rather than on the merge thread.
     sources: Vec<TierSource>,
-    /// What the term's level head is cut from.
-    head: HeadInput,
-}
-
-/// What a term's level head is cut from: the level heads of the sources
-/// that have one, and for every source without, its tier entries (or a
-/// build's superfile heads) bounded by its postings' tails.
-#[derive(Default)]
-struct HeadInput {
-    /// Entries of sources' inline heads, renumbered.
-    inline: Vec<TierEntry>,
-    /// Sources' head levels still to decode and renumber.
-    sources: Vec<HeadSource>,
-    /// The largest floor of a source with a head: no document of its left
-    /// out of its head keys above it.
-    floor: f32,
-    /// Whether some source has no head, so the term's tier entries (a
-    /// build's superfile heads) are candidates too, and `tail` bounds what
-    /// they leave out.
-    headless: bool,
-    /// The largest posting tail of a source without a head.
-    tail: f32,
-    /// The sources' per-bucket maxima; `None` once one source lacks them.
-    buckets: Option<BucketMaxTf>,
-    /// Whether a source holds the term in a layer from before level heads:
-    /// its tier names documents by row where a head names them by the
-    /// superfile's own id, so the term keeps no head until a rebuild.
-    blocked: bool,
-    /// Whether any source was seen yet (the first sets `buckets`).
-    seen: bool,
-}
-
-impl HeadInput {
-    /// Fold in a source without a head, whose postings' tails are `tails`
-    /// and whose per-bucket maxima are `buckets`.
-    fn add_headless(&mut self, tails: impl Iterator<Item = f32>, buckets: Option<&BucketMaxTf>) {
-        self.headless = true;
-        self.tail = tails.fold(self.tail, f32::max);
-        self.add_buckets(buckets);
-    }
-
-    /// Fold in a source's per-bucket maxima.
-    fn add_buckets(&mut self, buckets: Option<&BucketMaxTf>) {
-        self.buckets = match (self.seen, self.buckets.take(), buckets) {
-            (false, _, b) => b.cloned(),
-            (true, Some(mut a), Some(b)) => {
-                a.merge(b);
-                Some(a)
-            }
-            _ => None,
-        };
-        self.seen = true;
-    }
-
-    /// Entries this input holds or names, for batch accounting.
-    fn n_entries(&self) -> usize {
-        self.inline.len()
-            + self
-                .sources
-                .iter()
-                .flat_map(|s| s.levels.iter())
-                .map(|l| l.n_entries as usize)
-                .sum::<usize>()
-    }
-}
-
-/// A source head with more entries than this is folded a block at a time
-/// rather than decoded whole: a common term's head on a large table is
-/// billions of entries, and the merged head is about their sum.
-pub(crate) const HEAD_STREAM_MIN_ENTRIES: u64 = 1 << 20;
-/// Bytes a streamed head source reads from its object at a time.
-const HEAD_STREAM_WINDOW_BYTES: u64 = 1 << 20;
-/// Bytes that always hold a framed block's length prefix.
-const FRAME_PREFIX_BYTES: u64 = 10;
-
-/// The slice object a streamed head is read from, pinned when its term
-/// was taken, so its cursor may move on to the next slice meanwhile.
-#[derive(Clone)]
-enum ObjectReader {
-    Local(PathBuf),
-    Remote(RemoteSlice),
-}
-
-impl ObjectReader {
-    fn read(&self, range: Range<u64>) -> Result<Bytes, TermIndexError> {
-        let want = range.end - range.start;
-        let bytes = match self {
-            Self::Local(path) => {
-                let mut bytes = vec![0u8; want as usize];
-                File::open(path)?.read_exact_at(&mut bytes, range.start)?;
-                Bytes::from(bytes)
-            }
-            Self::Remote(remote) => remote.wait(remote.spawn_tier_range(range))?,
-        };
-        if bytes.len() as u64 != want {
-            return Err(TermIndexError::Malformed("short head level read".into()));
-        }
-        Ok(bytes)
-    }
-}
-
-/// One source's head read a window of blocks at a time, in head order:
-/// each block decoded, renumbered, keyed and sorted as it is reached.
-struct HeadBlocks {
-    reader: ObjectReader,
-    levels: Vec<LevelRef>,
-    /// The level being read, and where in the object the next block starts.
-    level: usize,
-    at: u64,
-    window: Bytes,
-    window_base: u64,
-    ordinal_base: u32,
-    pending: VecDeque<KeyedEntry>,
-}
-
-impl HeadBlocks {
-    fn new(reader: ObjectReader, levels: Vec<LevelRef>, ordinal_base: u32) -> Self {
-        let at = levels.first().map_or(0, |l| l.offset);
-        Self {
-            reader,
-            levels,
-            level: 0,
-            at,
-            window: Bytes::new(),
-            window_base: 0,
-            ordinal_base,
-            pending: VecDeque::new(),
-        }
-    }
-
-    /// The source's next entry in head order, `None` past its end.
-    fn next(
-        &mut self,
-        ordinals: &[Option<u32>],
-        scoring_of: &dyn Fn(u32) -> ColumnScoring,
-    ) -> Result<Option<KeyedEntry>, TermIndexError> {
-        loop {
-            if let Some(e) = self.pending.pop_front() {
-                return Ok(Some(e));
-            }
-            let end = loop {
-                let Some(level) = self.levels.get(self.level) else {
-                    return Ok(None);
-                };
-                let end = level.offset + level.len;
-                if self.at < end {
-                    break end;
-                }
-                self.level += 1;
-                if let Some(next) = self.levels.get(self.level) {
-                    self.at = next.offset;
-                }
-            };
-            let block = self.read_block(end)?;
-            let mut block_keyed: Vec<KeyedEntry> = block
-                .entries
-                .iter()
-                .filter_map(|e| renumbered(e, self.ordinal_base, ordinals))
-                .map(|e| keyed(e, scoring_of))
-                .collect();
-            block_keyed.sort_unstable_by(head_order);
-            self.pending.extend(block_keyed);
-        }
-    }
-
-    /// The framed block at `at`, in a level ending at `end`.
-    fn read_block(&mut self, end: u64) -> Result<LevelBlock, TermIndexError> {
-        let window_end = self.window_base + self.window.len() as u64;
-        if self.at < self.window_base
-            || self.at + FRAME_PREFIX_BYTES.min(end - self.at) > window_end
-        {
-            self.refill(end, 0)?;
-        }
-        let rel = (self.at - self.window_base) as usize;
-        let len = framed_block_len(&self.window[rel..])
-            .ok_or_else(|| TermIndexError::Malformed("head block frame".into()))?
-            as u64;
-        if self.at + len > end {
-            return Err(TermIndexError::Malformed(
-                "head block past its level".into(),
-            ));
-        }
-        if self.at + len > self.window_base + self.window.len() as u64 {
-            self.refill(end, len)?;
-        }
-        let mut pos = (self.at - self.window_base) as usize;
-        let block = decode_framed_block(&self.window, &mut pos)?;
-        self.at = self.window_base + pos as u64;
-        Ok(block)
-    }
-
-    /// Read a window from `at`: at least `need` bytes, up to the level's
-    /// end.
-    fn refill(&mut self, end: u64, need: u64) -> Result<(), TermIndexError> {
-        let want = need.max(HEAD_STREAM_WINDOW_BYTES).min(end - self.at);
-        self.window = self.reader.read(self.at..self.at + want)?;
-        self.window_base = self.at;
-        Ok(())
-    }
-}
-
-/// `e`, stored relative to `ordinal_base`, renumbered through `ordinals`;
-/// `None` for a superfile that is gone.
-fn renumbered(e: &TierEntry, ordinal_base: u32, ordinals: &[Option<u32>]) -> Option<TierEntry> {
-    Some(TierEntry {
-        superfile: renumber(ordinals, ordinal_base + e.superfile)?,
-        ..*e
-    })
-}
-
-/// `e` with its key at its superfile's scoring.
-fn keyed(e: TierEntry, scoring_of: &dyn Fn(u32) -> ColumnScoring) -> KeyedEntry {
-    KeyedEntry {
-        key: scoring_of(e.superfile).key(e.tf, e.len),
-        entry: e,
-    }
-}
-
-/// One stream of a streamed fold's heap: the entry it offers and which
-/// stream offers it. Ordered so the heap pops the head order's first.
-struct StreamHead(KeyedEntry, usize);
-
-impl PartialEq for StreamHead {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-impl Eq for StreamHead {}
-impl PartialOrd for StreamHead {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for StreamHead {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Reversed: the max-heap pops the entry that comes first.
-        head_order(&other.0, &self.0).then(other.1.cmp(&self.1))
-    }
-}
-
-/// One source's level head in a merge: its levels, and a window of its
-/// slice's head object they lie in.
-struct HeadSource {
-    bytes: Bytes,
-    /// Offset of the window in the head object.
-    base: u64,
-    levels: Vec<LevelRef>,
-    /// What the ordinals in the levels are relative to: the source
-    /// layer's base.
-    ordinal_base: u32,
-}
-
-impl HeadSource {
-    /// Every entry of the source's head, renumbered through `ordinals`;
-    /// entries of superfiles that are gone are dropped.
-    fn entries(
-        &self,
-        ordinals: &[Option<u32>],
-        out: &mut Vec<TierEntry>,
-    ) -> Result<(), TermIndexError> {
-        let mut blocks: Vec<LevelBlock> = Vec::new();
-        for level in &self.levels {
-            decode_segment(
-                span_bytes(&self.bytes, self.base, level.offset, level.len)?,
-                &mut blocks,
-            )?;
-            out.extend(
-                blocks
-                    .iter()
-                    .flat_map(|b| b.entries.iter())
-                    .filter_map(|e| renumbered(e, self.ordinal_base, ordinals)),
-            );
-        }
-        Ok(())
-    }
-
-    /// A pinned head read whole after all: its levels' span.
-    fn whole(blocks: HeadBlocks) -> Result<Self, TermIndexError> {
-        let base = blocks.levels.iter().map(|l| l.offset).min().unwrap_or(0);
-        let end = blocks
-            .levels
-            .iter()
-            .map(|l| l.offset + l.len)
-            .max()
-            .unwrap_or(0);
-        Ok(Self {
-            bytes: blocks.reader.read(base..end)?,
-            base,
-            levels: blocks.levels,
-            ordinal_base: blocks.ordinal_base,
-        })
-    }
 }
 
 /// A scratch directory for a build, removed when dropped: under `root`
@@ -628,7 +308,7 @@ pub(crate) fn scratch_dir(root: Option<&Path>) -> io::Result<TempDir> {
 struct TierSource {
     /// A window of the tier object the chunks lie in, shared with the
     /// cursor that read it.
-    bytes: Bytes,
+    bytes: Arc<Vec<u8>>,
     /// Offset of the window in the tier object.
     base: u64,
     chunks: Vec<TierChunkRef>,
@@ -650,82 +330,6 @@ struct EncodedTerm {
     key: Vec<u8>,
     postings: Vec<Posting>,
     tier: Option<EncodedTier>,
-    head: Option<EncodedHead>,
-}
-
-/// A term's level head, cut and encoded, before it is placed: one segment
-/// per level, or the entries inline when few.
-struct EncodedHead {
-    floor: f32,
-    buckets: Option<BucketMaxTf>,
-    /// Each level's segment and entry count.
-    segments: Vec<(Vec<u8>, u32)>,
-    inline: Vec<TierEntry>,
-}
-
-/// Cut and encode a term's level head from `input`, plus `tier_entries`
-/// when some source has no head (a build's superfile heads, or a layer
-/// from before level heads). Entries are keyed at their superfile's
-/// scoring; the depth follows the term's document count in the layer.
-/// `None` when nothing is a candidate.
-fn encode_head(
-    input: &HeadInput,
-    tier_entries: &[TierEntry],
-    df: u64,
-    ordinals: &[Option<u32>],
-    scoring_of: &dyn Fn(u32) -> ColumnScoring,
-) -> Result<Option<EncodedHead>, TermIndexError> {
-    if input.blocked {
-        return Ok(None);
-    }
-    let mut entries: Vec<TierEntry> = input.inline.clone();
-    if input.headless {
-        entries.extend_from_slice(tier_entries);
-    }
-    for source in &input.sources {
-        source.entries(ordinals, &mut entries)?;
-    }
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    // A document a tier and a head both hold is one candidate.
-    entries.sort_unstable_by_key(|e| (e.superfile, e.doc_id));
-    entries.dedup_by_key(|e| (e.superfile, e.doc_id));
-    let candidates: Vec<KeyedEntry> = entries.into_iter().map(|e| keyed(e, scoring_of)).collect();
-    let outside = match input.headless {
-        true => input.floor.max(input.tail),
-        false => input.floor,
-    };
-    let cut = cut_head(candidates, outside, head_depth(df) as usize);
-    let (segments, inline) = match cut.entries.len() <= TIER_INLINE_MAX {
-        true => (Vec::new(), cut.entries.iter().map(|k| k.entry).collect()),
-        false => (
-            level_ranges(cut.entries.len())
-                .into_iter()
-                .map(|r| (encode_segment(&cut.entries[r.clone()]), r.len() as u32))
-                .collect(),
-            Vec::new(),
-        ),
-    };
-    Ok(Some(EncodedHead {
-        floor: cut.floor,
-        buckets: input.buckets.clone(),
-        segments,
-        inline,
-    }))
-}
-
-/// The bytes at `offset..offset + len` of an object, out of a window of it
-/// starting at `base`.
-fn span_bytes(object: &[u8], base: u64, offset: u64, len: u64) -> Result<&[u8], TermIndexError> {
-    let start = offset
-        .checked_sub(base)
-        .ok_or_else(|| TermIndexError::Malformed("tier chunk before its span".into()))?;
-    let end = start
-        .checked_add(len)
-        .filter(|end| *end <= object.len() as u64)
-        .ok_or_else(|| TermIndexError::Malformed("tier chunk past its object".into()))?;
-    Ok(&object[start as usize..end as usize])
 }
 
 /// Group, cut and encode one term's tier: each superfile keeps its best
@@ -737,22 +341,16 @@ fn encode_term(
     mut term: TermInput,
     budget: u64,
     depth: usize,
-    heads: bool,
     ordinals: &[Option<u32>],
     scoring_of: &dyn Fn(u32) -> ColumnScoring,
     splice: bool,
 ) -> Result<EncodedTerm, TermIndexError> {
-    let df: u64 = term.postings.iter().map(|p| p.df).sum();
-    // A source without a level head lends the head its tier entries, which
-    // the splice leaves undecoded.
     if splice
         && budget > 0
         && depth > 0
         && !term.sources.is_empty()
-        && !term.head.headless
-        && let Some(mut spliced) = splice_term(&mut term, budget, depth, ordinals)?
+        && let Some(spliced) = splice_term(&mut term, budget, depth, ordinals)?
     {
-        spliced.head = encode_head(&term.head, &[], df, ordinals, scoring_of)?.filter(|_| heads);
         return Ok(spliced);
     }
     for source in &term.sources {
@@ -765,10 +363,6 @@ fn encode_term(
             &mut term.entries,
         )?;
     }
-    let head = match heads {
-        true => encode_head(&term.head, &term.entries, df, ordinals, scoring_of)?,
-        false => None,
-    };
     if budget == 0 || depth == 0 || term.entries.is_empty() {
         // No tier: the postings stand on their bounds. A contribution
         // writes a tail of zero when its head held every document, and
@@ -781,7 +375,6 @@ fn encode_term(
             key: term.key,
             postings: term.postings,
             tier: None,
-            head,
         });
     }
     // One group per superfile, each keyed at that superfile's scoring and
@@ -859,7 +452,6 @@ fn encode_term(
         key: term.key,
         postings: term.postings,
         tier: Some(EncodedTier { chunks, inline }),
-        head,
     })
 }
 
@@ -894,8 +486,16 @@ fn splice_term(
     for source in &term.sources {
         let mut chunks = Vec::with_capacity(source.chunks.len());
         for chunk in &source.chunks {
+            let start = chunk
+                .offset
+                .checked_sub(source.base)
+                .ok_or_else(|| TermIndexError::Malformed("tier chunk before its span".into()))?;
+            let end = start
+                .checked_add(chunk.len)
+                .filter(|end| *end <= source.bytes.len() as u64)
+                .ok_or_else(|| TermIndexError::Malformed("tier chunk past its object".into()))?;
             chunks.push(TierChunk::open(
-                chunk_bytes(&source.bytes, source.base, chunk)?,
+                &source.bytes[start as usize..end as usize],
                 chunk.n_blocks,
             )?);
         }
@@ -1042,7 +642,6 @@ fn splice_term(
             chunks,
             inline: Vec::new(),
         }),
-        head: None,
     }))
 }
 
@@ -1147,7 +746,6 @@ impl ContributionWriter {
     /// Append one term with its head — `(row, term frequency, length
     /// bucket)` in descending key — and the tail the head leaves. Keys must
     /// arrive in strictly ascending order.
-    #[cfg(test)]
     pub(crate) fn push(
         &mut self,
         key: &[u8],
@@ -1157,25 +755,10 @@ impl ContributionWriter {
         tail: f32,
         head: &[(u32, u32, u8)],
     ) -> Result<(), TermIndexError> {
-        self.push_with_buckets(key, df, bound, location, tail, head, None)
-    }
-
-    /// [`Self::push`] with the term's per-bucket maxima, when known.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push_with_buckets(
-        &mut self,
-        key: &[u8],
-        df: u64,
-        bound: f32,
-        location: Location,
-        tail: f32,
-        head: &[(u32, u32, u8)],
-        buckets: Option<&[(u8, u32)]>,
-    ) -> Result<(), TermIndexError> {
         let mut encoded = mem::take(&mut self.head);
         encoded.clear();
         push_head(&mut encoded, head.iter().copied());
-        let pushed = self.push_encoded(key, df, bound, location, tail, &encoded, buckets);
+        let pushed = self.push_encoded(key, df, bound, location, tail, &encoded);
         self.head = encoded;
         pushed
     }
@@ -1190,7 +773,6 @@ impl ContributionWriter {
         location: Location,
         tail: f32,
         head: &[u8],
-        buckets: Option<&[(u8, u32)]>,
     ) -> Result<(), TermIndexError> {
         if self.n_terms > 0 && key <= self.prev_key.as_slice() {
             return Err(TermIndexError::Build(format!(
@@ -1212,13 +794,6 @@ impl ContributionWriter {
             },
         );
         self.record.extend_from_slice(head);
-        match buckets {
-            None => self.record.push(RECORD_BUCKETS_ABSENT),
-            Some(pairs) => {
-                self.record.push(RECORD_BUCKETS_PRESENT);
-                BucketMaxTf::encode_pairs(pairs, &mut self.record);
-            }
-        }
         self.frame.clear();
         push_varint(&mut self.frame, self.record.len() as u32);
         if self
@@ -1414,7 +989,6 @@ impl TermHeadSink for HeadSink {
                 Location::from_dict_value(facts.entry),
                 facts.tail,
                 facts.head,
-                Some(facts.buckets),
             )
             .map_err(|e| BuildError::Io(io::Error::other(e.to_string())))
     }
@@ -1522,14 +1096,7 @@ struct Record {
     key: Vec<u8>,
     posting: Posting,
     head: Vec<(u32, u32, u8)>,
-    /// `None` when the contribution did not record them.
-    buckets: Option<BucketMaxTf>,
 }
-
-/// A contribution record's flag before its per-bucket maxima: absent.
-const RECORD_BUCKETS_ABSENT: u8 = 0;
-/// The record's per-bucket maxima follow.
-const RECORD_BUCKETS_PRESENT: u8 = 1;
 
 /// Largest byte length one encoded `u64` can occupy (10 × 7 bits).
 const MAX_U64_VARINT_BYTES: usize = 10;
@@ -1617,25 +1184,10 @@ impl ContributionReader {
             let posting = read_posting(&self.buf, &mut at)?;
             let head =
                 read_head(&self.buf, &mut at).ok_or_else(|| malformed("head count or entry"))?;
-            let flag = *self
-                .buf
-                .get(at)
-                .ok_or_else(|| malformed("bucket maxima flag"))?;
-            at += 1;
-            let buckets = match flag {
-                RECORD_BUCKETS_ABSENT => None,
-                RECORD_BUCKETS_PRESENT => Some(BucketMaxTf::decode(&self.buf, &mut at)?),
-                _ => return Err(malformed("bucket maxima flag")),
-            };
             if at != self.buf.len() {
                 return Err(malformed("record: trailing bytes"));
             }
-            return Ok(Some(Record {
-                key,
-                posting,
-                head,
-                buckets,
-            }));
+            return Ok(Some(Record { key, posting, head }));
         }
     }
 }
@@ -1683,83 +1235,6 @@ impl Ord for MergeHead {
     }
 }
 
-/// A slice object past this size moves to a scratch file when the build
-/// spills: a common term's level head is gigabytes on a large table, and
-/// the object holding it is cut only after the term is written.
-/// Small under test, so a fixture's objects take the spilled path.
-const OBJECT_SPILL_BYTES: usize = if cfg!(test) { 4 << 10 } else { 64 << 20 };
-
-/// The open slice's object as it grows — its terms' tier chunks and head
-/// levels — hashed as it is written: in memory, or past
-/// [`OBJECT_SPILL_BYTES`] in a scratch file when the build spills.
-struct ObjectBuffer {
-    mem: Vec<u8>,
-    file: Option<(BufWriter<File>, PathBuf)>,
-    hasher: blake3::Hasher,
-    len: u64,
-}
-
-/// A finished slice object: resident, or in the scratch file it was
-/// spilled to.
-enum ObjectBytes {
-    Resident(Vec<u8>),
-    File(PathBuf, u64),
-}
-
-impl ObjectBuffer {
-    fn new() -> Self {
-        Self {
-            mem: Vec::new(),
-            file: None,
-            hasher: blake3::Hasher::new(),
-            len: 0,
-        }
-    }
-
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// Append `bytes`, moving to a file under `spill` once past the
-    /// threshold when there is one.
-    fn write(&mut self, bytes: &[u8], spill: Option<&TempDir>) -> io::Result<()> {
-        self.hasher.update(bytes);
-        self.len += bytes.len() as u64;
-        if let Some((file, _)) = &mut self.file {
-            return file.write_all(bytes);
-        }
-        self.mem.extend_from_slice(bytes);
-        if self.mem.len() > OBJECT_SPILL_BYTES
-            && let Some(dir) = spill
-        {
-            let path = dir.path().join(format!("object-{}", Uuid::new_v4()));
-            let mut file = BufWriter::new(File::create(&path)?);
-            file.write_all(&self.mem)?;
-            self.mem = Vec::new();
-            self.file = Some((file, path));
-        }
-        Ok(())
-    }
-
-    /// The object's hash and bytes, `None` when nothing was written; the
-    /// buffer is left empty.
-    fn finish(&mut self) -> io::Result<Option<(ContentHash, ObjectBytes)>> {
-        let done = mem::replace(self, Self::new());
-        if done.len == 0 {
-            return Ok(None);
-        }
-        let hash = ContentHash(*done.hasher.finalize().as_bytes());
-        let bytes = match done.file {
-            None => ObjectBytes::Resident(done.mem),
-            Some((file, path)) => {
-                file.into_inner().map_err(|e| e.into_error())?.sync_data()?;
-                ObjectBytes::File(path, done.len)
-            }
-        };
-        Ok(Some((hash, bytes)))
-    }
-}
-
 /// The slice under construction.
 struct SliceBuilder {
     /// Keys arrive in order from the merge, so the dictionary streams into
@@ -1783,18 +1258,17 @@ impl SliceBuilder {
     }
 
     fn add(&mut self, key: &[u8], run: &[u8]) {
-        let at = self.postings.len() as u64;
-        let len = push_checked_run(&mut self.postings, run);
         self.dict
             .insert_sorted(
                 key,
                 DictEntry::Pfor {
-                    metadata_offset: at,
-                    postings_length: len as u32,
+                    metadata_offset: self.postings.len() as u64,
+                    postings_length: run.len() as u32,
                     short: false,
                 },
             )
             .expect("Vec sink cannot fail");
+        self.postings.extend_from_slice(run);
         if self.first_key.is_none() {
             self.first_key = Some(key.to_vec());
         }
@@ -1815,7 +1289,7 @@ impl SliceBuilder {
     fn finish(self, tier: Option<ContentHash>) -> Option<(SliceRef, Vec<u8>)> {
         let first_key = self.first_key?;
         let dict = self.dict.finish().expect("Vec sink cannot fail");
-        let (bytes, index_end) = encode_slice(&dict, &self.postings);
+        let bytes = encode_slice(&dict, &self.postings);
         let content_hash = ContentHash::of(&bytes);
         Some((
             SliceRef {
@@ -1824,7 +1298,6 @@ impl SliceBuilder {
                 content_hash,
                 tier,
                 len: bytes.len() as u64,
-                index_end,
             },
             bytes,
         ))
@@ -1836,9 +1309,8 @@ impl SliceBuilder {
 /// bytes.
 struct LayerWriter {
     current: SliceBuilder,
-    /// The open slice's object so far: its terms' tier chunks and head
-    /// levels back to back.
-    current_tier: ObjectBuffer,
+    /// The open slice's tier object so far: its terms' chunks back to back.
+    current_tier: Vec<u8>,
     slices: Vec<SliceRef>,
     slice_bytes: Vec<(ContentHash, BuiltBytes)>,
     /// Where each cut slice and its tier object go at once, when set: in
@@ -1855,8 +1327,6 @@ struct LayerWriter {
     spill: Option<Arc<TempDir>>,
     target_bytes: usize,
     tier_entries_per_term: u64,
-    /// Whether terms keep level heads.
-    level_heads: bool,
     /// Entries a superfile keeps per term.
     head_depth: usize,
     /// The scoring an entry is keyed at, by superfile ordinal and column.
@@ -1908,7 +1378,7 @@ impl LayerWriter {
         };
         Ok(Self {
             current: SliceBuilder::new(),
-            current_tier: ObjectBuffer::new(),
+            current_tier: Vec::new(),
             slices: Vec::new(),
             slice_bytes: Vec::new(),
             tier_bytes: Vec::new(),
@@ -1917,7 +1387,6 @@ impl LayerWriter {
             spill,
             target_bytes: policy.slice_target_bytes,
             tier_entries_per_term: policy.tier_entries_per_term,
-            level_heads: policy.level_heads,
             head_depth: policy.head_depth_per_superfile.min(HEAD_DEPTH_MAX),
             scoring,
             pending: Vec::new(),
@@ -1957,6 +1426,16 @@ impl LayerWriter {
         }
     }
 
+    /// Append one term, first cutting the slice when the run would push it
+    /// past the target.
+    fn add(&mut self, key: &[u8], run: &[u8]) -> Result<(), TermIndexError> {
+        if self.cuts_before(run.len()) {
+            self.cut()?;
+        }
+        self.current.add(key, run);
+        Ok(())
+    }
+
     /// Whether a run of `run_len` bytes starts a new slice.
     fn cuts_before(&self, run_len: usize) -> bool {
         self.current.n_terms > 0 && self.current.encoded_bytes() + run_len > self.target_bytes
@@ -1965,7 +1444,7 @@ impl LayerWriter {
     /// The chunk list `chunks` get at the end of the open slice's tier
     /// object.
     fn refs_at(&self, chunks: &[EncodedChunk]) -> Vec<TierChunkRef> {
-        let mut at = self.current_tier.len();
+        let mut at = self.current_tier.len() as u64;
         chunks
             .iter()
             .map(|c| {
@@ -1982,11 +1461,10 @@ impl LayerWriter {
 
     /// Place `chunks` at the end of the open slice's tier object, where
     /// [`Self::refs_at`] named them.
-    fn place_chunks(&mut self, chunks: &[EncodedChunk]) -> io::Result<()> {
+    fn place_chunks(&mut self, chunks: &[EncodedChunk]) {
         for c in chunks {
-            self.current_tier.write(&c.bytes, self.spill.as_deref())?;
+            self.current_tier.extend_from_slice(&c.bytes);
         }
-        Ok(())
     }
 
     /// Queue one term with its postings (ascending superfile) and the tier
@@ -1998,10 +1476,9 @@ impl LayerWriter {
         postings: Vec<Posting>,
         entries: Vec<TierEntry>,
         sources: Vec<TierSource>,
-        head: HeadInput,
     ) -> Result<(), TermIndexError> {
         self.stats.terms += 1;
-        self.pending_entries += entries.len() + head.n_entries();
+        self.pending_entries += entries.len();
         for source in &sources {
             self.pending_entries += source
                 .chunks
@@ -2014,7 +1491,6 @@ impl LayerWriter {
             postings,
             entries,
             sources,
-            head,
         });
         if self.pending_entries >= ENCODE_BATCH_ENTRIES || self.pending.len() >= ENCODE_BATCH_TERMS
         {
@@ -2032,7 +1508,6 @@ impl LayerWriter {
         self.pending_entries = 0;
         let budget = self.tier_entries_per_term;
         let depth = self.head_depth;
-        let heads = self.keeps_heads();
         let splice = self.splice;
         let ordinals = Arc::clone(&self.ordinals);
         let scoring = Arc::clone(&self.scoring);
@@ -2042,7 +1517,6 @@ impl LayerWriter {
                 term,
                 budget,
                 depth,
-                heads,
                 &ordinals,
                 &|ordinal| scoring(ordinal, column),
                 splice,
@@ -2068,187 +1542,23 @@ impl LayerWriter {
         Ok(())
     }
 
-    /// Write one encoded term: its tier chunks, then its head's level
-    /// segments, go in the object of the slice the term lands in, so a cut
-    /// moves them to the fresh slice's object.
+    /// Write one encoded term: its chunks go in the tier object of the slice
+    /// the term lands in, so a cut moves them to the fresh slice's object.
     fn add_encoded(&mut self, term: EncodedTerm) -> Result<(), TermIndexError> {
-        let mut run = self.encode_placed(&term);
+        let Some(encoded) = term.tier else {
+            return self.add(&term.key, &encode_run(None, &term.postings));
+        };
+        let mut tier = TierRef {
+            chunks: self.refs_at(&encoded.chunks),
+            inline: encoded.inline,
+        };
+        let mut run = encode_run(Some(&tier), &term.postings);
         if self.cuts_before(run.len()) {
             self.cut()?;
-            run = self.encode_placed(&term);
+            tier.chunks = self.refs_at(&encoded.chunks);
+            run = encode_run(Some(&tier), &term.postings);
         }
-        if let Some(tier) = &term.tier {
-            self.place_chunks(&tier.chunks)?;
-        }
-        if let Some(head) = &term.head {
-            for (segment, _) in &head.segments {
-                self.current_tier.write(segment, self.spill.as_deref())?;
-            }
-        }
-        self.current.add(&term.key, &run);
-        Ok(())
-    }
-
-    /// `term`'s run with its tier chunks and head levels named where they
-    /// would land at the end of the open slice's object.
-    fn encode_placed(&self, term: &EncodedTerm) -> Vec<u8> {
-        let tier = term.tier.as_ref().map(|t| TierRef {
-            chunks: self.refs_at(&t.chunks),
-            inline: t.inline.clone(),
-        });
-        let head = term.head.as_ref().map(|h| {
-            let mut at = self.current_tier.len()
-                + term
-                    .tier
-                    .as_ref()
-                    .map_or(0, |t| t.chunks.iter().map(|c| c.bytes.len() as u64).sum());
-            HeadRef {
-                floor: h.floor,
-                buckets: h.buckets.clone(),
-                levels: h
-                    .segments
-                    .iter()
-                    .map(|(bytes, n_entries)| {
-                        let level = LevelRef {
-                            offset: at,
-                            len: bytes.len() as u64,
-                            n_entries: *n_entries,
-                        };
-                        at += level.len;
-                        level
-                    })
-                    .collect(),
-                inline: h.inline.clone(),
-            }
-        });
-        encode_run(tier.as_ref(), head.as_ref(), &term.postings)
-    }
-
-    /// Encode one term here, on the writer's thread, as a batch would.
-    fn encode_now(&self, term: TermInput) -> Result<EncodedTerm, TermIndexError> {
-        let column = FieldId::of_term_key(&term.key).unwrap_or(FieldId(u32::MAX));
-        encode_term(
-            term,
-            self.tier_entries_per_term,
-            self.head_depth,
-            self.keeps_heads(),
-            &self.ordinals,
-            &|ordinal| (self.scoring)(ordinal, column),
-            self.splice,
-        )
-    }
-
-    /// Whether this writer keeps level heads at all (see `encode_term`).
-    fn keeps_heads(&self) -> bool {
-        self.level_heads
-    }
-
-    /// Write a term whose level head is folded a block at a time: `next`
-    /// yields the merged candidates in head order, of which the first
-    /// `depth` are written as levels straight into the open slice's object
-    /// after the term's tier chunks. The term starts a slice of its own
-    /// when the open one has terms, so its head never lands in an object
-    /// cut before its run. `floor` bounds what the sources left out of
-    /// their heads; the first candidate past `depth` raises it.
-    fn add_streamed_term(
-        &mut self,
-        term: EncodedTerm,
-        depth: usize,
-        mut floor: f32,
-        buckets: Option<BucketMaxTf>,
-        mut next: impl FnMut() -> Result<Option<KeyedEntry>, TermIndexError>,
-    ) -> Result<(), TermIndexError> {
-        self.flush_pending()?;
-        if self.current.n_terms > 0 {
-            self.cut()?;
-        }
-        let tier = term.tier.as_ref().map(|t| TierRef {
-            chunks: self.refs_at(&t.chunks),
-            inline: t.inline.clone(),
-        });
-        if let Some(t) = &term.tier {
-            self.place_chunks(&t.chunks)?;
-        }
-        // A head of a few entries rides in the run, as a batch writes it.
-        let mut first: Vec<KeyedEntry> = Vec::with_capacity(TIER_INLINE_MAX + 1);
-        while first.len() <= TIER_INLINE_MAX && first.len() < depth {
-            match next()? {
-                Some(e) => first.push(e),
-                None => break,
-            }
-        }
-        // No candidate survived the renumbering: no head, as a batch has.
-        if first.is_empty() {
-            let run = encode_run(tier.as_ref(), None, &term.postings);
-            self.current.add(&term.key, &run);
-            return Ok(());
-        }
-        let mut levels = Vec::new();
-        let mut inline = Vec::new();
-        let complete_inline = first.len() <= TIER_INLINE_MAX;
-        if complete_inline {
-            if first.len() == depth
-                && let Some(e) = next()?
-            {
-                floor = floor.max(e.key);
-            }
-            inline = first.iter().map(|k| k.entry).collect();
-        } else {
-            let (mut block, mut body, mut framed) =
-                (Vec::with_capacity(BLOCK_ENTRIES), Vec::new(), Vec::new());
-            let (mut written, mut level_start_n, mut level_size) = (0usize, 0usize, LEVEL0_ENTRIES);
-            let mut level_start = self.current_tier.len();
-            let mut pending = first.into_iter();
-            loop {
-                let e = match pending.next() {
-                    Some(e) => Some(e),
-                    None => next()?,
-                };
-                let Some(e) = e else { break };
-                if written == depth {
-                    floor = floor.max(e.key);
-                    break;
-                }
-                block.push(e);
-                written += 1;
-                let level_full = written - level_start_n == level_size;
-                if block.len() == BLOCK_ENTRIES || level_full {
-                    framed.clear();
-                    push_framed_block(&block, &mut body, &mut framed);
-                    self.current_tier.write(&framed, self.spill.as_deref())?;
-                    block.clear();
-                }
-                if level_full {
-                    levels.push(LevelRef {
-                        offset: level_start,
-                        len: self.current_tier.len() - level_start,
-                        n_entries: level_size as u32,
-                    });
-                    level_start = self.current_tier.len();
-                    level_start_n = written;
-                    level_size *= LEVEL_GROWTH;
-                }
-            }
-            if !block.is_empty() {
-                framed.clear();
-                push_framed_block(&block, &mut body, &mut framed);
-                self.current_tier.write(&framed, self.spill.as_deref())?;
-            }
-            if written > level_start_n {
-                levels.push(LevelRef {
-                    offset: level_start,
-                    len: self.current_tier.len() - level_start,
-                    n_entries: (written - level_start_n) as u32,
-                });
-            }
-        }
-        let head = HeadRef {
-            floor,
-            buckets,
-            levels,
-            inline,
-        };
-        let run = encode_run(tier.as_ref(), Some(&head), &term.postings);
+        self.place_chunks(&encoded.chunks);
         self.current.add(&term.key, &run);
         Ok(())
     }
@@ -2258,29 +1568,14 @@ impl LayerWriter {
     /// hash, as [`tier_path`] places them for a merge.
     fn cut(&mut self) -> Result<(), TermIndexError> {
         let started = Instant::now();
-        let object = self.current_tier.finish()?;
-        let tier = object.as_ref().map(|(hash, _)| *hash);
+        let tier_bytes = (!self.current_tier.is_empty()).then(|| mem::take(&mut self.current_tier));
+        let tier = tier_bytes.as_ref().map(|bytes| ContentHash::of(bytes));
         if let Some((reference, bytes)) =
             mem::replace(&mut self.current, SliceBuilder::new()).finish(tier)
         {
             let stem = reference.content_hash.to_hex();
-            if let Some((hash, bytes)) = object {
-                let name = format!("{stem}.{TIER_FILE_EXTENSION}");
-                let kept = match bytes {
-                    ObjectBytes::Resident(bytes) => self.keep(&name, bytes)?,
-                    ObjectBytes::File(path, len) => {
-                        let dir = self.spill.as_ref().ok_or_else(|| {
-                            TermIndexError::Build("a spilled object without its scratch".into())
-                        })?;
-                        let named = dir.path().join(&name);
-                        fs::rename(&path, &named)?;
-                        BuiltBytes::Spilled {
-                            _dir: Arc::clone(dir),
-                            path: named,
-                            len: len as usize,
-                        }
-                    }
-                };
+            if let (Some(hash), Some(bytes)) = (tier, tier_bytes) {
+                let kept = self.keep(&format!("{stem}.{TIER_FILE_EXTENSION}"), bytes)?;
                 hand_over(
                     self.sink.as_ref(),
                     self.keeps_sent,
@@ -2386,11 +1681,10 @@ pub(crate) fn build(
 /// ordinals continue from `base`'s superfile count. Onto an empty root this
 /// is a full build: one layer, ordinals from zero.
 ///
-/// A change to what this writes reaches an existing table's next commit at
-/// once, in the layer the commit adds; its older layers change only as
-/// folds rewrite them, since optimize skips the rebuild when the index
-/// already has a full build's shape. Roots from version 3 on, and their
-/// slices, still load, and are read as their layout allows.
+/// Optimize skips the rebuild when the current index already has a full
+/// build's shape, so a change to what this writes reaches existing tables
+/// only if it also bumps `ROOT_FORMAT_VERSION`: an old root then fails to
+/// load and is rebuilt.
 #[cfg_attr(
     feature = "detailed-tracing",
     tracing::instrument(skip_all, fields(inputs = contributions.len()))
@@ -2508,7 +1802,8 @@ fn build_range(
 ) -> Result<MergedLayer, TermIndexError> {
     let mut readers = Vec::with_capacity(contributions.len());
     let mut heap: BinaryHeap<Reverse<MergeHead>> = BinaryHeap::new();
-    let mut pending: Vec<Option<PendingRecord>> = Vec::with_capacity(contributions.len());
+    let mut pending: Vec<Option<(Posting, Vec<(u32, u32, u8)>)>> =
+        Vec::with_capacity(contributions.len());
     for (ordinal, c) in contributions.iter().enumerate() {
         let reaches = c
             .marks
@@ -2530,7 +1825,7 @@ fn build_range(
         match rd.next_in(start, end)? {
             Some(rec) => {
                 heap.push(Reverse(MergeHead::new(rec.key, ordinal as u32)));
-                pending.push(Some((rec.posting, rec.head, rec.buckets)));
+                pending.push(Some((rec.posting, rec.head)));
             }
             None => pending.push(None),
         }
@@ -2541,7 +1836,6 @@ fn build_range(
     writer.sink = sink.cloned();
     let mut run: Vec<Posting> = Vec::new();
     let mut entries: Vec<TierEntry> = Vec::new();
-    let mut head_input = HeadInput::default();
     let (mut n_terms, mut n_postings) = (0u64, 0u64);
 
     while let Some(Reverse(head)) = heap.pop() {
@@ -2551,18 +1845,14 @@ fn build_range(
         n_terms += 1;
         let mut take = |ordinal: u32,
                         run: &mut Vec<Posting>,
-                        head_input: &mut HeadInput,
-                        pending: &mut Vec<Option<PendingRecord>>,
+                        pending: &mut Vec<Option<(Posting, Vec<(u32, u32, u8)>)>>,
                         readers: &mut Vec<Option<ContributionReader>>,
                         heap: &mut BinaryHeap<Reverse<MergeHead>>|
          -> Result<(), TermIndexError> {
-            let (mut p, h, buckets) = pending[ordinal as usize]
+            let (mut p, h) = pending[ordinal as usize]
                 .take()
                 .expect("pending posting for heap head");
             p.superfile = ordinal;
-            // A superfile's head is a candidate for the layer's; its tail
-            // bounds what it left out.
-            head_input.add_headless([p.tail].into_iter(), buckets.as_ref());
             entries.extend(h.iter().map(|&(doc_id, tf, len)| TierEntry {
                 superfile: p.superfile,
                 doc_id,
@@ -2576,14 +1866,13 @@ fn build_range(
                 .next_in(None, end)?
             {
                 heap.push(Reverse(MergeHead::new(next.key, ordinal)));
-                pending[ordinal as usize] = Some((next.posting, next.head, next.buckets));
+                pending[ordinal as usize] = Some((next.posting, next.head));
             }
             Ok(())
         };
         take(
             head.ordinal,
             &mut run,
-            &mut head_input,
             &mut pending,
             &mut readers,
             &mut heap,
@@ -2596,7 +1885,6 @@ fn build_range(
             take(
                 next.ordinal,
                 &mut run,
-                &mut head_input,
                 &mut pending,
                 &mut readers,
                 &mut heap,
@@ -2614,7 +1902,6 @@ fn build_range(
             mem::take(&mut run),
             mem::take(&mut entries),
             Vec::new(),
-            mem::take(&mut head_input),
         )?;
     }
     let (layer, slices, tiers, _) = writer.finish()?;
@@ -2627,10 +1914,6 @@ fn build_range(
     })
 }
 
-/// A contribution record waiting on the merge heap: its posting, its
-/// superfile head and its per-bucket maxima.
-type PendingRecord = (Posting, Vec<(u32, u32, u8)>, Option<BucketMaxTf>);
-
 /// Terms a merge cursor decodes from a slice at a time, so a cursor holds
 /// one slice's bytes and a batch of decoded runs rather than the whole
 /// slice decoded.
@@ -2641,20 +1924,13 @@ const MERGE_BATCH_TERMS: usize = 4096;
 /// alone is larger is still decoded whole.
 const MERGE_BATCH_BYTES: usize = (FOLD_CURSOR_BYTES / 2) as usize;
 
-/// Where a merge reads a slice from.
-#[derive(Debug, Clone)]
-pub(crate) enum SliceSource {
-    /// The slice's bytes as downloaded or spilled, its tier object beside it.
-    Local(PathBuf),
-    /// Fetched from storage as the merge reaches it.
-    Remote(RemoteSlice),
-}
-
-/// A slice, with the key range its layer records for it, so a merge can be
-/// range-cut and its sources selected without opening a slice.
+/// A slice on local disk, with the key range its layer records for it,
+/// so a merge can be range-cut and its sources selected without opening
+/// a slice.
 #[derive(Debug, Clone)]
 pub(crate) struct SliceFile {
-    pub(crate) source: SliceSource,
+    /// The slice's bytes, as downloaded or spilled.
+    pub(crate) path: PathBuf,
     /// Smallest key the slice holds.
     pub(crate) first_key: Vec<u8>,
     /// Largest key the slice holds.
@@ -2662,19 +1938,6 @@ pub(crate) struct SliceFile {
     /// What the ordinals stored in the slice are relative to: its layer's
     /// base.
     pub(crate) base: u32,
-}
-
-impl SliceFile {
-    /// The slice's bytes and its tier object's, zero for a slice without one.
-    fn lens(&self) -> io::Result<(u64, u64)> {
-        match &self.source {
-            SliceSource::Remote(remote) => Ok((remote.len, remote.tier_len)),
-            SliceSource::Local(path) => Ok((
-                fs::metadata(path)?.len(),
-                fs::metadata(path.with_extension(TIER_FILE_EXTENSION)).map_or(0, |m| m.len()),
-            )),
-        }
-    }
 }
 
 /// `path`'s bytes, mapped read-only; empty for an empty file, which cannot
@@ -2690,15 +1953,13 @@ fn map_file(path: &Path) -> io::Result<Bytes> {
     Ok(Bytes::from_owner(map))
 }
 
-/// Reads one layer's slices term by term in key order, from local disk or
-/// streamed from storage.
+/// Reads one layer's slices, already on local disk, term by term in key
+/// order.
 pub(super) struct LayerCursor {
     /// What the ordinals in the files are relative to: their layer's base.
     base: u32,
-    /// Slices not opened yet, in key order.
-    files: VecDeque<SliceFile>,
-    /// The next streamed slice, fetched while this one is read.
-    next_fetch: Option<JoinHandle<Result<Bytes, TermIndexError>>>,
+    /// Slice files not opened yet, in key order.
+    files: VecDeque<PathBuf>,
     /// The open slice's bytes, mapped rather than read, so the many cursors
     /// a merge of many layers keeps open hold their slices in page cache,
     /// which the kernel can drop and read back, not in the heap; empty
@@ -2710,21 +1971,10 @@ pub(super) struct LayerCursor {
     tier: Option<(File, u64)>,
     /// Where the open slice's tier object sits (see [`tier_path`]).
     tier_file: Option<PathBuf>,
-    /// The open slice when streamed.
-    remote: Option<RemoteSlice>,
-    /// The streamed tier window after the one last read, fetched while
-    /// the merge reads that one: where it starts and its length.
-    next_window: Option<(u64, u64, JoinHandle<Result<Bytes, TermIndexError>>)>,
-    /// Bytes the next streamed tier window asks for: doubled each time the
-    /// window fetched ahead serves, from `remote_window_min` up to
-    /// `remote_window_max`.
-    remote_window: u64,
-    remote_window_min: u64,
-    remote_window_max: u64,
     /// The window of the tier object last read, and where it starts. A
     /// slice's chunks lie in key order, so a merge reads the object front
     /// to back and one window serves the terms that fall in it.
-    window: Bytes,
+    window: Arc<Vec<u8>>,
     window_base: u64,
     /// Least bytes a window holds.
     window_bytes: u64,
@@ -2743,38 +1993,25 @@ pub(super) struct LayerCursor {
     read_secs: f64,
 }
 
-impl Drop for LayerCursor {
-    fn drop(&mut self) {
-        self.abort_fetches();
-    }
-}
-
 impl LayerCursor {
     /// A cursor over `files` in key order, yielding the keys in
     /// `start..end` (either bound open when `None`), reading tier objects
-    /// in windows of at least the policy's tier read window, and streamed
-    /// ones in the policy's remote windows.
+    /// in windows of at least `window_bytes`.
     pub(super) fn new(
         files: &[SliceFile],
         start: Option<&[u8]>,
         end: Option<&[u8]>,
-        policy: &BuildPolicy,
+        window_bytes: u64,
     ) -> Self {
         Self {
             base: files.first().map_or(0, |f| f.base),
-            files: files.iter().cloned().collect(),
-            next_fetch: None,
-            remote: None,
-            next_window: None,
-            remote_window: policy.remote_tier_window_bytes,
-            remote_window_min: policy.remote_tier_window_bytes,
-            remote_window_max: policy.remote_tier_window_max_bytes,
+            files: files.iter().map(|f| f.path.clone()).collect(),
             bytes: Bytes::new(),
             tier: None,
             tier_file: None,
-            window: Bytes::new(),
+            window: Arc::new(Vec::new()),
             window_base: 0,
-            window_bytes: policy.tier_read_window_bytes,
+            window_bytes,
             batch: VecDeque::new(),
             last_key: None,
             start: start.map(<[u8]>::to_vec),
@@ -2793,16 +2030,6 @@ impl LayerCursor {
             .sum()
     }
 
-    /// Stop the fetches started ahead of the merge.
-    fn abort_fetches(&mut self) {
-        if let Some(fetch) = self.next_fetch.take() {
-            fetch.abort();
-        }
-        if let Some((_, _, fetch)) = self.next_window.take() {
-            fetch.abort();
-        }
-    }
-
     /// The next term and its run, `None` once every slice is read or the
     /// range's end is reached.
     pub(super) fn next(&mut self) -> Result<Option<(Vec<u8>, Run)>, TermIndexError> {
@@ -2817,7 +2044,6 @@ impl LayerCursor {
                     // files after it belongs to it.
                     self.batch.clear();
                     self.files.clear();
-                    self.abort_fetches();
                     self.bytes = Bytes::new();
                     return Ok(None);
                 }
@@ -2845,39 +2071,15 @@ impl LayerCursor {
                     continue;
                 }
             }
-            let Some(file) = self.files.pop_front() else {
+            let Some(path) = self.files.pop_front() else {
                 return Ok(None);
             };
-            // The tier window fetched ahead was the last slice's.
-            if let Some((_, _, fetch)) = self.next_window.take() {
-                fetch.abort();
-            }
-            self.remote_window = self.remote_window_min;
-            match file.source {
-                SliceSource::Remote(remote) => {
-                    let fetch = match self.next_fetch.take() {
-                        Some(fetch) => fetch,
-                        None => remote.spawn_fetch(),
-                    };
-                    self.bytes = remote.wait(fetch)?;
-                    self.next_fetch = self.files.front().and_then(|next| match &next.source {
-                        SliceSource::Remote(remote) => Some(remote.spawn_fetch()),
-                        SliceSource::Local(_) => None,
-                    });
-                    self.read_secs += started.elapsed().as_secs_f64();
-                    self.tier_file = None;
-                    self.remote = Some(remote);
-                }
-                SliceSource::Local(path) => {
-                    self.bytes = map_file(&path)?;
-                    self.decode_secs += started.elapsed().as_secs_f64();
-                    self.tier_file = Some(path.with_extension(TIER_FILE_EXTENSION));
-                    self.remote = None;
-                }
-            }
+            self.bytes = map_file(&path)?;
+            self.decode_secs += started.elapsed().as_secs_f64();
             self.tier = None;
-            self.window = Bytes::new();
+            self.window = Arc::new(Vec::new());
             self.window_base = 0;
+            self.tier_file = Some(path.with_extension(TIER_FILE_EXTENSION));
             self.last_key = None;
         }
     }
@@ -2887,31 +2089,10 @@ impl LayerCursor {
     /// them, else from a fresh window of at least `window_bytes` starting
     /// at them. A run with a tier always comes from a slice that has one,
     /// so a missing file is an error, not an empty tier.
-    ///
-    /// A streamed window is not checked against the object's hash, which
-    /// covers only the whole object, so every block of `chunks` is checked
-    /// against its CRC before the merge decodes or carries it.
-    fn tier_span(&mut self, chunks: &[TierChunkRef]) -> Result<(Bytes, u64), TermIndexError> {
-        let (bytes, base) = self.read_tier_span(chunks)?;
-        if self.remote.is_some() {
-            for chunk in chunks {
-                TierChunk::verify(chunk_bytes(&bytes, base, chunk)?, chunk.n_blocks)?;
-            }
-        }
-        Ok((bytes, base))
-    }
-
-    /// The open slice's object, pinned for a head read past this term.
-    fn object_reader(&self) -> Option<ObjectReader> {
-        match (&self.remote, &self.tier_file) {
-            (Some(remote), _) => Some(ObjectReader::Remote(remote.clone())),
-            (None, Some(path)) => Some(ObjectReader::Local(path.clone())),
-            (None, None) => None,
-        }
-    }
-
-    /// [`LayerCursor::tier_span`] before the streamed chunks are checked.
-    fn read_tier_span(&mut self, chunks: &[TierChunkRef]) -> Result<(Bytes, u64), TermIndexError> {
+    fn tier_span(
+        &mut self,
+        chunks: &[TierChunkRef],
+    ) -> Result<(Arc<Vec<u8>>, u64), TermIndexError> {
         let base = chunks.iter().map(|c| c.offset).min().unwrap_or(0);
         let end = chunks
             .iter()
@@ -2919,66 +2100,9 @@ impl LayerCursor {
             .ok_or_else(|| TermIndexError::Malformed("tier chunk range".into()))?;
         let window_end = self.window_base + self.window.len() as u64;
         if base >= self.window_base && end <= window_end {
-            return Ok((self.window.clone(), self.window_base));
+            return Ok((Arc::clone(&self.window), self.window_base));
         }
         let started = Instant::now();
-        if let Some(remote) = &self.remote {
-            let total = remote.tier_len;
-            if end > total {
-                return Err(TermIndexError::Malformed(
-                    "tier chunk past its object".into(),
-                ));
-            }
-            let window = self.window_bytes.max(self.remote_window);
-            // The window fetched ahead serves when it holds the chunks, joined
-            // to the current window's tail when the chunks start there; else
-            // it is dropped unread and they are fetched now.
-            let ahead = match self.next_window.take() {
-                Some((at, len, fetch)) if at <= base && end <= at + len => {
-                    Some((at, remote.wait(fetch)?))
-                }
-                Some((at, len, fetch))
-                    if at == window_end
-                        && base >= self.window_base
-                        && base < window_end
-                        && end <= at + len =>
-                {
-                    let tail = &self.window[(base - self.window_base) as usize..];
-                    let next = remote.wait(fetch)?;
-                    let mut joined = Vec::with_capacity(tail.len() + next.len());
-                    joined.extend_from_slice(tail);
-                    joined.extend_from_slice(&next);
-                    Some((base, Bytes::from(joined)))
-                }
-                Some((_, _, fetch)) => {
-                    fetch.abort();
-                    None
-                }
-                None => None,
-            };
-            let (at, bytes) = match ahead {
-                Some((at, bytes)) if end <= at + bytes.len() as u64 => {
-                    self.remote_window = (self.remote_window * 2).min(self.remote_window_max);
-                    (at, bytes)
-                }
-                _ => {
-                    let want = (end - base).max(window).min(total - base);
-                    (
-                        base,
-                        remote.wait(remote.spawn_tier_range(base..base + want))?,
-                    )
-                }
-            };
-            let next = at + bytes.len() as u64;
-            if next < total {
-                let end = (next + self.window_bytes.max(self.remote_window)).min(total);
-                self.next_window = Some((next, end - next, remote.spawn_tier_range(next..end)));
-            }
-            self.window = bytes;
-            self.window_base = at;
-            self.read_secs += started.elapsed().as_secs_f64();
-            return Ok((self.window.clone(), at));
-        }
         if self.tier.is_none() {
             let path = self
                 .tier_file
@@ -2998,10 +2122,10 @@ impl LayerCursor {
         let mut bytes = vec![0u8; want as usize];
         file.seek(SeekFrom::Start(base))?;
         file.read_exact(&mut bytes)?;
-        self.window = Bytes::from(bytes);
+        self.window = Arc::new(bytes);
         self.window_base = base;
         self.read_secs += started.elapsed().as_secs_f64();
-        Ok((self.window.clone(), base))
+        Ok((Arc::clone(&self.window), base))
     }
 }
 
@@ -3035,11 +2159,6 @@ pub(crate) fn rebase_run(run: &mut Run, base: u32) {
             e.superfile += base;
         }
     }
-    if let Some(head) = &mut run.head {
-        for e in &mut head.inline {
-            e.superfile += base;
-        }
-    }
 }
 
 /// The per-ordinal scoring of a build's contributions, ordinals counted
@@ -3054,16 +2173,6 @@ fn scoring_lookup(table: Arc<Vec<BTreeMap<FieldId, ColumnScoring>>>, base: u32) 
     })
 }
 
-/// The bytes of `chunk` in `object`, a span of its tier object starting
-/// at offset `base`.
-fn chunk_bytes<'a>(
-    object: &'a [u8],
-    base: u64,
-    chunk: &TierChunkRef,
-) -> Result<&'a [u8], TermIndexError> {
-    span_bytes(object, base, chunk.offset, chunk.len)
-}
-
 /// Every entry of `chunks` in `object`, renumbered through `ordinals`;
 /// entries of superfiles that are gone are dropped.
 fn tier_entries(
@@ -3076,7 +2185,15 @@ fn tier_entries(
 ) -> Result<(), TermIndexError> {
     let mut block = Vec::new();
     for chunk in chunks {
-        let bytes = chunk_bytes(object, base, chunk)?;
+        let start = chunk
+            .offset
+            .checked_sub(base)
+            .ok_or_else(|| TermIndexError::Malformed("tier chunk before its span".into()))?;
+        let end = start
+            .checked_add(chunk.len)
+            .filter(|end| *end <= object.len() as u64)
+            .ok_or_else(|| TermIndexError::Malformed("tier chunk past its object".into()))?;
+        let bytes = &object[start as usize..end as usize];
         block.clear();
         TierChunk::open(bytes, chunk.n_blocks)?.entries(&mut block)?;
         out.extend(block.iter().filter_map(|e| {
@@ -3200,15 +2317,9 @@ fn run_ranges(
             let slots: Vec<Mutex<Option<Result<MergedLayer, TermIndexError>>>> =
                 ranges.iter().map(|_| Mutex::new(None)).collect();
             let one = &one;
-            let failed = &AtomicBool::new(false);
             pool.in_place_scope(|scope| {
                 for ((start, end), slot) in ranges.iter().zip(&slots) {
                     scope.spawn(move |_| {
-                        // A failed range ends the merge: ranges still queued
-                        // do no work, so a failed fold stops early.
-                        if failed.load(AtomicOrdering::Relaxed) {
-                            return;
-                        }
                         let _span = detail_span!(
                             "build.range",
                             start = start.as_ref().map_or(0, |key| key.len()),
@@ -3217,27 +2328,20 @@ fn run_ranges(
                         )
                         .entered();
                         let part = one(start.as_deref(), end.as_deref());
-                        if part.is_err() {
-                            failed.store(true, AtomicOrdering::Relaxed);
-                        }
                         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(part);
                     });
                 }
             });
-            // Ranges skipped after a failure hold no result; the error
-            // returned is the failure's.
-            let mut parts = Vec::with_capacity(ranges.len());
-            for slot in slots {
-                if let Some(part) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
-                    parts.push(part?);
-                }
-            }
-            if parts.len() < ranges.len() {
-                return Err(TermIndexError::Build(
-                    "a build range ended without a result".into(),
-                ));
-            }
-            parts
+            slots
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .ok_or_else(|| {
+                            TermIndexError::Build("a build range ended without a result".into())
+                        })?
+                })
+                .collect::<Result<Vec<_>, _>>()?
         }
         None => ranges
             .par_iter()
@@ -3332,26 +2436,10 @@ fn cut_ranges<K: AsRef<[u8]>>(marks: &[(K, u64)], want: usize) -> Vec<KeyRange> 
 }
 
 /// Sources of at least this many bytes are merged in key ranges.
-pub(crate) const MERGE_RANGE_MIN_BYTES: u64 = 64 * 1024 * 1024;
+const MERGE_RANGE_MIN_BYTES: u64 = 64 * 1024 * 1024;
 /// Slices per key range from which a merge cuts its ranges at one mark per
 /// slice instead of reading each slice's dictionary.
-pub(crate) const ONE_MARK_SLICES_PER_RANGE: usize = 64;
-
-/// Whether a merge of `layers`, each as its slice count and bytes, in
-/// `ranges` key ranges cuts them at one mark per slice: at least
-/// `per_range` slices per range, and the layers of fewer slices than ranges
-/// holding at most one range's share of the bytes. Such a layer's marks
-/// lump its bytes at a few keys, so the cuts can't spread them.
-pub(crate) fn one_mark_per_slice(layers: &[(usize, u64)], ranges: usize, per_range: usize) -> bool {
-    let slices: usize = layers.iter().map(|&(slices, _)| slices).sum();
-    let bytes: u64 = layers.iter().map(|&(_, bytes)| bytes).sum();
-    let coarse: u64 = layers
-        .iter()
-        .filter(|&&(slices, _)| slices < ranges)
-        .map(|&(_, bytes)| bytes)
-        .sum();
-    slices >= ranges.saturating_mul(per_range) && coarse.saturating_mul(ranges as u64) <= bytes
-}
+const ONE_MARK_SLICES_PER_RANGE: usize = 256;
 /// Runs read past a group's first block to find where its tier chunks
 /// start, before the group joins the one before it.
 const TIER_AT_SCAN_RUNS: usize = 8;
@@ -3385,11 +2473,10 @@ pub(crate) fn key_ranges(
     policy: &BuildPolicy,
 ) -> Result<Vec<KeyRange>, TermIndexError> {
     let files: Vec<&SliceFile> = sources.iter().flatten().collect();
-    let slice_len = |file: &SliceFile| file.lens().map(|(slice, _)| slice);
     let want = range_count(policy, MERGE_RANGE_MIN_BYTES, MERGE_RANGES_MAX, || {
         let mut bytes = 0u64;
         for file in &files {
-            bytes += slice_len(file)?;
+            bytes += fs::metadata(&file.path)?.len();
         }
         Ok(bytes)
     })?;
@@ -3406,47 +2493,32 @@ pub(crate) fn key_ranges(
         .div_ceil(files.len().max(1))
         .max(1);
     // One mark per slice needs no slice opened: its first key, weighed by
-    // its bytes and its tier object's. It places the cuts finely enough
-    // when there are a few dozen slices per range and the layers too
-    // coarse to spread their marks over the key space hold little of the
-    // bytes; a layer of one slice spanning every key puts its only mark at
-    // the start.
-    let mut layers = Vec::with_capacity(sources.len());
-    for source in sources {
-        let mut bytes = 0u64;
-        for file in source {
-            bytes += slice_len(file)?;
-        }
-        layers.push((source.len(), bytes));
-    }
-    if one_mark_per_slice(&layers, want, policy.one_mark_slices_per_range) {
+    // its bytes and its tier object's. Past a few hundred slices per range
+    // that places the cuts finely enough.
+    if per_slice == 1 || files.len() >= want * ONE_MARK_SLICES_PER_RANGE {
         let mut marks = Vec::with_capacity(files.len());
         for file in &files {
-            let (slice, tier) = file.lens()?;
-            marks.push((file.first_key.clone(), slice + tier));
+            let weight = fs::metadata(&file.path)?.len()
+                + fs::metadata(file.path.with_extension(TIER_FILE_EXTENSION))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+            marks.push((file.first_key.clone(), weight));
         }
         marks.sort_by(|a, b| a.0.cmp(&b.0));
         return Ok(cut_ranges(&marks, want));
     }
-    // A fold streams only slices it cuts at one mark each, so every slice
-    // here is on local disk.
     let weigh = |file: &SliceFile| -> Result<Vec<(Vec<u8>, u64)>, TermIndexError> {
-        let SliceSource::Local(path) = &file.source else {
-            return Err(TermIndexError::Build(
-                "a streamed slice reached the dictionary cut".into(),
-            ));
-        };
-        let handle = File::open(path)?;
-        let read_at = |offset: u64, len: usize| -> Result<Vec<u8>, TermIndexError> {
-            let mut bytes = vec![0u8; len];
-            handle.read_exact_at(&mut bytes, offset)?;
-            Ok(bytes)
-        };
-        let header = SliceHeader::decode(&read_at(0, SliceHeader::MAX_LEN)?)?;
-        let bytes = read_at(0, header.postings_start() as usize)?;
-        let dictionary = SliceDictionary::open(header, &bytes)?;
+        let handle = File::open(&file.path)?;
+        let mut header = [0u8; SLICE_HEADER_LEN];
+        handle.read_exact_at(&mut header, 0)?;
+        let dict_len = SliceDictionary::dict_len(&header)?;
+        let mut bytes = vec![0u8; SLICE_HEADER_LEN + dict_len as usize];
+        handle.read_exact_at(&mut bytes, 0)?;
+        let dictionary = SliceDictionary::open(&bytes)?;
         let starts = dictionary.block_starts()?;
-        let (_, tier_len) = file.lens()?;
+        let tier_len = fs::metadata(file.path.with_extension(TIER_FILE_EXTENSION))
+            .map(|m| m.len())
+            .unwrap_or(0);
         let group = starts.len().div_ceil(per_slice).max(1);
         // The tier offset where the group starting at block `from` begins.
         let tier_at = |from: usize| -> Result<Option<u64>, TermIndexError> {
@@ -3454,10 +2526,8 @@ pub(crate) fn key_ranges(
                 return Ok(Some(0));
             }
             for start in starts.iter().skip(from).take(TIER_AT_SCAN_RUNS) {
-                let run = read_at(
-                    dictionary.postings_start() + start.postings_at,
-                    start.run_len as usize,
-                )?;
+                let mut run = vec![0u8; start.run_len as usize];
+                handle.read_exact_at(&mut run, dictionary.postings_start() + start.postings_at)?;
                 if let Some(at) = dictionary.tier_at(&run)? {
                     return Ok(Some(at));
                 }
@@ -3511,7 +2581,7 @@ fn merge_range(
 ) -> Result<MergedLayer, TermIndexError> {
     let mut cursors: Vec<LayerCursor> = sources
         .iter()
-        .map(|s| LayerCursor::new(s, start, end, policy))
+        .map(|s| LayerCursor::new(s, start, end, policy.tier_read_window_bytes))
         .collect();
     let mut pending: Vec<Option<Run>> = Vec::with_capacity(cursors.len());
     let mut heap: BinaryHeap<Reverse<MergeHead>> = BinaryHeap::new();
@@ -3530,8 +2600,6 @@ fn merge_range(
     let mut run: Vec<Posting> = Vec::new();
     let mut sources: Vec<TierSource> = Vec::new();
     let mut entries: Vec<TierEntry> = Vec::new();
-    let mut head_input = HeadInput::default();
-    let mut streamed: Vec<HeadBlocks> = Vec::new();
     let started = Instant::now();
     let mut tier_bytes = 0u64;
     while let Some(Reverse(head)) = heap.pop() {
@@ -3539,58 +2607,11 @@ fn merge_range(
         run.clear();
         sources.clear();
         entries.clear();
-        streamed.clear();
         let mut next = Some(head.ordinal);
         while let Some(source) = next {
-            let mut source_run = pending[source as usize]
+            let source_run = pending[source as usize]
                 .take()
                 .expect("pending run for heap head");
-            match source_run.head.take() {
-                Some(head) => {
-                    head_input.floor = head_input.floor.max(head.floor);
-                    head_input.add_buckets(head.buckets.as_ref());
-                    head_input.inline.extend(head.inline.iter().filter_map(|e| {
-                        Some(TierEntry {
-                            superfile: renumber(ordinals, e.superfile)?,
-                            ..*e
-                        })
-                    }));
-                    let n: u64 = head.levels.iter().map(|l| u64::from(l.n_entries)).sum();
-                    let reader = cursors[source as usize].object_reader();
-                    if n > policy.head_stream_min_entries
-                        && let Some(reader) = reader
-                    {
-                        streamed.push(HeadBlocks::new(
-                            reader,
-                            head.levels,
-                            cursors[source as usize].base,
-                        ));
-                    } else if !head.levels.is_empty() {
-                        let cursor = &mut cursors[source as usize];
-                        let spans: Vec<TierChunkRef> = head
-                            .levels
-                            .iter()
-                            .map(|l| TierChunkRef {
-                                offset: l.offset,
-                                len: l.len,
-                                n_blocks: 0,
-                            })
-                            .collect();
-                        let (bytes, base) = cursor.read_tier_span(&spans)?;
-                        tier_bytes += spans.iter().map(|c| c.len).sum::<u64>();
-                        head_input.sources.push(HeadSource {
-                            bytes,
-                            base,
-                            levels: head.levels,
-                            ordinal_base: cursor.base,
-                        });
-                    }
-                }
-                // A layer from before level heads names documents by row:
-                // the term keeps no head until the index is rebuilt.
-                None if !source_run.postings.is_empty() => head_input.blocked = true,
-                None => {}
-            }
             // A run without a tier contributes no entries; its postings
             // stand on their bounds in the merged term (see `encode_term`).
             if let Some(tier) = source_run.tier {
@@ -3641,40 +2662,11 @@ fn merge_range(
             continue;
         }
         run.sort_unstable_by_key(|p| p.superfile);
-        if !streamed.is_empty()
-            && !head_input.headless
-            && !head_input.blocked
-            && writer.keeps_heads()
-        {
-            let input = mem::take(&mut head_input);
-            let df: u64 = run.iter().map(|p| p.df).sum();
-            let term = writer.encode_now(TermInput {
-                key: key.clone(),
-                postings: mem::take(&mut run),
-                entries: mem::take(&mut entries),
-                sources: mem::take(&mut sources),
-                head: HeadInput::default(),
-            })?;
-            fold_streamed_head(
-                &mut writer,
-                term,
-                df,
-                input,
-                mem::take(&mut streamed),
-                ordinals,
-            )?;
-            continue;
-        }
-        // A head too small to stream was read whole after all.
-        for blocks in streamed.drain(..) {
-            head_input.sources.push(HeadSource::whole(blocks)?);
-        }
         writer.add_term(
             &key,
             mem::take(&mut run),
             mem::take(&mut entries),
             mem::take(&mut sources),
-            mem::take(&mut head_input),
         )?;
     }
     let (layer, slices, tiers, stats) = writer.finish()?;
@@ -3700,56 +2692,6 @@ fn merge_range(
     })
 }
 
-/// Write `term` with its level head merged from `streams`, each a source's
-/// head read a block at a time, and `input`'s heads small enough to read
-/// whole: a k-way merge in head order, cut at the depth the term's
-/// document count asks for.
-fn fold_streamed_head(
-    writer: &mut LayerWriter,
-    term: EncodedTerm,
-    df: u64,
-    input: HeadInput,
-    mut streams: Vec<HeadBlocks>,
-    ordinals: &[Option<u32>],
-) -> Result<(), TermIndexError> {
-    let column = FieldId::of_term_key(&term.key).unwrap_or(FieldId(u32::MAX));
-    let scoring_by_ordinal = Arc::clone(&writer.scoring);
-    let scoring = move |ordinal: u32| scoring_by_ordinal(ordinal, column);
-    // The small heads, decoded whole into one sorted stream.
-    let mut entries = input.inline.clone();
-    for source in &input.sources {
-        source.entries(ordinals, &mut entries)?;
-    }
-    let mut small: Vec<KeyedEntry> = entries.into_iter().map(|e| keyed(e, &scoring)).collect();
-    small.sort_unstable_by(head_order);
-    let mut small = small.into_iter();
-    let small_stream = streams.len();
-    let mut heap: BinaryHeap<StreamHead> = BinaryHeap::with_capacity(streams.len() + 1);
-    for (i, stream) in streams.iter_mut().enumerate() {
-        if let Some(e) = stream.next(ordinals, &scoring)? {
-            heap.push(StreamHead(e, i));
-        }
-    }
-    if let Some(e) = small.next() {
-        heap.push(StreamHead(e, small_stream));
-    }
-    let next = || -> Result<Option<KeyedEntry>, TermIndexError> {
-        let Some(StreamHead(e, i)) = heap.pop() else {
-            return Ok(None);
-        };
-        let refill = match i == small_stream {
-            true => small.next(),
-            false => streams[i].next(ordinals, &scoring)?,
-        };
-        if let Some(r) = refill {
-            heap.push(StreamHead(r, i));
-        }
-        Ok(Some(e))
-    };
-    let depth = head_depth(df) as usize;
-    writer.add_streamed_term(term, depth, input.floor, input.buckets, next)
-}
-
 /// What [`merge_layers`] produces: the layer and the bytes it names.
 pub(crate) struct MergedLayer {
     pub(crate) layer: Layer,
@@ -3763,35 +2705,6 @@ mod contribution_mark_tests {
 
     use super::*;
     use crate::superfile::fts::bm25::Bm25Params;
-
-    /// Once a range fails, the ranges still queued do no work, and the
-    /// error returned is the failure's.
-    #[test]
-    fn run_ranges_starts_no_range_after_one_fails() {
-        let pool = Arc::new(
-            ThreadPoolBuilder::new()
-                .num_threads(2)
-                .build()
-                .expect("pool"),
-        );
-        let policy = BuildPolicy {
-            pool: Some(pool),
-            ..BuildPolicy::default()
-        };
-        let ranges: Vec<KeyRange> = (0..32u8)
-            .map(|i| ((i > 0).then(|| vec![i]), (i < 31).then(|| vec![i + 1])))
-            .collect();
-        let ran = std::sync::atomic::AtomicUsize::new(0);
-        let result = run_ranges(&ranges, &policy, |_, _| {
-            ran.fetch_add(1, AtomicOrdering::Relaxed);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            Err(TermIndexError::Build("range failed".into()))
-        });
-        let error = result.err().expect("the merge fails").to_string();
-        assert!(error.contains("range failed"), "{error}");
-        let ran = ran.load(AtomicOrdering::Relaxed);
-        assert!(ran < ranges.len(), "every range ran: {ran}");
-    }
 
     /// A contribution gathered through a [`HeadSink`] from two columns, ids
     /// 3 and 12, with 3's terms handed over first: `"12\x1f…"` sorts before
@@ -3822,7 +2735,6 @@ mod contribution_mark_tests {
                         tail: 0.1,
                         avgdl: 4.0,
                         params: Bm25Params::default(),
-                        buckets: &[],
                     },
                 )
                 .expect("term");
@@ -3871,15 +2783,7 @@ mod contribution_mark_tests {
                     true => {
                         facts.clear();
                         push_head(&mut facts, head.iter().copied());
-                        w.push_encoded(
-                            key.as_bytes(),
-                            1 + t as u64,
-                            0.5,
-                            location,
-                            0.1,
-                            &facts,
-                            None,
-                        )
+                        w.push_encoded(key.as_bytes(), 1 + t as u64, 0.5, location, 0.1, &facts)
                     }
                     false => w.push(key.as_bytes(), 1 + t as u64, 0.5, location, 0.1, head),
                 };

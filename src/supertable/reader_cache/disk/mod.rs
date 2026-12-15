@@ -3,22 +3,21 @@
 
 //! [`DiskCacheStore`] — Tier 1 cache wrapping a [`StorageProvider`] with parallel cold-fetch and LRU
 //! eviction. Split across sibling files: `read` (open a superfile), `fetch` (cold-fetch it in), `budget`
-//! (reserve and evict), `block_writers` (the queue of block-file writes and index flushes, and the
-//! writers that run them), `fill_wait` (when a background fill may download: its defer window, and
+//! (reserve and evict), `fill_wait` (when a background fill may download: its defer window, and
 //! parking it until a query lets go of its file), `store_files` (the on-disk directory), and
 //! `sources` (mmap).
 
 use std::{
     collections::HashSet,
     fmt, fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process,
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use dashmap::DashMap;
@@ -35,7 +34,7 @@ use crate::{
         reader_cache::{
             block_source::BlockCachedSource,
             config::{ColdFetchMode, DiskCacheConfig},
-            disk::{block_writers::BlockWriters, fill_wait::FillWaiters, scratch::scratch_root},
+            disk::fill_wait::FillWaiters,
         },
     },
 };
@@ -64,6 +63,11 @@ pub(super) const WRITE_BEHIND_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// Share of [`WRITE_BEHIND_CAP_BYTES`], in percent, that downloads ahead of reads may use. The
 /// rest is left for reads' own downloads.
 pub(super) const AHEAD_WRITE_BEHIND_PERCENT: u64 = 50;
+
+/// Block-file writes a store runs at once. Each one holds a thread of the blocking pool, which a
+/// query also needs to hand off its worker in `block_in_place`; more writers would not write faster
+/// anyway, since they wait on the same disk.
+pub(super) const BLOCK_WRITERS: usize = 4;
 
 /// Filename suffix for per-superfile sparse block-cache files.
 const BLOCKS_FILE_SUFFIX: &str = ".blocks";
@@ -125,22 +129,13 @@ impl Drop for ForegroundQueryGuard {
     }
 }
 
-/// `time` in microseconds since the unix epoch, 0 for a time before it.
-pub(crate) fn unix_us(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_micros() as u64)
-}
-
 /// File mtime in microseconds since the unix epoch, 0 if the filesystem has none.
 fn file_mtime_us(meta: &fs::Metadata) -> u64 {
-    meta.modified().map_or(0, unix_us)
-}
-
-/// When the file at `path` was created (its birth time) in microseconds since the unix epoch,
-/// `None` with no file or on a filesystem that keeps no birth time. It is the local copy's birth,
-/// not when the cache took it in: a rename keeps it, and a hard-linked copy keeps the build's.
-fn created_at_us(path: &Path) -> Option<u64> {
-    fs::metadata(path).ok()?.created().ok().map(unix_us)
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
 }
 
 /// Errors surfaced by [`DiskCacheStore::open_for_query`] and its sibling reader entry points.
@@ -164,17 +159,6 @@ pub enum DiskCacheError {
     /// A lazy open never raises it: past the budget it stays a lazy entry.
     #[error("disk cache budget exceeded with no eligible victims")]
     BudgetExceeded,
-    /// The table's temp files beside the cache would take more than their share of the disk
-    /// budget. Nothing is evicted for a charge that fails this way.
-    #[error(
-        "no room for {needed} more bytes of temp files: they hold {charged} of the {cap} bytes \
-         the disk budget allows them"
-    )]
-    ScratchFull { needed: u64, charged: u64, cap: u64 },
-    /// The memory budget is too small for a background download's first chunk, so the download
-    /// stops before its first GET. If the chunk fits but queries hold the memory, it waits instead.
-    #[error("memory budget share is too small for a background download's first chunk")]
-    FillOverMemoryBudget,
     /// An invalid or conflicting configuration was supplied.
     #[error("config: {0}")]
     Config(String),
@@ -196,9 +180,6 @@ pub(crate) struct CachedEntry {
     /// Who releases `size_bytes` when the entry drops.
     accounting: EntryAccounting,
     last_access_us: AtomicU64,
-    /// The footer and page index the reader keeps decoded, counted against the process budget
-    /// (see [`heap`]) until the entry goes.
-    heap: OnceLock<HeapReservation>,
 }
 
 /// Which tier of the cache's walk served an open. Returned beside the reader so a scan can say
@@ -359,6 +340,7 @@ impl CachedEntry {
 
     /// Every byte this entry keeps charged: its own `size_bytes`, plus the blocks a retained vector
     /// source charges for itself.
+    #[cfg(test)]
     fn charged_bytes(&self) -> u64 {
         let own = self.size_bytes.load(Ordering::Acquire);
         match &self.residency {
@@ -403,14 +385,6 @@ pub struct CacheStats {
     pub n_madvise_calls: u64,
     /// Total count of entries dropped because GC deleted from objectstore.
     pub n_gc_drops: u64,
-    /// Background downloads that failed because their file was gone from storage. A dropped
-    /// table or a removed prefix does this, and logs no warning, so this count is where a file
-    /// missing while its table still lists it shows up.
-    pub n_fills_gone_from_storage: u64,
-    /// Bytes of `current_bytes` charged for the table's temp files beside the cache.
-    pub scratch_bytes: u64,
-    /// Bytes charged for the table's metadata caches beside the cache.
-    pub metadata_bytes: u64,
 }
 
 /// A cache file found on disk at open but not opened yet. Its bytes already count against the budget.
@@ -419,9 +393,7 @@ struct UnindexedFile {
     size_bytes: u64,
     /// File mtime in microseconds since the unix epoch; eviction drops the oldest first. mtime and
     /// not atime: relatime/noatime mounts make atime undependable, and for a file no read has
-    /// opened the two match anyway, so oldest-mtime is oldest-copy, the likeliest dead one. Reads
-    /// move a `.blocks` file's mtime to within a minute of the last read, and a release up to its
-    /// last use, so a restart ranks it the same, even after a crash.
+    /// opened the two match anyway, so oldest-mtime is oldest-copy, the likeliest dead one.
     mtime_us: u64,
 }
 
@@ -431,9 +403,6 @@ struct UnindexedFile {
 pub struct DiskCacheStore {
     storage: Arc<dyn StorageProvider>,
     config: DiskCacheConfig,
-    /// This store's folder of temporary files, see
-    /// [`Self::run_scratch_dir`].
-    run_scratch: RunScratch,
     started_at: Instant,
     cached: DashMap<SuperfileUri, Arc<CachedEntry>>,
     /// One in-flight walk per URI (tiers 2 to 4). The first caller to miss creates the cell and
@@ -450,10 +419,25 @@ pub struct DiskCacheStore {
     /// Room reserved by downloads ahead of reads that are still downloading; see
     /// [`Self::try_reserve_ahead`].
     ahead_bytes: AtomicU64,
-    /// Block-file writes and index flushes not started yet, and the writers that run them.
-    block_writers: BlockWriters,
-    /// Disk budget in bytes, from `config.disk_budget_bytes`.
+    /// [`BLOCK_WRITERS`] slots; a fetched run waits for one before its write takes a thread.
+    block_writers: Arc<Semaphore>,
+    /// Queued block-file writes not finished yet (index write included), and a wake-up when it
+    /// reaches zero; see [`Self::block_writes_settled`].
+    #[cfg(test)]
+    block_writes: AtomicUsize,
+    #[cfg(test)]
+    block_writes_idle: Notify,
+    /// Live disk budget in bytes, seeded from `config.disk_budget_bytes`.
+    /// An engine-managed (auto-sized) budget is raised — never lowered —
+    /// by [`Self::reconcile_budget_floor`] as the table's on-storage
+    /// footprint grows (the hidden vector index roughly doubles a vector
+    /// table's working set after the drain). An explicitly configured
+    /// budget never changes.
     budget_bytes: AtomicU64,
+    /// Whether the budget is engine-managed (the user configured a cache
+    /// directory but no byte budget). Set via
+    /// [`Self::mark_budget_auto_sized`] at construction time.
+    budget_auto_sized: AtomicBool,
     /// Lazy entries no query holds kept past a cold open; see
     /// [`Self::release_unheld_lazy_entries_over_cap`]. The table's
     /// `superfiles_in_flight`, set through [`Self::set_lazy_entry_cap`].
@@ -461,21 +445,10 @@ pub struct DiskCacheStore {
     /// One-shot latch so an explicit budget smaller than the table
     /// footprint warns once, not on every reconcile.
     budget_warned: AtomicBool,
-    /// Bytes charged to the budget for the table's metadata caches beside the cache (see
-    /// [`Self::charge_metadata`]). Counted in `current_bytes`.
-    metadata_bytes: AtomicU64,
-    /// Bytes charged to the budget for the table's temp files beside the cache (see
-    /// [`ScratchCharge`]), parked ones included. Counted in `current_bytes`.
-    scratch_bytes: AtomicU64,
-    /// Charged bytes of temp files left on disk with nothing running that owns them, by the
-    /// folder holding them; see [`ScratchCharge::park`].
-    parked_scratch: DashMap<PathBuf, u64>,
     n_cold_fetches: AtomicU64,
     n_disk_reuses: AtomicU64,
     n_evictions: AtomicU64,
     n_gc_drops: AtomicU64,
-    /// See [`CacheStats::n_fills_gone_from_storage`].
-    n_fills_gone_from_storage: AtomicU64,
     n_madvise_calls: AtomicU64,
     /// Number of callers explicitly waiting for lazy background
     /// promotion. A waiter means promotion is now latency-critical,
@@ -494,8 +467,6 @@ pub struct DiskCacheStore {
     /// mutex and invoke it lock-free, so the mutex is held
     /// only for the Arc bump.
     pinned_fn: std::sync::Mutex<Arc<dyn Fn() -> HashSet<SuperfileUri> + Send + Sync>>,
-    /// The tables whose files this store caches. Eviction asks them which files they still name.
-    live_tables: LiveTables,
     /// Global cap on concurrent background full-superfile fills.
     prefetch_semaphore: Arc<Semaphore>,
     /// Background fills waiting for a query to let go of their file.
@@ -509,9 +480,6 @@ pub struct DiskCacheStore {
     /// Download tasks still running, cancelled ones included; what `wait_until_fills_settled`
     /// waits for.
     fills_running: AtomicUsize,
-    /// A test's own budget for decoded metadata, in place of the process's.
-    #[cfg(test)]
-    heap_budget: OnceLock<&'static HeapBudget>,
 }
 
 impl fmt::Debug for DiskCacheStore {
@@ -529,46 +497,24 @@ impl fmt::Debug for DiskCacheStore {
     }
 }
 
-pub(super) mod block_writers;
 mod budget;
 mod fetch;
 mod fill_wait;
-mod heap;
-mod live;
 mod read;
-mod scratch;
 mod sources;
 mod store_files;
 
-pub(crate) use budget::{Reservation, ScratchCharge, ScratchRoom};
+pub(crate) use budget::Reservation;
 pub(crate) use fetch::{open_batch_overlay, skip_background_fill};
-pub(crate) use heap::{CachedSessions, HeapBudget, HeapReservation};
-pub(crate) use live::{CachedAheadOfCommit, LiveSuperfiles};
-use live::{LiveSets, LiveTables};
-pub(crate) use scratch::RunScratch;
 pub(crate) use sources::{
-    ArcMmapOwner, advise_not_resident, give_back_temp_file_charge, mmap_charged_temp_file_bytes,
-    mmap_readonly_bytes, mmap_temp_file_bytes, release_temp_file, restore_temp_file_charge,
-    temp_file_behind,
+    ArcMmapOwner, mmap_readonly_bytes, mmap_temp_file_bytes, release_temp_file, temp_file_behind,
 };
 
 impl DiskCacheStore {
-    /// Where the table keeps work a later process resumes (a drain's
-    /// spill): beside the cache, on the disk sized for the table. Made on
-    /// each call, so it is there after the cache folder was cleared under an
-    /// open table.
+    /// Where a build may spill its scratch: beside the cache, on the disk
+    /// sized for the table, rather than in the system temporary directory.
     pub(crate) fn scratch_root(&self) -> PathBuf {
-        let dir = scratch_root(&self.config.cache_root);
-        let _ = fs::create_dir_all(&dir);
-        dir
-    }
-
-    /// Where this store's builds keep the temporary files that are of no
-    /// use once the process exits: its own folder under
-    /// [`Self::scratch_root`], which the next store to open removes if this
-    /// process dies with it.
-    pub(crate) fn run_scratch_dir(&self) -> PathBuf {
-        self.run_scratch.dir()
+        self.config.cache_root.join("scratch")
     }
 
     /// Whether this cache's checksum policy verifies a superfile a merge
@@ -596,7 +542,6 @@ impl DiskCacheStore {
             ));
         }
         fs::create_dir_all(&config.cache_root)?;
-        let run_scratch = RunScratch::open(&scratch_root(&config.cache_root))?;
         let threshold_secs = config.mmap_cold_threshold_secs;
         let interval_secs = config.mmap_sweep_interval_secs.max(1);
         let configured_budget = config.disk_budget_bytes;
@@ -604,7 +549,6 @@ impl DiskCacheStore {
         let store = Arc::new(Self {
             storage,
             config,
-            run_scratch,
             started_at: Instant::now(),
             cached: DashMap::new(),
             coordinators: DashMap::new(),
@@ -613,28 +557,26 @@ impl DiskCacheStore {
             current_bytes: AtomicU64::new(0),
             write_behind_bytes: AtomicU64::new(0),
             ahead_bytes: AtomicU64::new(0),
-            block_writers: BlockWriters::default(),
+            block_writers: Arc::new(Semaphore::new(BLOCK_WRITERS)),
+            #[cfg(test)]
+            block_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            block_writes_idle: Notify::new(),
             budget_bytes: AtomicU64::new(configured_budget),
+            budget_auto_sized: AtomicBool::new(false),
             lazy_entry_cap: AtomicUsize::new(default_superfiles_in_flight()),
             budget_warned: AtomicBool::new(false),
-            metadata_bytes: AtomicU64::new(0),
-            scratch_bytes: AtomicU64::new(0),
-            parked_scratch: DashMap::new(),
             n_cold_fetches: AtomicU64::new(0),
             n_disk_reuses: AtomicU64::new(0),
             n_evictions: AtomicU64::new(0),
             n_gc_drops: AtomicU64::new(0),
-            n_fills_gone_from_storage: AtomicU64::new(0),
             n_madvise_calls: AtomicU64::new(0),
             n_promotion_waiters: AtomicU64::new(0),
             pinned_fn: std::sync::Mutex::new(pinned_fn),
-            live_tables: LiveTables::default(),
             prefetch_semaphore,
             fill_waiters: FillWaiters::default(),
             fills: DashMap::new(),
             fills_running: AtomicUsize::new(0),
-            #[cfg(test)]
-            heap_budget: OnceLock::new(),
         });
 
         // Record what is already on disk so the budget is correct from the start. Files are opened
@@ -673,7 +615,6 @@ impl DiskCacheStore {
             // required for correctness.
         }
 
-        store.register_heap();
         Ok(store)
     }
 
@@ -708,28 +649,60 @@ impl DiskCacheStore {
             n_evictions: self.n_evictions.load(Ordering::Acquire),
             n_madvise_calls: self.n_madvise_calls.load(Ordering::Acquire),
             n_gc_drops: self.n_gc_drops.load(Ordering::Acquire),
-            n_fills_gone_from_storage: self.n_fills_gone_from_storage.load(Ordering::Acquire),
-            scratch_bytes: self.scratch_bytes.load(Ordering::Acquire),
-            metadata_bytes: self.metadata_bytes.load(Ordering::Acquire),
         }
     }
 
-    /// The disk budget in bytes.
+    /// Current disk budget in bytes — the live value, not the
+    /// construction-time config (see [`Self::reconcile_budget_floor`]).
     pub fn disk_budget_bytes(&self) -> u64 {
         self.budget_bytes.load(Ordering::Acquire)
     }
 
-    /// Warn, once per cache, when the table's on-storage footprint
-    /// (`footprint_bytes`) is larger than the budget: steady-state reads
-    /// then evict and re-fetch instead of staying on disk.
-    pub fn warn_if_budget_below(&self, footprint_bytes: u64) {
+    /// Mark this cache's budget as engine-managed: the user configured a
+    /// cache directory but no explicit byte budget, so the engine may
+    /// raise (never lower) the budget as the table's on-storage footprint
+    /// grows. Without this, a vector table silently outgrows any fixed
+    /// default the moment the drain writes the hidden index — a second
+    /// on-storage copy of the vector payload the user cannot be expected
+    /// to size for.
+    pub fn mark_budget_auto_sized(&self) {
+        self.budget_auto_sized.store(true, Ordering::Release);
+    }
+
+    /// Reconcile the budget against the table's current on-storage
+    /// footprint. `floor_bytes` is the caller-computed budget floor
+    /// (footprint + headroom); `footprint_bytes` is the raw footprint,
+    /// used for the undersized-budget warning.
+    ///
+    /// - **Auto-sized budget** ([`Self::mark_budget_auto_sized`]): raised
+    ///   to `floor_bytes` when larger. Never lowered — shrinking under
+    ///   live readers would force an eviction storm for no benefit.
+    /// - **Explicit budget**: respected verbatim. If the footprint
+    ///   exceeds it, warn once that steady-state reads will evict and
+    ///   re-fetch instead of staying cache-resident.
+    pub fn reconcile_budget_floor(&self, floor_bytes: u64, footprint_bytes: u64) {
+        if self.budget_auto_sized.load(Ordering::Acquire) {
+            let mut current = self.budget_bytes.load(Ordering::Acquire);
+            while floor_bytes > current {
+                match self.budget_bytes.compare_exchange_weak(
+                    current,
+                    floor_bytes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(next) => current = next,
+                }
+            }
+            return;
+        }
         let budget = self.disk_budget_bytes();
         if footprint_bytes > budget && !self.budget_warned.swap(true, Ordering::AcqRel) {
             tracing::warn!(
                 "disk cache budget ({budget} B) is below the table's on-storage footprint \
                  ({footprint_bytes} B, hidden vector index included): steady-state queries \
                  will evict and re-fetch. Raise ConnectOptions::with_cache_budget_bytes (or \
-                 storage.disk_budget_bytes) if the disk has the room."
+                 storage.disk_budget_bytes), or omit the budget to let the engine size it."
             );
         }
     }
@@ -753,54 +726,8 @@ impl DiskCacheStore {
         *g = pinned_fn;
     }
 
-    /// Let eviction ask `table` which superfiles it still names, so the ones no table on this
-    /// store names go first.
-    pub(crate) fn register_live_superfiles(&self, table: Weak<dyn LiveSuperfiles>) {
-        self.live_tables.register(table);
-    }
-
-    /// Whether an eviction starting now would take the files no table names first.
-    #[cfg(test)]
-    pub(crate) fn takes_replaced_files_first(&self) -> bool {
-        self.live_tables.live().is_some()
-    }
-
-    /// Call before caching the files of a commit that has not landed, and hold the result until
-    /// it has: no table names those files yet, and eviction must not take them for replaced.
-    pub(crate) fn cache_ahead_of_commit(&self) -> CachedAheadOfCommit {
-        self.live_tables.cache_ahead_of_commit()
-    }
-
-    /// Call before opening a table, and hold the result until it is open: until the table
-    /// registers, no table names its cached files, and its vector index and companions open first.
-    pub(crate) fn opening_table(&self) -> CachedAheadOfCommit {
-        self.live_tables.cache_ahead_of_commit()
-    }
-
     pub(crate) fn now_us(&self) -> u64 {
         self.started_at.elapsed().as_micros() as u64
-    }
-
-    /// A time on this store's clock ([`Self::now_us`]) as wall-clock time, so it sorts with file
-    /// mtimes. Counted back from now: a suspend between that time and now makes it later by the
-    /// suspend, since the store clock stops while suspended.
-    fn store_time(&self, store_us: u64) -> SystemTime {
-        let since = Duration::from_micros(self.now_us().saturating_sub(store_us));
-        SystemTime::now().checked_sub(since).unwrap_or(UNIX_EPOCH)
-    }
-
-    /// When the oldest copy of `uri` still on disk was created, for an eviction that deletes them
-    /// all. A promotion that deletes the `.blocks` file leaves only the whole copy's birth.
-    /// `None` when no copy is on disk under its cache name, as before a download lands.
-    fn cached_at_us(&self, uri: &SuperfileUri) -> Option<u64> {
-        [
-            self.cache_path(uri),
-            self.hole_path(uri),
-            self.blocks_path(uri),
-        ]
-        .iter()
-        .filter_map(|path| created_at_us(path))
-        .min()
     }
 
     /// Build a per-URI cache file path under `cache_root`.
@@ -875,8 +802,8 @@ pub(crate) mod test_support {
         ops::Range,
         os::unix::fs::MetadataExt,
         sync::{
-            Arc, Mutex, OnceLock,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -889,24 +816,23 @@ pub(crate) mod test_support {
     use roaring::RoaringBitmap;
     use tempfile::TempDir;
     use tokio::{
-        sync::{Notify, OwnedSemaphorePermit},
+        sync::Notify,
         time::{sleep, timeout},
     };
 
     use crate::{
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         superfile::{
-            BytesLazyByteSource, LazyByteSource, SuperfileReader,
+            BytesLazyByteSource, LazyByteSource,
             builder::{BuilderOptions, SuperfileBuilder},
         },
         supertable::{
             manifest::SuperfileUri,
             reader_cache::{
-                ReadIntent,
                 block_source::{
                     BlockCachedSource, CACHE_BLOCK_BYTES, SourceLayout, serialize_index,
                 },
-                config::{ColdFetchMode, DiskCacheConfig},
+                config::DiskCacheConfig,
                 disk::*,
             },
         },
@@ -919,10 +845,7 @@ pub(crate) mod test_support {
     #[derive(Debug)]
     pub(crate) struct RecordingStorage {
         inner: Arc<dyn StorageProvider>,
-        /// Each ranged GET's object key and range, in order.
-        ranges: Mutex<Vec<(String, Range<u64>)>>,
-        /// Each whole GET's object key, in order.
-        gets: Mutex<Vec<String>>,
+        ranges: Mutex<Vec<Range<u64>>>,
         /// Ranged GETs to let through before parking one; `None` parks none.
         pause_after: Mutex<Option<usize>>,
         paused: AtomicBool,
@@ -934,7 +857,6 @@ pub(crate) mod test_support {
             Arc::new(Self {
                 inner,
                 ranges: Mutex::new(Vec::new()),
-                gets: Mutex::new(Vec::new()),
                 pause_after: Mutex::new(None),
                 paused: AtomicBool::new(false),
                 resume: Notify::new(),
@@ -946,35 +868,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn ranges_since(&self, from: usize) -> Vec<Range<u64>> {
-            self.ranges.lock().expect("ranges")[from..]
-                .iter()
-                .map(|(_, range)| range.clone())
-                .collect()
-        }
-
-        /// The ranges read from the `from`th ranged GET on, for keys ending in `key`.
-        pub(crate) fn ranges_of_since(&self, key: &str, from: usize) -> Vec<Range<u64>> {
-            self.ranges.lock().expect("ranges")[from..]
-                .iter()
-                .filter(|(uri, _)| uri.ends_with(key))
-                .map(|(_, range)| range.clone())
-                .collect()
-        }
-
-        /// The keys of whole GETs so far.
-        pub(crate) fn gets(&self) -> Vec<String> {
-            self.gets.lock().expect("gets").clone()
-        }
-
-        /// Each ranged GET of a key holding `fragment`, with its key, in order.
-        pub(crate) fn ranges_containing(&self, fragment: &str) -> Vec<(String, Range<u64>)> {
-            self.ranges
-                .lock()
-                .expect("ranges")
-                .iter()
-                .filter(|(uri, _)| uri.contains(fragment))
-                .cloned()
-                .collect()
+            self.ranges.lock().expect("ranges")[from..].to_vec()
         }
 
         pub(crate) fn pause_next_read(&self) {
@@ -1017,14 +911,10 @@ pub(crate) mod test_support {
             self.inner.head(uri).await
         }
         async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
-            self.gets.lock().expect("gets").push(uri.to_string());
             self.inner.get(uri).await
         }
         async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
-            self.ranges
-                .lock()
-                .expect("ranges")
-                .push((uri.to_string(), range.clone()));
+            self.ranges.lock().expect("ranges").push(range.clone());
             if self.take_pause() {
                 self.paused.store(true, Ordering::SeqCst);
                 self.resume.notified().await;
@@ -1074,86 +964,9 @@ pub(crate) mod test_support {
         )
     }
 
-    /// Cache `reader` for `uri` with `residency`, `size_bytes` of the disk budget released as
-    /// `accounting` says, last used at `last_access_us`.
-    pub(super) fn cache_entry(
-        store: &DiskCacheStore,
-        uri: SuperfileUri,
-        reader: Arc<SuperfileReader>,
-        residency: Residency,
-        size_bytes: Arc<AtomicU64>,
-        accounting: EntryAccounting,
-        last_access_us: u64,
-    ) {
-        store.cached.insert(
-            uri,
-            Arc::new(CachedEntry {
-                heap: OnceLock::new(),
-                reader,
-                residency,
-                size_bytes,
-                accounting,
-                last_access_us: AtomicU64::new(last_access_us),
-            }),
-        );
-    }
-
-    /// Cache `reader` for `uri` as a file held whole in memory, as a hybrid fill's first copy is
-    /// before it is written to disk and mapped.
-    pub(crate) fn cache_buffered(
-        store: &DiskCacheStore,
-        uri: SuperfileUri,
-        reader: Arc<SuperfileReader>,
-    ) {
-        let size_bytes = Arc::new(AtomicU64::new(0));
-        let accounting = EntryAccounting::Eager;
-        cache_entry(
-            store,
-            uri,
-            reader,
-            Residency::Buffered,
-            size_bytes,
-            accounting,
-            store.now_us(),
-        );
-    }
-
     /// Block sizes older builds wrote at the head of their block indexes, which carry no magic
     /// and no inode.
     pub(crate) const OLDER_BUILD_BLOCK_BYTES: [u64; 2] = [CACHE_BLOCK_BYTES, 512 * 1024];
-
-    /// Entries `store` holds lazily read, not mapped whole: the ones the metadata budget counts.
-    pub(crate) fn lazy_entries(store: &DiskCacheStore) -> usize {
-        store
-            .cached
-            .iter()
-            .filter(|entry| entry.value().mmap().is_none())
-            .count()
-    }
-
-    /// Entries `store` would let go of now: the ones a pass over budget drops (see
-    /// `DiskCacheStore::reclaimable_lazy_entry`).
-    pub(crate) fn reclaimable_lazy_entries(store: &DiskCacheStore) -> usize {
-        store
-            .cached
-            .iter()
-            .filter(|entry| store.reclaimable_lazy_entry(entry.key(), entry.value()))
-            .count()
-    }
-
-    /// Take `store`'s only download slot, so a download waits for it until the permit drops.
-    pub(crate) async fn hold_fill_slot(store: &Arc<DiskCacheStore>) -> OwnedSemaphorePermit {
-        let permit = Arc::clone(&store.prefetch_semaphore)
-            .acquire_owned()
-            .await
-            .expect("fill permit");
-        assert_eq!(
-            store.prefetch_semaphore.available_permits(),
-            0,
-            "the store has one download slot"
-        );
-        permit
-    }
 
     /// How long [`wait_until`] waits before it fails.
     pub(crate) const WAIT_UNTIL_DEADLINE: Duration = Duration::from_secs(10);
@@ -1244,10 +1057,11 @@ pub(crate) mod test_support {
     /// Large enough that one-byte sequential range reads cannot finish before
     /// the preemption test enters its foreground guard.
     pub(crate) const PREEMPT_TEST_BYTES: usize = 1 << 20;
-    /// Tiny budget, smaller than any real superfile.
+    /// Tiny explicit budget used to prove reconciliation raises (or refuses to raise) it; smaller
+    /// than any real superfile.
     pub(crate) const TEST_TINY_BUDGET_BYTES: u64 = 4;
-    /// A table footprint far over [`TEST_TINY_BUDGET_BYTES`].
-    pub(crate) const TEST_LARGE_FOOTPRINT_BYTES: u64 = 1 << 20;
+    /// A comfortably large budget floor for the raise paths.
+    pub(crate) const TEST_RAISED_FLOOR_BYTES: u64 = 1 << 20;
     /// Attempts per interleaving-sensitive test; enough to surface a torn drop-vs-fill without
     /// making the suite slow.
     pub(crate) const RACE_ITERATIONS: usize = 200;
@@ -1414,46 +1228,6 @@ pub(crate) mod test_support {
             .expect("put superfile");
     }
 
-    /// Long enough for two cache uses to get different timestamps.
-    pub(crate) const CACHE_USE_STEP: Duration = Duration::from_millis(5);
-
-    /// Put a small superfile at `uri` and read it whole through `store`, as a query's read does,
-    /// letting go of it. The next cache use gets a later timestamp.
-    pub(crate) async fn read_and_release(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
-        put_superfile(store, uri, tiny_superfile_bytes()).await;
-        store.reader_synchronous(uri).await.expect("read");
-        sleep(CACHE_USE_STEP).await;
-    }
-
-    /// Opens `uri` lazily for streaming and returns its block source.
-    pub(crate) async fn open_lazily(
-        store: &Arc<DiskCacheStore>,
-        uri: &SuperfileUri,
-    ) -> Arc<BlockCachedSource> {
-        store
-            .open_for_query(uri, &uri.storage_path(), None, None, ReadIntent::Stream)
-            .await
-            .expect("stream lazy open");
-        store
-            .cached
-            .get(uri)
-            .and_then(|entry| entry.block_source().map(Arc::clone))
-            .expect("a lazy entry")
-    }
-
-    /// Opens `uri` lazily for streaming and reads its first byte, so one block is filled.
-    pub(crate) async fn open_and_fill_a_block(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
-        let source = open_lazily(store, uri).await;
-        source.range(0, 1).await.expect("block read");
-        store.block_jobs_settled().await;
-    }
-
-    /// Config for a store that opens files lazily and never promotes them by a timer.
-    pub(crate) fn lazy_streaming(cfg: &mut DiskCacheConfig) {
-        cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
-        cfg.promotion_defer_timeout = Duration::MAX;
-    }
-
     // ----- construction / config -----
 
     /// Write `bytes` straight to the cache path for `uri`, the way a prior process (or a concurrent
@@ -1547,11 +1321,6 @@ mod tests {
         let variants = [
             DiskCacheError::SuperfileOpen("x".into()),
             DiskCacheError::BudgetExceeded,
-            DiskCacheError::ScratchFull {
-                needed: 1,
-                charged: 0,
-                cap: 0,
-            },
             DiskCacheError::Io(IoError::other("boom")),
         ];
         for v in variants {

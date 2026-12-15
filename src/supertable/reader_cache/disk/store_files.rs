@@ -87,29 +87,13 @@ impl DiskCacheStore {
 
         let size = bytes.len() as u64;
 
-        // A build's sealed file is linked in below and counted as the
-        // cache's from here, so what the build charged for it goes back
-        // first: the file is never counted twice.
-        let was_charged = temp_file_behind(&bytes).is_some() && give_back_temp_file_charge(&bytes);
-
         // Reserve budget (CAS-loop with eviction on miss).
         // Use `reserve_manual` so a panic between this and
         // the DashMap insert doesn't double-decrement on
         // unwind — `reserve_manual` keeps the bytes
         // reserved; we manually roll back on the rare error
         // path below.
-        if let Err(error) = self.reserve_manual(size).await {
-            // The cache did not take the file over, so it is its build's
-            // again and is charged as before, where the temp files' share
-            // still has the room.
-            if was_charged {
-                let mut charge = self.scratch_charge();
-                if charge.adopt(size) {
-                    restore_temp_file_charge(&bytes, charge);
-                }
-            }
-            return Err(error);
-        }
+        self.reserve_manual(size).await?;
 
         // Roll back the reservation on any error past this
         // point. Wrap the rest in a closure-shape so `?`
@@ -450,46 +434,27 @@ impl DiskCacheStore {
         let _ = fs::remove_file(self.blocks_idx_path(uri));
     }
 
-    /// Keep counting the `.blocks` file of a dropped lazy entry's `source` in the disk budget, so
-    /// eviction can still reach it: the record takes the file and its bytes, and a later open can
-    /// adopt it. Skipped when the path no longer names the source's file (a newer generation
-    /// replaced it, and a record for the old one would later unlink the newer); the source then
-    /// gives its bytes back when it drops. A released source may wait on the freeing thread with
-    /// the file open, so if the record is evicted meanwhile, its disk space comes back only then.
-    /// `last_used` is when a query last opened or read the file, `None` if no admitted reader had
-    /// it. The record takes the later of that and the file's mtime (its last block write or read mark);
-    /// the mtime moves up to it.
+    /// Keep charging the `.blocks` file of a dropped lazy entry's `source`. The source releases its
+    /// own bytes on drop but leaves the file for a later open to adopt; untracked, the file would
+    /// sit on disk outside the budget, where eviction cannot reach it. Skipped when the path no
+    /// longer names the source's file: a newer generation replaced it, and a record left for the
+    /// old file would later be evicted and unlink the newer one.
     pub(crate) fn retain_block_file(
         &self,
         uri: &SuperfileUri,
         source: &BlockCachedSource,
-        last_used: Option<SystemTime>,
+        now_us: u64,
     ) {
         let filled = source.filled_bytes_handle().load(Ordering::Acquire);
-        if filled == 0 {
+        if filled == 0 || !source.path_names_its_file() {
             return;
         }
-        let Some(file) = source.named_file() else {
-            return;
-        };
-        let written = file.metadata().and_then(|meta| meta.modified()).ok();
-        let last_used = written.max(last_used);
-        if let Some(time) = last_used
-            && last_used != written
-        {
-            // On failure the mtime stays where it was; only a restart reads it.
-            let _ = file.set_modified(time);
-        }
-        // From here the record counts the bytes and the source no longer writes the index, so both
-        // happen once however long the source outlives its entry on the freeing thread.
-        if !source.retire(filled) {
-            self.current_bytes.fetch_add(filled, Ordering::Release);
-        }
-        let record = UnindexedFile {
+        self.current_bytes.fetch_add(filled, Ordering::Release);
+        let file = UnindexedFile {
             size_bytes: filled,
-            mtime_us: last_used.map_or(0, unix_us),
+            mtime_us: now_us,
         };
-        if let Some(prior) = self.block_files.insert(*uri, record) {
+        if let Some(prior) = self.block_files.insert(*uri, file) {
             self.current_bytes
                 .fetch_sub(prior.size_bytes, Ordering::Release);
         }
@@ -544,8 +509,8 @@ impl DiskCacheStore {
 
     /// [`Self::retain_block_file`] for a block source dropped before its entry was admitted (an
     /// open that failed, was cancelled, or lost its slot to a whole file). Such a source writes no
-    /// blocks, so what it holds is a file it adopted, whose record it took over, at the file's
-    /// mtime. Skipped when a lazy entry holds `uri`, whose own source owns the path.
+    /// blocks, so what it holds is a file it adopted, whose record it took over. Skipped when a
+    /// lazy entry holds `uri`, whose own source owns the path.
     pub(crate) fn retain_unadmitted_block_file(
         &self,
         uri: &SuperfileUri,
@@ -556,7 +521,7 @@ impl DiskCacheStore {
             .get(uri)
             .is_some_and(|entry| entry.block_source().is_some());
         if !lazy_entry_owns_path {
-            self.retain_block_file(uri, source, None);
+            self.retain_block_file(uri, source, self.now_us());
         }
     }
 
@@ -1078,6 +1043,8 @@ mod tests {
         assert!(matches!(err, DiskCacheError::BudgetExceeded));
         assert_eq!(store.stats().current_bytes, 0);
     }
+
+    // ----- engine-managed (auto-sized) budget reconciliation -----
 
     #[tokio::test]
     async fn erase_superfile_local_copy_removes_entry_file_and_accounting() {
@@ -1679,7 +1646,7 @@ mod tests {
 
         // The phantom is gone, so nothing can unlink the replacement out from under its entry.
         assert_eq!(
-            opened.evict_unindexed(u64::MAX, None, None),
+            opened.evict_unindexed(u64::MAX, None),
             0,
             "no unindexed leftovers"
         );

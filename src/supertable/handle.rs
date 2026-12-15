@@ -11,19 +11,15 @@
 //! even after the writer has swapped in a new manifest.
 //!
 //! `SupertableInner.writer_slot` is the writer slot — held by one
-//! exclusive writer, or by any number of append writers beside at most
-//! one update or delete, and released via `Drop`.
+//! exclusive writer, or shared by any number of same-schema append
+//! writers, and released via `Drop`.
 
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-#[cfg(test)]
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     future::Future,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64},
     },
     time::{Duration, Instant},
@@ -34,10 +30,7 @@ use arrow_schema::SchemaRef;
 use chrono::Utc;
 use datafusion::{execution::context::SessionContext, logical_expr::LogicalPlan};
 use futures::future::join_all;
-use rustc_hash::FxHashSet;
-#[cfg(test)]
-use tokio::sync::Notify;
-use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex};
+use tokio::runtime::Runtime;
 use tracing::{Instrument, debug, warn};
 
 use super::{
@@ -52,8 +45,6 @@ use super::{
     options::SupertableOptions,
     schema::LegacyNames,
 };
-#[cfg(test)]
-use crate::supertable::reader_cache::DiskCacheStore;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -72,15 +63,14 @@ use crate::{
         optimize::compact::RetiredScratch,
         options::Consistency,
         query::{
-            deleted_stats::DeletedStatsCache,
             fts::GlobalIdfCache,
             scalar_cache::DecodedScalarCache,
-            sql::{SessionTemplate, SqlSchemas, build_sql_schemas},
+            sql::{SqlSchemas, build_sql_schemas},
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{
             ReadIntent,
-            disk::{CachedSessions, DiskCacheError, LiveSuperfiles, skip_background_fill},
+            disk::{DiskCacheError, skip_background_fill},
         },
         stats::process_rss_bytes,
         tombstones::{SidecarCache, TombstoneSeqView, cache::DEFAULT_SEAL_TTL},
@@ -112,41 +102,6 @@ pub struct Supertable {
     inner: Arc<SupertableInner>,
 }
 
-/// Run by a user table's open after its vector index and companions open and before it
-/// registers, for the test that registered it under the table's disk cache.
-#[cfg(test)]
-pub(crate) type OpenTestProbe = Box<dyn FnOnce() + Send>;
-
-#[cfg(test)]
-static OPEN_TEST_PROBES: Mutex<Vec<(usize, OpenTestProbe)>> = Mutex::new(Vec::new());
-
-/// Run `probe` in the next open of a user table on `cache`, before the table registers.
-#[cfg(test)]
-pub(crate) fn probe_open_before_registering(cache: &Arc<DiskCacheStore>, probe: OpenTestProbe) {
-    OPEN_TEST_PROBES
-        .lock()
-        .expect("open test probe lock")
-        .push((Arc::as_ptr(cache) as usize, probe));
-}
-
-#[cfg(test)]
-fn run_open_probe_for_test(options: &SupertableOptions) {
-    let Some(cache) = options.disk_cache.as_ref() else {
-        return;
-    };
-    let key = Arc::as_ptr(cache) as usize;
-    let probe = {
-        let mut probes = OPEN_TEST_PROBES.lock().expect("open test probe lock");
-        probes
-            .iter()
-            .position(|(probed, _)| *probed == key)
-            .map(|at| probes.remove(at).1)
-    };
-    if let Some(probe) = probe {
-        probe();
-    }
-}
-
 #[cfg(test)]
 impl Supertable {
     /// The manifest this handle serves from now, for tests that measure what
@@ -158,8 +113,8 @@ impl Supertable {
 
 /// Internal shared state. Every `Supertable` clone holds one Arc
 /// pointing at the same `SupertableInner`. The writer module
-/// reaches in to move `manifest` forward on commit (via
-/// [`SupertableInner::advance_manifest`]) and to acquire `writer_slot`.
+/// reaches in to mutate `manifest` (via `ArcSwap::store`) on
+/// commit and to acquire `writer_slot`.
 pub(super) struct SupertableInner {
     /// Which of the two tables this handle drives — the user's own rows,
     /// or the derived vector index. Both run the same code, so without
@@ -180,11 +135,7 @@ pub(super) struct SupertableInner {
     /// readers do ArcSwap::load_full at construction to pin a
     /// snapshot for the duration of their queries.
     pub(super) manifest: ArcSwap<ManifestSnapshot>,
-    /// Held while one caller reads the statistics into a handle opened without them, so callers
-    /// arriving together fetch them once (`load_statistics`).
-    pub(super) statistics_loading: AsyncMutex<()>,
-    /// Held by one exclusive writer, or by appends beside at most one
-    /// update or delete.
+    /// Held by one exclusive writer, or shared by same-schema appends.
     pub(super) writer_slot: WriterSlot,
     /// Orders the publishes of shared append writers.
     pub(super) append_queue: AppendQueue,
@@ -225,14 +176,10 @@ pub(super) struct SupertableInner {
     /// SQL where the kernel itself runs in microseconds.
     ///
     /// Invalidation is automatic: every commit publishes a new
-    /// `Arc<ManifestSnapshot>` via `advance_manifest`, so on the next
+    /// `Arc<ManifestSnapshot>` via `manifest.store(...)`, so on the next
     /// `query_sql` the `Arc::ptr_eq` check fails and the cache
     /// is rebuilt against the fresh snapshot.
     pub(super) sql_session_cache: Mutex<Option<(Arc<ManifestSnapshot>, SessionContext)>>,
-    /// The session every SQL context of this table's readers starts from,
-    /// built once and copied per context: the same [`SessionTemplate`] a
-    /// catalog connection plans its statements in.
-    pub(super) sql_session_template: SessionTemplate,
     /// Deterministic scalar SQL logical plans keyed by statement text and
     /// manifest identity. Physical plans are intentionally rebuilt so fresh
     /// tombstone overlays and query-stable functions retain their semantics.
@@ -244,9 +191,6 @@ pub(super) struct SupertableInner {
     /// Table-wide value counts carried from snapshot to snapshot, so the
     /// first statement after a commit merges only the superfiles it changed.
     pub(super) value_count_carry: Arc<ValueCountCarry>,
-    /// Statistics of superfiles' deleted rows, kept across statements so a
-    /// statement reads only the rows deleted since one before.
-    pub(super) deleted_stats: Arc<DeletedStatsCache>,
     /// Per-generation cache of global BM25 idf per (column, term),
     /// shared by every reader minted from this handle so repeat
     /// queries skip the dictionary gather
@@ -301,9 +245,6 @@ pub(super) struct SupertableInner {
     /// Keys this handle's commits dropped since its last deferred sweep was scheduled. Every
     /// pointer-swapping commit adds to it (`note_superseded`); scheduling a sweep takes it all.
     pub(super) superseded: Mutex<Superseded>,
-    /// The superfiles of the manifest with this id, kept for the disk cache's eviction so it is
-    /// built once per manifest and not per eviction (`live_superfiles`).
-    live_superfiles: Mutex<Option<(u64, Arc<FxHashSet<SuperfileUri>>)>>,
     /// Set once this handle's pointer is seen deleted — its table was dropped
     /// and purged elsewhere. Latched: the handle can only be discarded, and
     /// `Connection::open_table` checks this before serving it from cache.
@@ -338,45 +279,6 @@ pub(super) struct SupertableInner {
     /// before a pass returns and, failing that, when the table goes. See
     /// [`RetiredScratch`].
     pub(super) retired_scratch: RetiredScratch,
-    /// One-shot pauses in this table's commits; see [`PausePoint`].
-    #[cfg(test)]
-    pub(super) test_pauses: Mutex<HashMap<PausePoint, PublishPause>>,
-    /// Appends rebuilt because the schema moved under their build.
-    #[cfg(test)]
-    pub(super) schema_rebuilds: AtomicUsize,
-    /// Appends rebuilt because another writer gave the table its vector
-    /// grid while they trained one.
-    #[cfg(test)]
-    pub(super) grid_rebuilds: AtomicUsize,
-}
-
-/// Where in a commit a test may pause it, so another commit, or a look at
-/// the handle, lands in that window.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum PausePoint {
-    /// Compaction won its pointer swap; the manifest is not yet stored in
-    /// memory.
-    CompactionBeforeStore,
-    /// Compaction stored its manifest in memory; nothing after it has run.
-    CompactionAfterStore,
-    /// A shared append built its superfiles and is about to publish them.
-    AppendBeforePublish,
-    /// A ranked full-text query has planned which superfiles it reads and
-    /// whether any has deleted rows; no superfile is read yet.
-    FtsAfterPlan,
-    /// A `WHERE` a search ranks within has resolved its scope, which is not
-    /// yet returned.
-    ScopeResolved,
-}
-
-/// A one-shot pause at one [`PausePoint`].
-#[cfg(test)]
-pub(super) struct PublishPause {
-    /// Told when the commit reaches the pause.
-    reached: Sender<()>,
-    /// Waited on before the commit goes on.
-    resume: Arc<Notify>,
 }
 
 /// What a table handle knows of one hidden companion table.
@@ -398,85 +300,6 @@ pub(super) enum CompanionSlot {
 }
 
 impl SupertableInner {
-    /// Arm a one-shot pause at `point` of this table's next commit to reach
-    /// it. The receiver hears when the commit gets there; notifying the
-    /// returned handle lets it go on.
-    #[cfg(test)]
-    pub(super) fn arm_pause(&self, point: PausePoint) -> (Receiver<()>, Arc<Notify>) {
-        let (reached, heard) = channel();
-        let resume = Arc::new(Notify::new());
-        self.test_pauses
-            .lock()
-            .expect("test_pauses mutex poisoned")
-            .insert(
-                point,
-                PublishPause {
-                    reached,
-                    resume: Arc::clone(&resume),
-                },
-            );
-        (heard, resume)
-    }
-
-    /// Wait at the pause [`Self::arm_pause`] armed at `point`, if any.
-    #[cfg(test)]
-    pub(super) async fn pause_at(&self, point: PausePoint) {
-        let pause = self
-            .test_pauses
-            .lock()
-            .expect("test_pauses mutex poisoned")
-            .remove(&point);
-        if let Some(pause) = pause {
-            // The test may have stopped listening; the pause still holds.
-            let _ = pause.reached.send(());
-            pause.resume.notified().await;
-        }
-    }
-
-    /// Serve `next` from this handle unless it already serves a newer
-    /// manifest. Returns whether `next` took.
-    ///
-    /// Every commit stores the manifest it published once its pointer swap
-    /// lands, and two commits in one process — an append and a compaction,
-    /// say — can store in the other order from the one they swapped in. An
-    /// unconditional store would then put the older manifest back, and the
-    /// handle would stop serving rows that were committed and acknowledged
-    /// until something refreshed it. A published manifest's id is unique and
-    /// grows with every swap, so the larger id is the newer manifest.
-    pub(super) fn advance_manifest(&self, next: Arc<ManifestSnapshot>) -> bool {
-        let mut took = false;
-        self.manifest.rcu(|current| {
-            took = next.get_manifest_id() > current.get_manifest_id();
-            if took {
-                Arc::clone(&next)
-            } else {
-                Arc::clone(current)
-            }
-        });
-        took
-    }
-
-    /// Replace this handle's manifest with `derive` of it, on a table with no
-    /// storage. With no pointer to swap, the in-memory manifest is the
-    /// table, so a change is derived from the manifest it replaces and
-    /// swapped in only if that manifest is still the one served; otherwise
-    /// it is derived again from the one that replaced it. A stamp that
-    /// changes no superfile keeps the manifest's id, which is why this path
-    /// cannot use [`Self::advance_manifest`].
-    pub(super) fn update_manifest<E>(
-        &self,
-        mut derive: impl FnMut(&ManifestSnapshot) -> Result<ManifestSnapshot, E>,
-    ) -> Result<(), E> {
-        loop {
-            let current = self.manifest.load_full();
-            let next = Arc::new(derive(&current)?);
-            let previous = self.manifest.compare_and_swap(&current, next);
-            if Arc::ptr_eq(&previous, &current) {
-                return Ok(());
-            }
-        }
-    }
-
     /// Builder options for a superfile this table is about to commit: the
     /// static configuration plus the table-wide FTS length statistics as
     /// of the current manifest, so the new file bakes — and is scored at
@@ -512,18 +335,14 @@ impl SupertableInner {
     /// The table's cached SQL schemas, built once from the immutable options.
     /// Cheap `Arc` clone on every call after the first.
     pub(super) fn sql_schemas(&self) -> Arc<SqlSchemas> {
-        self.sql_schemas_of(&self.manifest.load())
-    }
-
-    /// The SQL schemas of `manifest`, a snapshot of this table, cached by its schema id.
-    pub(super) fn sql_schemas_of(&self, manifest: &ManifestSnapshot) -> Arc<SqlSchemas> {
+        let manifest = self.manifest.load();
         let schema_id = manifest.table_schema().schema_id();
         if let Some(cached) = self.sql_schemas.load().as_ref()
             && cached.0 == schema_id
         {
             return Arc::clone(&cached.1);
         }
-        let built = Arc::new(build_sql_schemas(manifest));
+        let built = Arc::new(build_sql_schemas(&manifest));
         self.sql_schemas
             .store(Some(Arc::new((schema_id, Arc::clone(&built)))));
         built
@@ -622,42 +441,33 @@ impl SupertableInner {
         // say because a manifest is not yet visible to this process, and the next conditional probe
         // would then answer `NotModified` and never retry. That pins the handle to the pre-commit
         // manifest and serves its rows as empty, for good.
-        //
-        // Swapped in only over the snapshot it was loaded from: if a statistics read swapped in
-        // another meanwhile (`load_statistics`), the load runs again from that one, keeping them.
-        loop {
-            let current = self.manifest.load_full();
-            let manifest = match ManifestSnapshot::load_with_pointer(
-                Some(Arc::clone(&current)),
-                Arc::clone(&storage),
-                None,
-                pointer.clone(),
-            )
-            .await
-            {
-                Ok(manifest) => manifest,
-                // The pointer moved but the in-memory state already covers that version, which is
-                // what this process's own commit leaves behind. Nothing newer to load, so record
-                // the etag and let the next probe be a cheap 304.
-                Err(ManifestLoadError::AlreadyLoaded) => {
-                    record("outcome", "already_loaded");
-                    *self
-                        .last_pointer_etag
-                        .lock()
-                        .expect("last_pointer_etag mutex poisoned") = meta.etag.clone();
-                    return Ok(false);
-                }
-                // Leaving the etag unchanged on a failed load is what makes the next probe read the
-                // pointer again and retry, instead of short-circuiting to a 304.
-                Err(err) => return Err(err),
-            };
-            if Arc::ptr_eq(
-                &self.manifest.compare_and_swap(&current, manifest),
-                &current,
-            ) {
-                break;
+        let current = self.manifest.load_full();
+        let manifest = match ManifestSnapshot::load_with_pointer(
+            Some(current),
+            storage,
+            None,
+            pointer,
+        )
+        .await
+        {
+            Ok(manifest) => manifest,
+            // The pointer moved but the in-memory state already covers that version, which is what
+            // this process's own commit leaves behind. Nothing newer to load, so record the etag
+            // and let the next probe be a cheap 304.
+            Err(ManifestLoadError::AlreadyLoaded) => {
+                record("outcome", "already_loaded");
+                *self
+                    .last_pointer_etag
+                    .lock()
+                    .expect("last_pointer_etag mutex poisoned") = meta.etag.clone();
+                return Ok(false);
             }
-        }
+            // Leaving the etag unchanged on a failed load is what makes the next probe read the
+            // pointer again and retry, instead of short-circuiting to a 304.
+            Err(err) => return Err(err),
+        };
+
+        self.manifest.store(manifest);
 
         self.reconcile_tombstone_seqs();
 
@@ -761,12 +571,6 @@ impl Supertable {
         options: SupertableOptions,
         role: TableRole,
     ) -> Result<Self, OpenError> {
-        // Until the table registers, no table names its cached files, and its vector index and
-        // companions open first: eviction goes by last read until it is open.
-        let _opening = options
-            .disk_cache
-            .as_ref()
-            .map(|cache| cache.opening_table());
         let storage = options
             .storage
             .as_ref()
@@ -779,18 +583,7 @@ impl Supertable {
             })?
             .clone();
         let options_arc = Arc::new(options);
-        // The pointer read here is the handle's first freshness check: the
-        // snapshot is as fresh as the moment it was asked for, so the first
-        // query need not read the pointer again (see `pointer_refresh_due`).
-        // Stamped before the request, the check can only look older than it
-        // is, which keeps the staleness bound.
-        let pointer_checked_at = Instant::now();
-        let (pointer, pointer_meta) = read_pointer(storage.as_ref())
-            .await?
-            .ok_or(ManifestLoadError::PointerNotFound)?;
-        let manifest =
-            ManifestSnapshot::load_with_pointer(None, storage, Some(options_arc.clone()), pointer)
-                .await?;
+        let manifest = ManifestSnapshot::load(None, storage, Some(options_arc.clone())).await?;
         // Resolve the hidden vector index into one of three states:
         //  * Present  — configured, materialized, opened → `Some(handle)`.
         //  * Absent   — not configured, or configured but no pointer yet
@@ -879,56 +672,16 @@ impl Supertable {
         // companion no query of this table reads must not make the table
         // unreachable. One that fails is logged and left for the caller that
         // asks for it ([`Self::companion`]) to see the error.
-        //
-        // The term index's root is read meanwhile, and then its slices' block
-        // indexes, within a budget of one round of reads (see
-        // `TermIndex::preload_block_indexes`): every text query routed by it
-        // reads the root first, and a lookup the block index of each slice it
-        // reads, so a query right after the open would otherwise wait for each
-        // in turn. The open waits for them, at most one round trip after the
-        // root, so none is still reading once it returns: read in the
-        // background, they would land in the first query, beside its own reads.
-        // A root or index that fails to load is left to the query, which reads
-        // it again and reports the error.
-        let term_index_manifest = Arc::clone(&manifest);
-        let load_term_index = async move {
-            match term_index_manifest.term_index().await {
-                Ok(Some(index)) => index.preload_block_indexes().await,
-                Ok(None) => {}
-                Err(error) => {
-                    debug!(%error, "term index root unread at open; the first query reads it");
-                }
-            }
-        };
-        let open_handle = async {
-            let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
-            #[cfg(test)]
-            if role == TableRole::User {
-                run_open_probe_for_test(options_arc.as_ref());
-            }
-            open_table_async(
-                Arc::clone(&options_arc),
-                Arc::clone(&manifest),
-                vector_index_table,
-                companions,
-                role,
-            )
-            .await
-        };
-        let (handle, ()) = tokio::join!(open_handle, load_term_index);
-        let handle = handle?;
-        *handle.last_pointer_check() = Some(pointer_checked_at);
-        *handle
-            .inner
-            .last_pointer_etag
-            .lock()
-            .expect("last_pointer_etag mutex poisoned") = pointer_meta.etag;
+        let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
+        let handle =
+            open_table_async(options_arc, manifest, vector_index_table, companions, role).await?;
         if let Some(err) = hidden_index_broken {
             let _ = handle.inner.hidden_index_open_error.set(err);
         }
-        // The manifests are loaded now, so the attached disk cache's budget
-        // can be checked against the real footprint (user + hidden index).
-        handle.warn_if_cache_budget_below_footprint();
+        // The manifests are loaded now, so the attached disk cache can be
+        // sized against the real footprint (user + hidden index) instead
+        // of whatever fixed default it was constructed with.
+        handle.reconcile_cache_budget();
         debug!(
             manifest_id = handle.inner.manifest.load().manifest_id,
             "opened supertable"
@@ -1409,60 +1162,6 @@ impl Supertable {
         bridge_on_runtime(fut, &self.query_runtime())
     }
 
-    /// Whether this handle's current manifest carries the per-column statistics.
-    pub(crate) fn statistics_loaded(&self) -> bool {
-        self.inner.manifest.load().statistics_loaded()
-    }
-
-    /// Read the per-column statistics into this handle in place, once for callers arriving
-    /// together, then finish what its open left to them. A no-op once they are loaded.
-    ///
-    /// The read-consistency policy applies first ([`Self::ensure_fresh`]), so the statistics are
-    /// read for the snapshot the caller's reader then pins, not for one a refresh replaces.
-    pub(crate) fn load_statistics(&self) -> Result<(), ManifestLoadError> {
-        if self.statistics_loaded() {
-            return Ok(());
-        }
-        self.ensure_fresh()?;
-        if self.pointer_vanished() {
-            return Err(ManifestLoadError::PointerVanished);
-        }
-        self.block_on_query(self.read_statistics_and_recover())
-    }
-
-    /// Read the statistics into the snapshot this handle holds now, once for callers arriving
-    /// together, then finish the updates its open left to them.
-    async fn read_statistics_and_recover(&self) -> Result<(), ManifestLoadError> {
-        {
-            let _loading = self.inner.statistics_loading.lock().await;
-            // A refresh may swap in another snapshot meanwhile: the statistics are read into
-            // whatever is current, and the swap retried.
-            loop {
-                let current = self.inner.manifest.load_full();
-                if current.statistics_loaded() {
-                    return Ok(());
-                }
-                let loaded = current.with_statistics().await?;
-                if Arc::ptr_eq(
-                    &self.inner.manifest.compare_and_swap(&current, loaded),
-                    &current,
-                ) {
-                    break;
-                }
-            }
-        }
-        self.recover_unfinished().await;
-        Ok(())
-    }
-
-    /// Finish the updates a crashed writer left, best-effort: a failure leaves them to the next
-    /// sweep.
-    async fn recover_unfinished(&self) {
-        if let Err(e) = self.run_recovery_sweep_once().await {
-            warn!(error = %e, "recovery sweep failed (best-effort)");
-        }
-    }
-
     /// Index the superfiles the table-level term index does not list and
     /// fold its layers in runs its scratch disk holds, or of at most
     /// `unmeasured_fold_max_bytes` when the disk cannot be read (see
@@ -1513,15 +1212,15 @@ impl Supertable {
             return Ok(());
         };
         bridge_on_runtime(
-            super::writer::drain_waiting_user_superfiles(
+            super::writer::drain_user_superfiles_to_hidden_cells(
                 Arc::clone(&self.inner),
                 Arc::clone(&hidden.inner),
             ),
             &self.query_runtime(),
         )?;
         // The drain writes the hidden per-cell index — roughly a second
-        // copy of the vector payload — so the footprint grows.
-        self.warn_if_cache_budget_below_footprint();
+        // copy of the vector payload — so the cache budget floor moves.
+        self.reconcile_cache_budget();
         Ok(())
     }
 
@@ -1636,16 +1335,24 @@ impl Supertable {
         user.saturating_add(hidden)
     }
 
-    /// Warn when the attached disk cache's budget is smaller than the
-    /// table's current on-storage footprint (user + hidden index). Called
-    /// after open, once the manifests are loaded, and again after the drain
-    /// grows the hidden index. The budget itself is never changed.
+    /// Reconcile the attached disk cache's budget with the table's current
+    /// on-storage footprint (user + hidden index + headroom). Called after
+    /// open — once the manifests are loaded — and again after the drain
+    /// grows the hidden index. Raise-only for engine-managed (auto-sized)
+    /// budgets; an explicit budget is never changed, but gets a one-shot
+    /// warning when the footprint exceeds it (steady-state reads would
+    /// churn the cache).
     #[cfg_attr(feature = "detailed-tracing", tracing::instrument(skip_all))]
-    pub(crate) fn warn_if_cache_budget_below_footprint(&self) {
+    pub(crate) fn reconcile_cache_budget(&self) {
         let Some(cache) = self.inner.options.disk_cache.as_ref() else {
             return;
         };
-        cache.warn_if_budget_below(self.on_storage_footprint_bytes());
+        let footprint = self.on_storage_footprint_bytes();
+        if footprint == 0 {
+            return;
+        }
+        let floor = footprint.saturating_add(footprint / CACHE_BUDGET_HEADROOM_DIVISOR);
+        cache.reconcile_budget_floor(floor, footprint);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -1779,15 +1486,6 @@ impl Supertable {
         self.block_on_query(async move { cache.wait_until_fills_settled(timeout).await })
     }
 
-    /// Drop this table's cached SQL sessions and plans, as the memory pass does when held files
-    /// fill the budget, so the files they prepared are no longer held. A background download waits
-    /// while its file is held, so a caller that waits for downloads to finish
-    /// ([`Self::wait_until_warm`]) after its SQL statements calls this first.
-    #[cfg(any(test, feature = "test-helpers"))]
-    pub fn drop_cached_sessions_for_test(&self) {
-        self.inner.drop_cached_sessions();
-    }
-
     /// This handle's lease-owner id. Stamped on every WAL the
     /// handle's recovery sweep / commit pipeline acquires.
     /// Minted once at handle construction via `IdGenerator`;
@@ -1820,9 +1518,8 @@ impl Supertable {
     /// Returns `Ok(report)` with the per-outcome counts on
     /// success; `Err(NoStorageAttached)` for in-memory-only
     /// supertables (no WALs can exist there).
-    /// Not public API: WAL recovery is engine-driven. It runs on [`Supertable::open`] (for a handle
-    /// opened without statistics, only when the open's GC finds a log to take or cannot list the
-    /// logs) and on [`Self::load_statistics`]. This manual hook is a
+    /// Not public API: WAL recovery is engine-driven — it runs
+    /// automatically on [`Supertable::open`]. This manual hook is a
     /// crate internal used only by in-crate unit tests that pre-seed
     /// half-finished WALs and assert the sweep completes them.
     pub(crate) async fn run_recovery_sweep_once(&self) -> Result<RecoveryReport, RecoveryError> {
@@ -2160,6 +1857,12 @@ pub(crate) const GLOBAL_VECTOR_KMEANS_ITERS: usize = 8;
 
 /// Fixed PRNG seed for global centroid training.
 pub(crate) const GLOBAL_VECTOR_KMEANS_SEED: u64 = 0x51ED_2A11;
+
+/// Headroom an engine-managed (auto-sized) cache budget keeps over the
+/// table's on-storage footprint, in divisor form (`footprint +
+/// footprint / this`). Slack for in-flight cold-fetch reservations while
+/// the full working set stays resident.
+const CACHE_BUDGET_HEADROOM_DIVISOR: u64 = 10;
 
 /// Aggressive compaction profile for the hidden vector-index table: keep
 /// ~one compact packed shard object per partition key instead of many
@@ -2546,11 +2249,6 @@ async fn build_handle(
     companions: BTreeMap<String, CompanionSlot>,
     role: TableRole,
 ) -> Result<Supertable, OpenError> {
-    // The readers the table keeps between queries are charged to its
-    // connection's budget, which can take them back.
-    options
-        .store
-        .attach_memory_budget(&options.connection_memory_budget);
     let tombstone_cache = build_tombstone_cache(&options, &manifest);
     let id_generator = crate::supertable::utils::idgen::IdGenerator::new();
     let handle_id = crate::supertable::wal::state_doc::SupertableHandleId(id_generator.next_id());
@@ -2566,11 +2264,9 @@ async fn build_handle(
         tier_policy: crate::supertable::query::tier::TierPolicy::new(),
         id_generator: Mutex::new(id_generator),
         sql_session_cache: Mutex::new(None),
-        sql_session_template: SessionTemplate::default(),
         sql_logical_plan_cache: Mutex::new(None),
         decoded_scalar_cache: DecodedScalarCache::default(),
         value_count_carry: Arc::default(),
-        deleted_stats: Arc::default(),
         global_idf_cache: GlobalIdfCache::default(),
         tombstone_cache,
         handle_id,
@@ -2580,7 +2276,6 @@ async fn build_handle(
         last_pointer_check: Mutex::new(None),
         last_pointer_etag: Mutex::new(None),
         superseded: Mutex::default(),
-        live_superfiles: Mutex::default(),
         pointer_vanished: OnceLock::new(),
         unowned_hits_warned: OnceLock::new(),
         unfinished_wals: UnfinishedWals::default(),
@@ -2588,32 +2283,17 @@ async fn build_handle(
         sql_schemas: ArcSwapOption::empty(),
         term_index_objects_seen: Mutex::default(),
         retired_scratch: RetiredScratch::default(),
-        statistics_loading: AsyncMutex::new(()),
-        #[cfg(test)]
-        test_pauses: Mutex::default(),
-        #[cfg(test)]
-        schema_rebuilds: AtomicUsize::default(),
-        #[cfg(test)]
-        grid_rebuilds: AtomicUsize::default(),
     });
     install_disk_cache_pinning(&inner);
     let st = Supertable { inner };
     if st.inner.options.storage.is_some() {
-        // Recovery needs the statistics: finishing an update without them writes it into a part
-        // of its own. An open without them reads them first only when GC, which reads every log,
-        // finds one recovery would take, or cannot list the logs at all.
-        if st.inner.options.load_statistics {
-            st.recover_unfinished().await;
+        // Best-effort: a sweep failure here doesn't fail handle
+        // construction; the next sweep gets another shot.
+        if let Err(e) = st.run_recovery_sweep_once().await {
+            warn!(error = %e, "open-time recovery sweep failed (best-effort)");
         }
-        let left_for_recovery = match st.run_gc_sweep_once().await {
-            Ok(report) => report.n_left_for_recovery > 0,
-            Err(e) => {
-                warn!(error = %e, "open-time gc sweep failed (best-effort)");
-                true
-            }
-        };
-        if left_for_recovery && !st.statistics_loaded() {
-            st.read_statistics_and_recover().await?;
+        if let Err(e) = st.run_gc_sweep_once().await {
+            warn!(error = %e, "open-time gc sweep failed (best-effort)");
         }
     }
     Ok(st)
@@ -2771,59 +2451,6 @@ fn install_disk_cache_pinning(inner: &Arc<SupertableInner>) {
     };
     let pinned_fn: Arc<dyn Fn() -> HashSet<SuperfileUri> + Send + Sync> = Arc::new(HashSet::new);
     cache.set_pinned_fn(pinned_fn);
-    // Short of memory with held files filling the budget, the cache drops this table's cached
-    // sessions so the files they prepared can leave.
-    let sessions: Weak<dyn CachedSessions> = Arc::downgrade(inner) as Weak<dyn CachedSessions>;
-    cache.heap_budget().register_sessions(sessions);
-    // Under disk pressure the cache evicts the files this table no longer names first.
-    let live: Weak<dyn LiveSuperfiles> = Arc::downgrade(inner) as Weak<dyn LiveSuperfiles>;
-    cache.register_live_superfiles(live);
-}
-
-impl LiveSuperfiles for SupertableInner {
-    fn live_superfiles(&self) -> Option<Arc<FxHashSet<SuperfileUri>>> {
-        let mut kept = self
-            .live_superfiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // Loaded under the lock, so a caller that loaded an older manifest cannot put its set
-        // back over a newer one.
-        let manifest = self.manifest.load();
-        if let Some((manifest_id, live)) = kept.as_ref()
-            && *manifest_id == manifest.manifest_id
-        {
-            return Some(Arc::clone(live));
-        }
-        // Only a complete list: with a part unloaded, a file it names would look replaced. A lazily
-        // opened table names its files once every part is loaded.
-        let Some(superfiles) = manifest.resident_superfiles() else {
-            *kept = None;
-            return None;
-        };
-        let live: Arc<FxHashSet<SuperfileUri>> =
-            Arc::new(superfiles.iter().map(|entry| entry.uri).collect());
-        *kept = Some((manifest.manifest_id, Arc::clone(&live)));
-        Some(live)
-    }
-}
-
-impl CachedSessions for SupertableInner {
-    fn drop_cached_sessions(&self) {
-        // Taken out under each lock and dropped after it, as a commit's replacement is.
-        let session = take_unless_busy(&self.sql_session_cache);
-        let plans = take_unless_busy(&self.sql_logical_plan_cache);
-        drop((session, plans));
-    }
-}
-
-/// What `cache` holds, taken out, unless its lock is in use (a statement building this table's
-/// session): then it stays, as the pass never waits on a table.
-fn take_unless_busy<T>(cache: &Mutex<Option<T>>) -> Option<T> {
-    match cache.try_lock() {
-        Ok(mut held) => held.take(),
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
-        Err(TryLockError::WouldBlock) => None,
-    }
 }
 
 /// Build the tombstone-sidecar cache when storage is attached.
@@ -2950,14 +2577,6 @@ impl WeakReader {
             self.tombstone_cache.clone(),
             self.op_stats.clone(),
         )))
-    }
-
-    /// This handle over `manifest`, another snapshot of the same table.
-    pub(crate) fn over(&self, manifest: Arc<ManifestSnapshot>) -> Self {
-        Self {
-            manifest,
-            ..self.clone()
-        }
     }
 }
 
@@ -3179,22 +2798,10 @@ impl SupertableReader {
         self.inner.sql_schemas()
     }
 
-    /// The SQL schemas of this reader's pinned snapshot, which a later schema change leaves as
-    /// they were.
-    pub(crate) fn snapshot_sql_schemas(&self) -> Arc<SqlSchemas> {
-        self.inner.sql_schemas_of(&self.manifest)
-    }
-
     /// The table's value counts carried across snapshots, shared by every
     /// provider built over this table.
     pub(crate) fn value_count_carry(&self) -> Arc<ValueCountCarry> {
         Arc::clone(&self.inner.value_count_carry)
-    }
-
-    /// The statistics of superfiles' deleted rows kept for the table,
-    /// shared by every provider built over it.
-    pub(crate) fn deleted_stats(&self) -> Arc<DeletedStatsCache> {
-        Arc::clone(&self.inner.deleted_stats)
     }
 
     /// Cached `SessionContext` keyed on the manifest `Arc`, reused by
@@ -3203,12 +2810,6 @@ impl SupertableReader {
         &self,
     ) -> &Mutex<Option<(Arc<ManifestSnapshot>, SessionContext)>> {
         &self.inner.sql_session_cache
-    }
-
-    /// The session this reader's SQL contexts are copied from, shared by
-    /// every reader of the table.
-    pub(crate) fn sql_session_template(&self) -> &SessionTemplate {
-        &self.inner.sql_session_template
     }
 
     /// Cached deterministic scalar SQL plans for this reader's manifest.
@@ -3280,9 +2881,7 @@ mod tests {
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
-            mpsc,
         },
-        thread,
         time::Duration,
     };
 
@@ -3314,10 +2913,6 @@ mod tests {
             opann::MODALITY_MIN_CELL_DOCS,
             options::Consistency,
             query::dispatch::open_reader,
-            reader_cache::{
-                ColdFetchMode, DiskCacheConfig, DiskCacheStore,
-                disk::test_support::read_and_release,
-            },
             schema::LegacyNames,
             slow_vector_state::{self, PendingDrainState},
             writer::{
@@ -3325,84 +2920,8 @@ mod tests {
                 stamp_slow_vector_state,
             },
         },
-        test_helpers::{
-            build_title_batch, default_disk_cache, default_supertable_options, default_tokenizer,
-            fault_storage::{FaultOp, FaultStorage},
-            slow_storage::SlowStorage,
-        },
+        test_helpers::default_tokenizer,
     };
-
-    // ---- moving the served manifest forward ----------------------------
-
-    /// Threads racing [`SupertableInner::update_manifest`].
-    const UPDATE_RACE_THREADS: u64 = 8;
-    /// Updates each racing thread makes.
-    const UPDATE_RACE_ROUNDS: u64 = 200;
-
-    /// An older or equal manifest never replaces the one a handle serves; a
-    /// newer one does.
-    #[test]
-    fn advance_manifest_keeps_the_newer() {
-        let st = Supertable::create(default_supertable_options()).expect("create");
-        let older = st.inner.manifest.load_full();
-        st.append(&build_title_batch(&["one row"])).expect("append");
-        let served = st.inner.manifest.load_full();
-        assert!(served.get_manifest_id() > older.get_manifest_id());
-
-        assert!(!st.inner.advance_manifest(Arc::clone(&older)), "older took");
-        assert!(Arc::ptr_eq(&st.inner.manifest.load_full(), &served));
-
-        let same_id = Arc::new(served.with_drained_ranges(served.get_drained_ranges()));
-        assert_eq!(same_id.get_manifest_id(), served.get_manifest_id());
-        assert!(!st.inner.advance_manifest(same_id), "an equal id took");
-        assert!(Arc::ptr_eq(&st.inner.manifest.load_full(), &served));
-
-        let newer = Arc::new(served.with_appended(Vec::new()));
-        assert!(
-            st.inner.advance_manifest(Arc::clone(&newer)),
-            "newer refused"
-        );
-        assert!(Arc::ptr_eq(&st.inner.manifest.load_full(), &newer));
-    }
-
-    /// Racing updates of a storage-less table each land: none is derived from
-    /// a manifest another replaced and then stored over it.
-    #[test]
-    fn update_manifest_loses_no_racing_update() {
-        let st = Supertable::create(default_supertable_options()).expect("create");
-        let start = st.inner.manifest.load().get_manifest_id();
-        let racers: Vec<_> = (0..UPDATE_RACE_THREADS)
-            .map(|_| {
-                let st = st.clone();
-                thread::spawn(move || {
-                    for _ in 0..UPDATE_RACE_ROUNDS {
-                        st.inner
-                            .update_manifest(|old| {
-                                Ok::<_, BuildError>(old.with_appended(Vec::new()))
-                            })
-                            .expect("update");
-                    }
-                })
-            })
-            .collect();
-        for racer in racers {
-            racer.join().expect("join");
-        }
-        assert_eq!(
-            st.inner.manifest.load().get_manifest_id(),
-            start + UPDATE_RACE_THREADS * UPDATE_RACE_ROUNDS,
-            "an update was lost"
-        );
-    }
-
-    /// Files in a table of small files ([`table_of_small_files`]).
-    const HELD_FILES: usize = 3;
-    /// How long that test lets downloads run while the cached session holds their files.
-    const HELD_WAIT: Duration = Duration::from_millis(300);
-    /// How long it gives them once the cached session is gone.
-    const RELEASED_WAIT: Duration = Duration::from_secs(30);
-    /// A defer window longer than the test, as the benches set it, so a held file stays held.
-    const LONG_DEFER: Duration = Duration::from_secs(3600);
 
     fn rerank_payloads_by_stable_id(table: &Supertable) -> HashMap<i128, Vec<u8>> {
         let table_reader = table.reader().expect("reader");
@@ -3704,188 +3223,6 @@ mod tests {
         // No disk cache attached → returns Ok immediately.
         st.wait_until_warm(Duration::from_millis(1))
             .expect("warm no-op");
-    }
-
-    /// A cached SQL session holds the files its statements prepared, so their background downloads
-    /// wait while it lives. Dropping the cached sessions lets them finish.
-    #[test]
-    fn dropping_cached_sessions_lets_held_files_download() {
-        let storage_dir = TempDir::new().expect("storage tempdir");
-        let cache_dir = TempDir::new().expect("cache tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        drop(table_of_small_files(&storage, |options| options));
-        let cache = DiskCacheStore::new_unpinned(
-            Arc::clone(&storage),
-            DiskCacheConfig {
-                cache_root: cache_dir.path().to_path_buf(),
-                cold_fetch_mode: ColdFetchMode::LazyForegroundWithBackgroundFill,
-                promotion_defer_timeout: LONG_DEFER,
-                ..Default::default()
-            },
-        )
-        .expect("cache");
-        let st = Supertable::open(
-            default_supertable_options()
-                .with_storage(storage)
-                .with_disk_cache(cache),
-        )
-        .expect("open");
-        st.reader()
-            .expect("reader")
-            .query_sql("SELECT count(*) FROM supertable WHERE title LIKE '%alpha%'")
-            .expect("query");
-
-        assert!(
-            st.wait_until_warm(HELD_WAIT).is_err(),
-            "the cached session holds the files, so their downloads wait"
-        );
-        assert_eq!(
-            st.stats().mmap_resident_bytes,
-            Some(0),
-            "no download has landed while the files are held"
-        );
-        st.drop_cached_sessions_for_test();
-        st.wait_until_warm(RELEASED_WAIT)
-            .expect("with the session gone, the downloads finish");
-        assert!(
-            st.stats()
-                .mmap_resident_bytes
-                .is_some_and(|bytes| bytes > 0),
-            "and land: the files are now whole on local disk, not cancelled"
-        );
-    }
-
-    /// A storage-backed table of [`HELD_FILES`] one-commit files, opened with `options`.
-    fn table_of_small_files(
-        storage: &Arc<dyn StorageProvider>,
-        options: impl Fn(SupertableOptions) -> SupertableOptions,
-    ) -> Supertable {
-        let table = Supertable::create(options(
-            default_supertable_options().with_storage(Arc::clone(storage)),
-        ))
-        .expect("create");
-        for file in 0..HELD_FILES {
-            let mut writer = table.writer().expect("writer");
-            writer
-                .append(&build_title_batch(&[&format!("alpha {file}"), "beta"]))
-                .expect("append");
-            writer.commit().expect("commit");
-        }
-        table
-    }
-
-    fn manifest_uris(table: &Supertable) -> FxHashSet<SuperfileUri> {
-        table
-            .reader()
-            .expect("reader")
-            .manifest()
-            .get_all_superfiles()
-            .iter()
-            .map(|entry| entry.uri)
-            .collect()
-    }
-
-    /// What the disk cache is told is live is the current manifest's files: a compaction's inputs
-    /// leave it and its output joins. It is built once per manifest.
-    #[test]
-    fn live_superfiles_are_the_current_manifests() {
-        let storage_dir = TempDir::new().expect("storage tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        let table = table_of_small_files(&storage, |options| options);
-        let before = manifest_uris(&table);
-        assert_eq!(before.len(), HELD_FILES);
-
-        let live = table.inner.live_superfiles().expect("complete list");
-        assert_eq!(*live, before);
-        assert!(
-            Arc::ptr_eq(
-                &live,
-                &table.inner.live_superfiles().expect("complete list")
-            ),
-            "kept for the same manifest"
-        );
-
-        table
-            .compact(&compaction_test_settings())
-            .expect("compaction");
-        let after = manifest_uris(&table);
-        assert!(after.is_disjoint(&before), "every input was replaced");
-        assert_eq!(
-            *table.inner.live_superfiles().expect("complete list"),
-            after
-        );
-    }
-
-    /// A table opened without its parts cannot name its files, so it names none as live rather
-    /// than the few it has loaded, until it has loaded them all.
-    #[test]
-    fn a_table_with_unloaded_parts_names_no_live_superfiles() {
-        let storage_dir = TempDir::new().expect("storage tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        let spill_every_commit =
-            |options: SupertableOptions| options.with_part_size_threshold_bytes(1);
-        drop(table_of_small_files(&storage, spill_every_commit));
-
-        let lazy = Supertable::open(spill_every_commit(
-            default_supertable_options()
-                .with_storage(Arc::clone(&storage))
-                .with_eager_load_threshold(0),
-        ))
-        .expect("open");
-        assert!(lazy.inner.live_superfiles().is_none());
-        lazy.block_on_query(async {
-            lazy.inner
-                .manifest
-                .load_full()
-                .get_all_superfiles_loaded()
-                .await
-                .expect("load every part")
-        });
-        assert_eq!(
-            lazy.inner
-                .live_superfiles()
-                .expect("every part loaded")
-                .len(),
-            HELD_FILES
-        );
-
-        let eager = Supertable::open(spill_every_commit(
-            default_supertable_options().with_storage(storage),
-        ))
-        .expect("open");
-        assert_eq!(
-            eager.inner.live_superfiles().expect("complete list").len(),
-            HELD_FILES
-        );
-    }
-
-    /// A table registers with its disk cache, so under pressure the cache evicts a file the
-    /// table does not name before an older one it does.
-    #[test]
-    fn the_disk_cache_evicts_what_the_table_no_longer_names_first() {
-        let cache_dir = TempDir::new().expect("cache tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(cache_dir.path()).expect("provider"));
-        let cache = default_disk_cache(Arc::clone(&storage), &cache_dir.path().join("cache"));
-        let table = Supertable::create(opts().with_disk_cache(Arc::clone(&cache))).expect("create");
-        let named = entry(1);
-        let replaced = SuperfileUri::new_v4();
-        table.block_on_query(async {
-            for uri in [named.uri, replaced] {
-                read_and_release(&cache, &uri).await;
-            }
-        });
-        publish_appended(&table, vec![named.clone()]);
-
-        table
-            .block_on_query(cache.evict_at_least(1))
-            .expect("evict");
-
-        assert!(cache.is_mmap_promoted(&named.uri), "the named file stays");
-        assert!(!cache.is_mmap_promoted(&replaced), "the other went");
     }
 
     #[test]
@@ -4952,11 +4289,11 @@ mod tests {
             .expect("disk cache warms without timing out");
     }
 
-    /// Opening a table whose on-storage footprint (user superfiles plus the
-    /// hidden vector index) is over its cache's budget leaves the budget as
-    /// set.
+    /// An engine-managed (auto-sized) cache budget must be raised at open
+    /// to the table's real on-storage footprint — user superfiles plus the
+    /// hidden vector index — while an explicit budget is never changed.
     #[test]
-    fn open_leaves_a_cache_budget_below_the_footprint_as_set() {
+    fn open_reconciles_auto_sized_cache_budget_with_footprint() {
         use arrow_array::{Array, FixedSizeListArray, Float32Array};
 
         use crate::{
@@ -4967,7 +4304,8 @@ mod tests {
             supertable::reader_cache::{DiskCacheConfig, DiskCacheStore},
         };
 
-        /// Smaller than any committed superfile.
+        /// Deliberately smaller than any committed superfile, so an
+        /// unreconciled budget is distinguishable from a raised one.
         const TINY_BUDGET_BYTES: u64 = 4;
 
         let dim = 16usize;
@@ -5025,28 +4363,51 @@ mod tests {
             producer.drain_vectors_to_cells_sync().expect("drain");
         }
 
-        let cache_dir = TempDir::new().expect("cache tempdir");
-        let cache = DiskCacheStore::new_unpinned(
+        // Auto-sized consumer: a tiny engine-managed budget must be raised
+        // to at least the footprint by the open-time reconcile.
+        let auto_cache_dir = TempDir::new().expect("cache tempdir");
+        let auto_cache = DiskCacheStore::new_unpinned(
             Arc::clone(&storage),
             DiskCacheConfig {
-                cache_root: cache_dir.path().to_path_buf(),
+                cache_root: auto_cache_dir.path().to_path_buf(),
                 disk_budget_bytes: TINY_BUDGET_BYTES,
                 mmap_cold_threshold_secs: 0,
                 mmap_sweep_interval_secs: 0,
                 ..Default::default()
             },
         )
-        .expect("cache");
-        let st = Supertable::open(make_options().with_disk_cache(Arc::clone(&cache)))
-            .expect("open with a cache");
+        .expect("auto cache");
+        auto_cache.mark_budget_auto_sized();
+        let st = Supertable::open(make_options().with_disk_cache(Arc::clone(&auto_cache)))
+            .expect("open with auto-sized cache");
+        let footprint = st.on_storage_footprint_bytes();
+        assert!(footprint > 0, "committed + drained table has a footprint");
         assert!(
-            st.on_storage_footprint_bytes() > TINY_BUDGET_BYTES,
-            "the committed and drained table is larger than the budget"
+            auto_cache.disk_budget_bytes() >= footprint,
+            "auto-sized budget {} must cover the footprint {footprint}",
+            auto_cache.disk_budget_bytes(),
         );
+        drop(st);
+
+        // Explicit-budget consumer: the same open leaves the budget alone.
+        let explicit_cache_dir = TempDir::new().expect("cache tempdir");
+        let explicit_cache = DiskCacheStore::new_unpinned(
+            Arc::clone(&storage),
+            DiskCacheConfig {
+                cache_root: explicit_cache_dir.path().to_path_buf(),
+                disk_budget_bytes: TINY_BUDGET_BYTES,
+                mmap_cold_threshold_secs: 0,
+                mmap_sweep_interval_secs: 0,
+                ..Default::default()
+            },
+        )
+        .expect("explicit cache");
+        let st = Supertable::open(make_options().with_disk_cache(Arc::clone(&explicit_cache)))
+            .expect("open with explicit cache");
         assert_eq!(
-            cache.disk_budget_bytes(),
+            explicit_cache.disk_budget_bytes(),
             TINY_BUDGET_BYTES,
-            "a budget below the footprint is warned about, never changed"
+            "explicit budgets are warned about, never changed"
         );
         drop(st);
     }
@@ -7467,9 +6828,6 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
-            built_schema: None,
-            bootstrap_grid: false,
-            idempotency_token: None,
         };
         let no_removals = Vec::new();
         // The hidden table's own scoped provider — its pointer file, not the
@@ -7673,9 +7031,6 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
-            built_schema: None,
-            bootstrap_grid: false,
-            idempotency_token: None,
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -7756,9 +7111,6 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
-            built_schema: None,
-            bootstrap_grid: false,
-            idempotency_token: None,
         };
         let zero_manifest = hidden
             .block_on_query(persist_commit_async(
@@ -7964,9 +7316,6 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
-            built_schema: None,
-            bootstrap_grid: false,
-            idempotency_token: None,
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -8151,9 +7500,6 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
-            built_schema: None,
-            bootstrap_grid: false,
-            idempotency_token: None,
         };
         let hidden_storage = hidden
             .inner()
@@ -9754,65 +9100,6 @@ mod tests {
         assert!(!hits.is_empty(), "search serves from the hydrated view");
     }
 
-    /// Commits in the metadata-cache retirement test.
-    const RETIRING_COMMITS: usize = 4;
-    /// Budget of the metadata cache in the retirement test: room for every
-    /// version, so nothing goes by last use.
-    const RETIRING_TEST_CACHE_BUDGET_BYTES: u64 = 1 << 30;
-
-    /// A reader that opens each new version keeps only the parts the newest
-    /// list names in its metadata cache: one a commit replaced goes when the
-    /// next version's parts are put, not when the cache fills.
-    #[test]
-    fn a_reader_keeps_only_the_parts_the_newest_list_names() {
-        let storage_dir = TempDir::new().expect("storage tempdir");
-        let cache_dir = TempDir::new().expect("cache tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        let cache = MetadataDiskCache::new(
-            cache_dir.path().to_path_buf(),
-            RETIRING_TEST_CACHE_BUDGET_BYTES,
-            None,
-        )
-        .expect("metadata cache");
-        let producer =
-            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
-                .expect("create");
-        let mut ever_listed = HashSet::new();
-        let mut newest = HashSet::new();
-        for commit in 0..RETIRING_COMMITS {
-            let mut writer = producer.writer().expect("writer");
-            writer
-                .append(&build_title_batch(&[&format!("alpha {commit}")]))
-                .expect("append");
-            writer.commit().expect("commit");
-            let reader = Supertable::open(
-                default_supertable_options()
-                    .with_storage(Arc::clone(&storage))
-                    .with_metadata_disk_cache(Arc::clone(&cache)),
-            )
-            .expect("open");
-            newest = reader
-                .reader()
-                .expect("reader")
-                .manifest()
-                .get_all_list_entries()
-                .iter()
-                .map(|entry| entry.content_hash)
-                .collect();
-            ever_listed.extend(newest.iter().copied());
-        }
-
-        let replaced: Vec<_> = ever_listed.difference(&newest).collect();
-        assert!(!replaced.is_empty(), "commits replaced parts");
-        for hash in replaced {
-            assert!(!cache.contains(hash), "a replaced part left the cache");
-        }
-        for hash in &newest {
-            assert!(cache.contains(hash), "a listed part stays");
-        }
-    }
-
     /// Budget of the metadata cache in the vector-state cache tests.
     const VECTOR_STATE_TEST_CACHE_BUDGET_BYTES: u64 = 1 << 30;
 
@@ -9841,7 +9128,6 @@ mod tests {
         let cache = MetadataDiskCache::new(
             cache_dir.join("manifest-parts"),
             VECTOR_STATE_TEST_CACHE_BUDGET_BYTES,
-            None,
         )
         .expect("metadata cache");
         SupertableOptions::new(
@@ -10653,145 +9939,6 @@ mod tests {
             1,
             "bounded staleness serves the last good snapshot when the probe fails"
         );
-    }
-
-    /// The pointer read an open makes is the handle's first freshness check:
-    /// a query right after the open, inside the staleness window, reads the
-    /// pointer no second time. With a window of zero the first query still
-    /// reads it, so the open's read only starts the window.
-    #[test]
-    fn the_first_query_after_an_open_counts_the_opens_pointer_read() {
-        let dir = TempDir::new().expect("tempdir");
-        let inner: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
-        let mut w = producer.writer().expect("writer");
-        w.append(&title_batch(&["initial"])).expect("append");
-        w.commit().expect("commit");
-        drop(w);
-
-        for (window, pointer_reads) in [(Duration::from_secs(3600), 0), (Duration::ZERO, 1)] {
-            let faults = FaultStorage::wrap(Arc::clone(&inner));
-            let consumer = Supertable::open(
-                opts()
-                    .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
-                    .with_read_consistency(Consistency::BoundedStaleness(window)),
-            )
-            .expect("open");
-            // A failed probe is tolerated under bounded staleness, so the
-            // query succeeds either way and the count says whether it probed.
-            faults.fail(FaultOp::Get, POINTER_PATH, usize::MAX);
-            assert_eq!(bm25_title_hits(&consumer, "initial"), 1);
-            assert_eq!(
-                faults.fired(),
-                pointer_reads,
-                "pointer reads by the first query after an open, window {window:?}"
-            );
-        }
-    }
-
-    /// Rows of distinct words in [`an_open_waits_for_the_block_indexes_it_reads_ahead`]:
-    /// enough to make a term index slice too large to be read whole, so its block index is read
-    /// ahead.
-    const RANGED_SLICE_ROWS: usize = 40_000;
-    /// How long that test lets an open take before calling it stuck.
-    const OPEN_STUCK_AFTER: Duration = Duration::from_secs(30);
-    /// How long that test watches an open whose block index reads are held, to see it wait.
-    const OPEN_WAITS_FOR: Duration = Duration::from_millis(300);
-
-    /// An open reads its term index's root and then, within one round, its slices' block
-    /// indexes, and returns once they are in: a table opened while those reads are held waits
-    /// for them, and opens once they go on.
-    #[test]
-    fn an_open_waits_for_the_block_indexes_it_reads_ahead() {
-        let dir = TempDir::new().expect("tempdir");
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let producer = Supertable::create(opts().with_storage(Arc::clone(&local))).expect("create");
-        let words: Vec<String> = (0..RANGED_SLICE_ROWS)
-            .map(|i| format!("w{i:06}x"))
-            .collect();
-        let titles: Vec<&str> = words.iter().map(String::as_str).collect();
-        let mut w = producer.writer().expect("writer");
-        w.append(&title_batch(&titles)).expect("append");
-        w.commit().expect("commit");
-        drop(w);
-        drop(producer);
-
-        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
-        slow.hold_reads_of("term-index/slice-");
-        let storage = Arc::clone(&slow) as Arc<dyn StorageProvider>;
-        let (opened, open) = mpsc::channel();
-        thread::spawn(move || {
-            drop(opened.send(Supertable::open(opts().with_storage(storage)).map(drop)));
-        });
-        let held = open.recv_timeout(OPEN_WAITS_FOR);
-        let read_ahead_started = slow.reads_of("term-index/slice-") > 0;
-        slow.release_reads();
-        assert!(held.is_err(), "the open waits for its block index reads");
-        assert!(read_ahead_started, "the open reads a block index ahead");
-        open.recv_timeout(OPEN_STUCK_AFTER)
-            .expect("the open returns once its reads go on")
-            .expect("open");
-    }
-
-    /// An open keeps the etag of the pointer it read, so the handle's first
-    /// probe is a conditional read the store can answer without a body.
-    #[test]
-    fn an_open_keeps_the_etag_of_the_pointer_it_read() {
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let producer =
-            Supertable::create(opts().with_storage(Arc::clone(&storage))).expect("create");
-        let mut w = producer.writer().expect("writer");
-        w.append(&title_batch(&["initial"])).expect("append");
-        w.commit().expect("commit");
-        drop(w);
-
-        let consumer = Supertable::open(opts().with_storage(Arc::clone(&storage))).expect("open");
-        let pointer = shared_io_runtime()
-            .block_on(storage.head(POINTER_PATH))
-            .expect("head pointer");
-        assert!(pointer.etag.is_some(), "the store gives etags");
-        assert_eq!(
-            *consumer
-                .inner
-                .last_pointer_etag
-                .lock()
-                .expect("last_pointer_etag mutex poisoned"),
-            pointer.etag
-        );
-    }
-
-    /// An open reads the term index's root, so the first text query after it
-    /// routes without reading the root itself.
-    #[test]
-    fn an_open_reads_the_term_index_root_for_the_first_query() {
-        let dir = TempDir::new().expect("tempdir");
-        let inner: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
-        let mut w = producer.writer().expect("writer");
-        w.append(&title_batch(&["routed"])).expect("append");
-        w.commit().expect("commit");
-        drop(w);
-
-        let faults = FaultStorage::wrap(Arc::clone(&inner));
-        let consumer = Supertable::open(
-            opts()
-                .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
-                .with_read_consistency(Consistency::Snapshot),
-        )
-        .expect("open");
-        assert!(
-            consumer.inner.manifest.load().term_index_ref().is_some(),
-            "the committed table has a term index"
-        );
-        faults.fail(FaultOp::Get, "term-index/root-", usize::MAX);
-        faults.fail(FaultOp::GetRange, "term-index/root-", usize::MAX);
-        assert_eq!(bm25_title_hits(&consumer, "routed"), 1);
-        assert_eq!(faults.fired(), 0, "the first query read the root itself");
     }
 
     /// Regression: a mutation must resolve its target set against the latest

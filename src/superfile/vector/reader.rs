@@ -49,10 +49,8 @@ use crate::{
             {self},
         },
         lazy_source::{
-            ARC_COUNTS_BYTES, LazyByteSource, LazyByteSourceError, PrefetchedSource,
-            RangeCoalescePlan, RangeHint, Source,
+            LazyByteSource, LazyByteSourceError, PrefetchedSource, RangeCoalescePlan, Source,
         },
-        load_watch::{LoadListener, LoadWatch},
         vector::{
             cell_posting::{EncodedCellRow, MaterializedIvfRow},
             distance::{
@@ -114,11 +112,6 @@ struct Sq8ParsedMeta {
     per_doc_norms: Option<Arc<[f32]>>,
 }
 
-/// Heap bytes of a column's parsed quantizer (`scale`, `offset`) and per-doc norms.
-fn sq8_meta_bytes(scale: &[f32], offset: &[f32], norms: Option<&[f32]>) -> usize {
-    (scale.len() + offset.len() + norms.map_or(0, <[f32]>::len)) * size_of::<f32>()
-}
-
 /// Per-column reader state; cached at open time.
 #[derive(Debug)]
 pub struct ColumnReader {
@@ -154,8 +147,6 @@ pub struct ColumnReader {
     /// family's. `None` for `Fp32` / `RabitqOnly`.
     pub(super) sq8_meta: Option<Sq8ColumnMeta>,
     lazy_sq8_parsed: OnceLock<Arc<Sq8ParsedMeta>>,
-    /// Told when a read parses `lazy_sq8_parsed`.
-    loads: LoadWatch,
     /// Byte range of this column's subsection within the outer blob.
     subsection_range: Range<usize>,
     /// Offsets relative to the subsection start.
@@ -193,9 +184,11 @@ pub struct ColumnReader {
     /// the drain) skips resolving the stable `_id` through a scalar `_id` column.
     stable_ids_off: Option<usize>,
     quant: BitQuantizer,
-    /// The column's random rotation, built at open from `(dim, rot_seed)`. Every cell of a
-    /// multi-cell blob takes the blob's one column config, so its cells share one rotation.
-    rot: Arc<RandomRotation>,
+    /// Cached random rotation built once at open from `(dim, rot_seed)`.
+    /// Construction is `O(dim³)` for Gram-Schmidt — at dim=384 that's
+    /// ~7.9 ms, dominant over every other per-query stage if rebuilt
+    /// per `search()`. Build once, reuse forever.
+    rot: RandomRotation,
 }
 
 /// Shared context threaded through the probe → shortlist → score pipeline.
@@ -218,38 +211,6 @@ struct ProbeCtx<'a> {
 }
 
 impl ColumnReader {
-    /// Bytes this column holds: its own structures, and its quantizer and per-doc norms, parsed
-    /// at open or by a read since. Not counted here: its rotation, which the cells of a blob share
-    /// (the [`VectorReader`] counts each once), and its transposed codes, which hold their own
-    /// reservations against the connection's budget.
-    ///
-    /// The structures count because a multi-cell blob opens one column per cell: a few hundred
-    /// bytes each, a hundred or more per file.
-    fn held_bytes(&self) -> usize {
-        let quant = match (&self.sq8_meta, self.lazy_sq8_parsed.get()) {
-            (
-                Some(Sq8ColumnMeta::Eager {
-                    scale,
-                    offset,
-                    per_doc_norms,
-                }),
-                _,
-            ) => sq8_meta_bytes(scale, offset, per_doc_norms.as_deref()),
-            (_, Some(parsed)) => sq8_meta_bytes(
-                &parsed.scale,
-                &parsed.offset,
-                parsed.per_doc_norms.as_deref(),
-            ),
-            _ => 0,
-        };
-        size_of::<Self>()
-            + self.name.capacity()
-            + ARC_COUNTS_BYTES
-            + size_of::<TransposedCodeCache>()
-            + LoadWatch::SLOT_BYTES
-            + quant
-    }
-
     /// byte range covering one cluster's
     /// `[codes_chunk + doc_ids_chunk]` block as a single
     /// contiguous span. Pulled in **one** range fetch per
@@ -402,91 +363,9 @@ pub struct VectorReader {
     /// warm (the region is already resident) and on any reader whose column
     /// has no inline region.
     cold_stable_id_region: std::sync::Mutex<Option<Bytes>>,
-    /// Told when a cold probe stashes the stable-id region.
-    loads: LoadWatch,
-    /// The mapping under an in-memory [`Source`], told which ranges a query
-    /// reads next. `None` for bytes not read from a mapped file.
-    range_hint: Option<Arc<dyn RangeHint>>,
 }
 
 impl VectorReader {
-    /// Tell `hint` which ranges of this reader's in-memory bytes a query reads
-    /// next. Only for bytes that are a slice of the mapping `hint` advises.
-    pub(crate) fn set_range_hint(&mut self, hint: Arc<dyn RangeHint>) {
-        self.range_hint = Some(hint);
-    }
-
-    /// Start reading `ranges` of the blob in the background, ahead of the
-    /// reads that touch them, so each range is read once and whole instead
-    /// of page by page as it is touched.
-    fn will_need(&self, ranges: &[Range<usize>]) {
-        match &self.source {
-            Source::InMemory(bytes) => {
-                if let Some(hint) = self.range_hint.as_deref() {
-                    hint.will_need(bytes, ranges);
-                }
-            }
-            Source::Lazy(source) => {
-                let ranges: Vec<Range<u64>> = ranges
-                    .iter()
-                    .map(|r| r.start as u64..r.end as u64)
-                    .collect();
-                source.will_need(&ranges);
-            }
-        }
-    }
-
-    /// Call `listener` after each read that loads a column's quantizer and
-    /// norms or stashes the stable-id region.
-    pub(crate) fn watch_loads(&self, listener: &LoadListener) {
-        self.loads.watch(listener);
-        for column in &self.columns {
-            column.loads.watch(listener);
-        }
-    }
-
-    /// Push the buffers this reader's source keeps: on a lazy open, the
-    /// header, directory and open-time metadata it read.
-    pub(crate) fn held_buffers(&self, out: &mut Vec<Bytes>) {
-        self.source.held_buffers(out);
-    }
-
-    /// Push the lookup tables this reader's source keeps: on a lazy open of a multi-cell blob,
-    /// the table of the two ranges it installed per cell.
-    pub(crate) fn held_tables(&self, out: &mut Vec<(usize, usize)>) {
-        self.source.held_tables(out);
-    }
-
-    /// Bytes this reader holds: each column (see [`ColumnReader::held_bytes`]), each distinct
-    /// rotation once, the per-cell routing tables, and the stable-id region a cold probe
-    /// stashed. Called on every kept-reader hit, so it allocates nothing.
-    pub(crate) fn held_bytes(&self) -> usize {
-        let stashed = self
-            .cold_stable_id_region
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map_or(0, Bytes::len);
-        // A blob's cells share one rotation and sit side by side, so a column whose rotation is
-        // not the previous column's starts a new one.
-        let mut previous: Option<&Arc<RandomRotation>> = None;
-        let mut rotations = 0;
-        for col in &self.columns {
-            if !previous.is_some_and(|rot| Arc::ptr_eq(rot, &col.rot)) {
-                rotations += ARC_COUNTS_BYTES + size_of::<RandomRotation>() + col.rot.held_bytes();
-            }
-            previous = Some(&col.rot);
-        }
-        stashed
-            + rotations
-            + (self.cell_ids.capacity() + self.flat_cluster_base.capacity()) * size_of::<u32>()
-            + self
-                .columns
-                .iter()
-                .map(ColumnReader::held_bytes)
-                .sum::<usize>()
-    }
-
     /// Base flat-cluster id for `cell_id` on a multi-cell (v2) blob: the global
     /// flat cluster the centroid-graph router indexes is
     /// `flat_cluster_base_for_cell(cell) + local_fine_ordinal`. `None` on the v1
@@ -1371,7 +1250,6 @@ impl VectorReader {
                 rerank_codec,
                 sq8_meta,
                 lazy_sq8_parsed: OnceLock::new(),
-                loads: LoadWatch::default(),
                 subsection_range: subsection_off..sub_end,
                 summary_off,
                 centroids_off,
@@ -1380,7 +1258,7 @@ impl VectorReader {
                 per_cluster_blocks_off,
                 stable_ids_off,
                 quant,
-                rot: Arc::new(RandomRotation::new(dim, rot_seed)),
+                rot: RandomRotation::new(dim, rot_seed),
             });
             column_id_by_name.insert(cfg.column.clone(), i as u32);
         }
@@ -1393,8 +1271,6 @@ impl VectorReader {
             cell_ids: Vec::new(),
             flat_cluster_base: Vec::new(),
             cold_stable_id_region: std::sync::Mutex::new(None),
-            loads: LoadWatch::default(),
-            range_hint: None,
         })
     }
 
@@ -1449,7 +1325,6 @@ impl VectorReader {
                 cfg.metric
             )))
         })?;
-        let rot = Arc::new(RandomRotation::new(cfg.dim, cfg.rot_seed));
         let mut columns = Vec::with_capacity(n_cells);
         let mut cell_ids = Vec::with_capacity(n_cells);
         let mut flat_cluster_base = Vec::with_capacity(n_cells + 1);
@@ -1514,7 +1389,6 @@ impl VectorReader {
             let col = Self::parse_cell_subsection(
                 &source,
                 cfg,
-                &rot,
                 metric,
                 rerank_codec,
                 subsection_off,
@@ -1591,8 +1465,6 @@ impl VectorReader {
             cell_ids,
             flat_cluster_base,
             cold_stable_id_region: std::sync::Mutex::new(None),
-            loads: LoadWatch::default(),
-            range_hint: None,
         })
     }
 
@@ -1748,7 +1620,6 @@ impl VectorReader {
     fn parse_cell_subsection(
         source: &Source,
         cfg: &VectorColumnConfig,
-        rot: &Arc<RandomRotation>,
         metric: Metric,
         rerank_codec: RerankCodec,
         subsection_off: usize,
@@ -1967,7 +1838,6 @@ impl VectorReader {
             rerank_codec,
             sq8_meta,
             lazy_sq8_parsed: OnceLock::new(),
-            loads: LoadWatch::default(),
             subsection_range: subsection_off..sub_end,
             summary_off,
             centroids_off,
@@ -1976,7 +1846,7 @@ impl VectorReader {
             per_cluster_blocks_off,
             stable_ids_off,
             quant,
-            rot: Arc::clone(rot),
+            rot: RandomRotation::new(dim, rot_seed),
         })
     }
 
@@ -3990,8 +3860,6 @@ impl VectorReader {
                     kernel_cpu_ns: 0,
                 };
                 tally.kernel_cpu_ns += meta_ns;
-                // Start reading every prefix of the cell before the scan touches the first.
-                self.will_need(&prefix_ranges);
                 // Warm fast path: every prefix resident -> defer rerank.
                 // The resident-range assembly is a real memcpy per cell
                 // (codes + doc-ids blocks), so it counts as this query's
@@ -4213,8 +4081,6 @@ impl VectorReader {
                 // (measured on Cohere-1M defaults: 25.3K sync lookups
                 // ≈ 8.5 ms of a 22 ms warm query). Any missing span falls
                 // back to the coalesced remote plan, as before.
-                // Start reading each survivor's row, not its cluster's whole span.
-                self.will_need(&ranges);
                 let span_by_cluster = survivor_cluster_spans(&rerank_cands, &ranges);
                 let spans: Option<HashMap<u32, (usize, Bytes)>> = span_by_cluster
                     .iter()
@@ -4475,9 +4341,6 @@ impl VectorReader {
                     && let Ok(mut slot) = self.cold_stable_id_region.lock()
                 {
                     *slot = Some(bytes);
-                    // Unlocked first: the listener weighs the stash.
-                    drop(slot);
-                    self.loads.loaded();
                 }
                 (blocks, meta, false)
             };
@@ -5052,7 +4915,7 @@ async fn scan_shortlist(
         let allow_owned = ctx.allow.clone();
         let deny_owned = ctx.deny.clone();
         let (tx, rx) = oneshot::channel();
-        spawn_on(ctx.pool.as_deref(), "vector shortlist scan", move || {
+        spawn_on(ctx.pool.as_deref(), move || {
             let acc = meta_owned
                 .par_chunks(chunk)
                 .zip(blocks_owned.par_chunks(chunk))
@@ -5119,8 +4982,7 @@ async fn scan_shortlist(
                 );
             let _ = tx.send(acc);
         });
-        rx.await
-            .map_err(|_| VectorError::TaskDropped("shortlist scan"))?
+        rx.await.map_err(|_| VectorError::TaskDropped("scan"))?
     } else {
         timed_section(|| {
             let cap = coarse_limit.saturating_mul(SHORTLIST_TRUNCATE_SLACK);
@@ -5588,20 +5450,24 @@ where
     if n_tasks <= 1 {
         return Ok(timed_section(|| items.iter().map(&f).collect()));
     }
-    run_on_pool(pool.as_deref(), "vector rerank", move || {
-        let chunk = items.len().div_ceil(n_tasks).max(1);
-        let per_chunk: Vec<(Vec<R>, u64)> = items
-            .par_chunks(chunk)
-            .map(|c| timed_section(|| c.iter().map(&f).collect()))
-            .collect();
-        let mut out = Vec::with_capacity(items.len());
-        let mut kernel_ns = 0u64;
-        for (chunk_out, ns) in per_chunk {
-            out.extend(chunk_out);
-            kernel_ns += ns;
-        }
-        (out, kernel_ns)
-    })
+    run_on_pool(
+        pool.as_deref(),
+        "rerank rayon task dropped result",
+        move || {
+            let chunk = items.len().div_ceil(n_tasks).max(1);
+            let per_chunk: Vec<(Vec<R>, u64)> = items
+                .par_chunks(chunk)
+                .map(|c| timed_section(|| c.iter().map(&f).collect()))
+                .collect();
+            let mut out = Vec::with_capacity(items.len());
+            let mut kernel_ns = 0u64;
+            for (chunk_out, ns) in per_chunk {
+                out.extend(chunk_out);
+                kernel_ns += ns;
+            }
+            (out, kernel_ns)
+        },
+    )
     .await
     .map_err(|_| VectorError::TaskDropped("rerank"))
 }
@@ -6053,9 +5919,7 @@ async fn rerank_candidates_from_blocks(
                                 norms_abs_off.is_some(),
                                 col.rerank_codec,
                             )?;
-                            if col.lazy_sq8_parsed.set(Arc::new(parsed)).is_ok() {
-                                col.loads.loaded();
-                            }
+                            let _ = col.lazy_sq8_parsed.set(Arc::new(parsed));
                         }
                         let parsed = Arc::clone(
                             col.lazy_sq8_parsed
@@ -6188,9 +6052,7 @@ async fn rerank_candidates_from_blocks(
                                 norms_abs_off.is_some(),
                                 col.rerank_codec,
                             )?;
-                            if col.lazy_sq8_parsed.set(Arc::new(parsed)).is_ok() {
-                                col.loads.loaded();
-                            }
+                            let _ = col.lazy_sq8_parsed.set(Arc::new(parsed));
                         }
                         let parsed = Arc::clone(
                             col.lazy_sq8_parsed
@@ -6775,7 +6637,6 @@ mod tests {
         collections::HashSet,
         fs::File,
         hint::black_box,
-        mem::take,
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
@@ -6787,18 +6648,6 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
-    use crate::{
-        runtime_metrics::rss::purge_allocator,
-        superfile::vector::{
-            builder::{
-                VectorBuilder, VectorConfig, build_merged_subsection_from_materialized,
-                finish_multi_cell_blob,
-            },
-            cell_posting::{EncodedCellRow, MaterializedIvfRow},
-            distance::{encode_sq16_row, sq16_decoded_norm_sq},
-        },
-        test_helpers::child_process::in_child_process,
-    };
 
     /// `checked_dir_bounds` computes `dir_end = offset + count*entry_size + CRC`
     /// and rejects untrusted-header values that would wrap `usize` (a crafted
@@ -6817,6 +6666,14 @@ mod tests {
             "offset+size+CRC overflow must error, not wrap",
         );
     }
+    use crate::superfile::vector::{
+        builder::{
+            VectorBuilder, VectorConfig, build_merged_subsection_from_materialized,
+            finish_multi_cell_blob,
+        },
+        cell_posting::{EncodedCellRow, MaterializedIvfRow},
+        distance::{encode_sq16_row, sq16_decoded_norm_sq},
+    };
 
     fn build_blob(n_docs: u32, dim: usize, n_cent: usize, metric: Metric) -> (Bytes, String) {
         let mut b = VectorBuilder::new();
@@ -6993,123 +6850,6 @@ mod tests {
             err,
             VectorError::Read(ReadError::ChecksumMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn every_cell_of_a_blob_shares_one_rotation_built_from_its_dim_and_seed() {
-        let (bytes, json) = build_multi_cell_blob();
-        let reader =
-            VectorReader::open_with(Bytes::from(bytes), &json, OpenOptions { verify_crc: true })
-                .expect("open the multi-cell blob");
-        assert!(
-            reader.columns.len() > 1,
-            "the fixture packs more than one cell"
-        );
-        let first = &reader.columns[0];
-        let probe: Vec<f32> = (0..first.dim)
-            .map(|d| d as f32 - first.dim as f32 / 2.0)
-            .collect();
-        for col in &reader.columns {
-            assert!(
-                Arc::ptr_eq(&col.rot, &first.rot),
-                "cell {} has a rotation of its own",
-                col.name
-            );
-            let own = RandomRotation::new(col.dim, col.rot_seed);
-            let (mut shared_out, mut own_out) = (vec![0.0; col.dim], vec![0.0; col.dim]);
-            col.rot.apply(&probe, &mut shared_out);
-            own.apply(&probe, &mut own_out);
-            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            assert_eq!(
-                bits(&shared_out),
-                bits(&own_out),
-                "cell {} rotates differently",
-                col.name
-            );
-        }
-    }
-
-    /// A kept multi-cell reader is charged for every cell's structures and quantizer, and for
-    /// the one rotation its cells share, once.
-    #[test]
-    fn a_multi_cell_reader_is_charged_its_cells_and_one_rotation() {
-        let (bytes, json) = build_multi_cell_blob();
-        let reader =
-            VectorReader::open_with(Bytes::from(bytes), &json, OpenOptions { verify_crc: true })
-                .expect("open the multi-cell blob");
-        let rotation =
-            ARC_COUNTS_BYTES + size_of::<RandomRotation>() + reader.columns[0].rot.held_bytes();
-        let columns: usize = reader.columns.iter().map(ColumnReader::held_bytes).sum();
-        let held = reader.held_bytes();
-        assert!(
-            held >= columns + rotation,
-            "held {held} misses the cells ({columns}) or their rotation ({rotation})"
-        );
-        assert!(
-            held < columns + 2 * rotation,
-            "held {held} counts the shared rotation ({rotation}) more than once"
-        );
-        for col in &reader.columns {
-            let Some(Sq8ColumnMeta::Eager {
-                scale,
-                offset,
-                per_doc_norms,
-            }) = &col.sq8_meta
-            else {
-                panic!("an open over bytes in memory parses the quantizer at open");
-            };
-            let quant = sq8_meta_bytes(scale, offset, per_doc_norms.as_deref());
-            assert!(quant > 0, "the fixture's cells carry a quantizer");
-            assert!(
-                col.held_bytes() >= size_of::<ColumnReader>() + quant,
-                "cell {} is not charged its quantizer ({quant} bytes)",
-                col.name
-            );
-        }
-    }
-
-    /// Each column of a blob with several vector columns has a rotation of its own, and each
-    /// counts.
-    #[test]
-    fn each_vector_column_of_a_blob_is_charged_its_own_rotation() {
-        let dim = 32usize;
-        let n_docs = 64u32;
-        let mut b = VectorBuilder::new();
-        for (column, rot_seed) in [("a", 11u64), ("b", 22)] {
-            b.register_column(VectorConfig {
-                column: column.into(),
-                dim,
-                rot_seed,
-                metric: Metric::L2Sq,
-                rerank_codec: RerankCodec::Fp32,
-                provided_centroids: None,
-            })
-            .expect("register column");
-        }
-        for i in 0..n_docs {
-            for c in 0..2u32 {
-                let v: Vec<f32> = (0..dim)
-                    .map(|j| (i * (c + 1) + j as u32) as f32 * 0.1)
-                    .collect();
-                b.add(c, &v).expect("add");
-            }
-        }
-        let blob = b.finish().expect("finish");
-        let json = r#"[{"column":"a","dim":32,"n_cent":4,"rot_seed":11,"metric":"l2sq"},{"column":"b","dim":32,"n_cent":4,"rot_seed":22,"metric":"l2sq"}]"#;
-        let reader = VectorReader::open(Bytes::from(blob), json).expect("open");
-        assert_eq!(reader.columns.len(), 2);
-        assert!(!Arc::ptr_eq(&reader.columns[0].rot, &reader.columns[1].rot));
-        let rotations: usize = reader
-            .columns
-            .iter()
-            .map(|c| ARC_COUNTS_BYTES + size_of::<RandomRotation>() + c.rot.held_bytes())
-            .sum();
-        let columns: usize = reader.columns.iter().map(ColumnReader::held_bytes).sum();
-        assert!(
-            reader.held_bytes() >= columns + rotations,
-            "held {} misses a column's rotation ({rotations} for both)",
-            reader.held_bytes()
-        );
     }
 
     #[test]
@@ -8488,6 +8228,7 @@ mod tests {
     #[test]
     fn open_sq8_cosine_carries_per_doc_norms() {
         let dim = 16usize;
+        let n_cent = 32usize;
         let n_docs = 32u32;
         let mut b = VectorBuilder::new();
         b.register_column(VectorConfig {
@@ -8530,11 +8271,6 @@ mod tests {
             "Cosine Sq8 must carry per-doc norms to normalize the decoded vector at rerank",
         );
         assert_eq!(norms.len(), n_docs as usize);
-        // k is the row count here; e-means leaves 5 of the 32 centroids with
-        // no row, and the build drops them.
-        const KEPT_CLUSTERS: usize = 27;
-        let n_cent = col.n_cent as usize;
-        assert_eq!(n_cent, KEPT_CLUSTERS);
         assert_eq!(scale.len(), n_cent * dim);
         assert_eq!(offset.len(), n_cent * dim);
     }
@@ -9981,15 +9717,6 @@ mod tests {
         const N_DOCS: u32 = 50_000;
         const DIM: usize = 64;
         const N_CENT: usize = 64;
-        /// Set in the child process that runs the measurement alone.
-        const CHILD_ENV: &str = "INFINO_TEST_LAZY_OPEN_SMOKE_CHILD";
-
-        // RSS is the whole process's, which tests running beside this one move, so the open is
-        // measured in a child process that runs only this test.
-        let path = concat!(module_path!(), "::mem_ceiling_lazy_open_smoke");
-        if !in_child_process(path, CHILD_ENV) {
-            return;
-        }
 
         let tmp = NamedTempFile::new().expect("tempfile");
         let json = build_corpus_to_file(tmp.path(), N_DOCS, DIM, N_CENT);
@@ -10081,10 +9808,6 @@ mod tests {
             lazies.push((mmap_arc, lazy));
         }
 
-        // Return pages freed by earlier opens to the OS, so an open that
-        // allocates per document cannot reuse a previous trial's retained
-        // heap and read as a zero delta.
-        purge_allocator();
         let before = memory_stats().expect("memory_stats supported").physical_mem;
 
         let mut readers: Vec<VectorReader> = Vec::with_capacity(n_superfiles);
@@ -10131,8 +9854,6 @@ mod tests {
     /// total) so every PR validates the supertable-shape bound.
     #[test]
     fn mem_ceiling_lazy_multi_superfile_open_smoke() {
-        /// Opens measured, each over fresh mappings; the smallest delta is kept.
-        const RSS_MEASUREMENTS: usize = 5;
         const N_SUPERFILES: usize = 4;
         const N_DOCS_PER_SEG: u32 = 50_000;
         const DIM: usize = 64;
@@ -10149,12 +9870,8 @@ mod tests {
             tmps.push(tmp); // keep the tempfile alive until end
         }
 
-        // The reading is the whole process's, which other tests running alongside raise far more
-        // often than they lower, so the smallest of several opens is the one that counts.
-        let (delta_bytes, n_cols_total, n_superfiles) = (0..RSS_MEASUREMENTS)
-            .map(|_| measure_lazy_multi_superfile_open_rss_delta(&paths, &jsons))
-            .min_by_key(|(delta, _, _)| *delta)
-            .expect("at least one measurement");
+        let (delta_bytes, n_cols_total, n_superfiles) =
+            measure_lazy_multi_superfile_open_rss_delta(&paths, &jsons);
         let delta_mib = delta_bytes as f64 / (1024.0 * 1024.0);
         let per_seg_mib = delta_mib / n_superfiles as f64;
 
@@ -10915,22 +10632,14 @@ mod tests {
 
         let (got_n_cent, got_dim, centroids, counts) =
             r.cluster_centroids("embedding").expect("cluster_centroids");
-        // k is the row count here; e-means leaves 14 of the 64 centroids with
-        // no row, and the build drops them.
-        const KEPT_CLUSTERS: usize = 50;
-        let got = got_n_cent as usize;
-        assert_eq!(got, KEPT_CLUSTERS, "clusters kept of {n_cent} requested");
+        assert_eq!(got_n_cent, n_cent as u32);
         assert_eq!(got_dim, dim as u32);
         assert_eq!(
             centroids.len(),
-            got * dim,
+            n_cent * dim,
             "centroids are cluster-major n_cent × dim fp32"
         );
-        assert_eq!(counts.len(), got, "one count per cluster");
-        assert!(
-            counts.iter().all(|&c| c > 0),
-            "no empty cluster: {counts:?}"
-        );
+        assert_eq!(counts.len(), n_cent, "one count per cluster");
         // Every doc lands in exactly one cluster, so the counts sum to
         // n_docs — the contract the manifest staging path relies on.
         let total: u32 = counts.iter().sum();
@@ -10950,10 +10659,7 @@ mod tests {
         assert_eq!(cols.len(), 1);
         assert_eq!(cols[0].name, "embedding");
         assert_eq!(cols[0].dim, 16);
-        // k is the row count here; e-means leaves 3 of the 32 centroids with
-        // no row, and the build drops them.
-        const KEPT_CLUSTERS: u32 = 29;
-        assert_eq!(cols[0].n_cent, KEPT_CLUSTERS);
+        assert_eq!(cols[0].n_cent, 32);
         assert_eq!(cols[0].metric, Metric::L2Sq);
     }
 
@@ -11119,102 +10825,6 @@ mod tests {
             immediate.0, deferred,
             "deferred scan+select+rerank must equal the immediate probe's top-k"
         );
-    }
-
-    /// Byte ranges of one blob a reader asked to have read ahead.
-    #[derive(Debug)]
-    struct RecordingHint {
-        blob_start: usize,
-        asked: Mutex<Vec<Range<usize>>>,
-    }
-
-    impl RecordingHint {
-        fn drain_asked(&self) -> Vec<Range<usize>> {
-            take(&mut *self.asked.lock().expect("hint lock"))
-        }
-    }
-
-    impl RangeHint for RecordingHint {
-        fn will_need(&self, base: &[u8], ranges: &[Range<usize>]) {
-            let offset = base.as_ptr() as usize - self.blob_start;
-            self.asked
-                .lock()
-                .expect("hint lock")
-                .extend(ranges.iter().map(|r| offset + r.start..offset + r.end));
-        }
-    }
-
-    /// A warm scan asks for each selected cluster's 1-bit codes and doc ids
-    /// and nothing of its rerank rows, and the rerank asks for each survivor's
-    /// row alone, not the span of its cluster.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn warm_reads_ask_for_exact_ranges_ahead() {
-        const DIM: usize = 16;
-        const N_CENT: usize = 4;
-        const N_DOCS: u32 = 2600;
-        const K: usize = 10;
-        const RERANK_MULT: usize = 4;
-        const QUERY_ROW: usize = 7;
-        let selected: Vec<u32> = vec![1, 3];
-
-        let (blob, json, all) =
-            build_large_corpus(DIM, N_CENT, N_DOCS, RerankCodec::Sq8Residual, Metric::L2Sq);
-        let hint = Arc::new(RecordingHint {
-            blob_start: blob.as_ptr() as usize,
-            asked: Mutex::new(Vec::new()),
-        });
-        let mut r = VectorReader::open(blob, &json).expect("open");
-        r.set_range_hint(Arc::clone(&hint) as Arc<dyn RangeHint>);
-        let col = &r.columns[0];
-        let prefix_row_bytes = col.quant.code_bytes() + format::vec::DOC_ID_BYTES;
-        let rerank_row_bytes = col.rerank_codec.per_vector_bytes(col.dim);
-
-        let scan = r
-            .search_clusters_scan_async(
-                "v",
-                &all[QUERY_ROW],
-                K,
-                &selected,
-                None,
-                RERANK_MULT,
-                RERANK_MULT,
-                true,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("scan");
-        let scan_asks = hint.drain_asked();
-        assert_eq!(
-            scan_asks.len(),
-            selected.len(),
-            "one range per selected cluster"
-        );
-        for range in &scan_asks {
-            assert!(
-                range.len().is_multiple_of(prefix_row_bytes),
-                "a scan range holds whole code-and-id rows only: {range:?}"
-            );
-        }
-
-        let n_candidates = scan.candidates.len();
-        assert!(n_candidates > 0, "the warm scan defers its survivors");
-        r.rerank_selected_async("v", &all[QUERY_ROW], K, scan.candidates, None, None)
-            .await
-            .expect("rerank");
-        let rerank_asks = hint.drain_asked();
-        assert!(!rerank_asks.is_empty() && rerank_asks.len() <= n_candidates);
-        for range in &rerank_asks {
-            assert_eq!(range.len(), rerank_row_bytes, "one survivor row: {range:?}");
-            assert!(
-                scan_asks
-                    .iter()
-                    .all(|scanned| range.start >= scanned.end || range.end <= scanned.start),
-                "a rerank row is not in a scanned prefix: {range:?}"
-            );
-        }
     }
 
     /// With the per-cluster budget on, a cell keeps `k * rerank_mult` rows for
@@ -11462,10 +11072,8 @@ mod tests {
             "fixture sanity: candidates from both packed cells, got {cells:?}"
         );
 
-        // Scope to one cell's flat at a time; only that cell may score. Each
-        // cell holds identical rows, which train one cluster, so cell 0 is
-        // flat 0 and cell 1 is flat 1.
-        for (flat, cell_idx) in [(0u32, 0usize), (1u32, 1usize)] {
+        // Scope to one cell's flat at a time; only that cell may score.
+        for (flat, cell_idx) in [(0u32, 0usize), (2u32, 1usize)] {
             let scoped = r
                 .search_clusters_scan_async(
                     "embedding",
@@ -11485,7 +11093,7 @@ mod tests {
                 .expect("scoped scan");
             assert!(
                 !scoped.candidates.is_empty(),
-                "flat {flat} holds cell {cell_idx}'s rows; scoping it must score rows"
+                "flat {flat} resolves to a non-empty cluster; scoping it must score rows"
             );
             for c in &scoped.candidates {
                 assert_eq!(
@@ -11509,13 +11117,8 @@ mod tests {
         use std::collections::HashSet;
         let (blob, json, all) = build_large_corpus(16, 4, 2600, RerankCodec::Fp32, Metric::L2Sq);
         let r = VectorReader::open(blob, &json).expect("open");
-        // k * rerank_mult = 64 * 41 = 2624 >= 2600: nothing truncated. Probe
-        // every cluster: the build may split runs past the 4 planted phases.
-        let probe_all = all.len();
-        let hits = r
-            .search("v", &all[42], 64, probe_all, 41)
-            .await
-            .expect("search");
+        // k * rerank_mult = 64 * 41 = 2624 >= 2600: nothing truncated.
+        let hits = r.search("v", &all[42], 64, 4, 41).await.expect("search");
         assert_eq!(hits[0].0, 42, "recovers planted self");
         let l2sq =
             |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
@@ -12150,16 +11753,10 @@ mod tests {
         let r = VectorReader::open(blob, &json).expect("open");
         let (got_n_cent, got_dim, centroids, counts) =
             r.cluster_centroids("embedding").expect("present column");
-        // k is the row count here; e-means leaves 14 of the 64 centroids with
-        // no row, and the build drops them.
-        const KEPT_CLUSTERS: u32 = 50;
-        assert_eq!(
-            got_n_cent, KEPT_CLUSTERS,
-            "clusters kept of {n_cent} requested"
-        );
+        assert_eq!(got_n_cent, n_cent);
         assert_eq!(got_dim, dim as u32);
-        assert_eq!(centroids.len(), (got_n_cent as usize) * dim);
-        assert_eq!(counts.len(), got_n_cent as usize);
+        assert_eq!(centroids.len(), (n_cent as usize) * dim);
+        assert_eq!(counts.len(), n_cent as usize);
         assert!(centroids.iter().all(|c| c.is_finite()));
         let total: u32 = counts.iter().sum();
         assert_eq!(
@@ -12248,14 +11845,10 @@ mod tests {
     #[test]
     fn score_centroids_truncates_and_sorts() {
         let dim = 16usize;
-        let (blob, json) = build_blob(64, dim, 64, Metric::L2Sq);
+        let n_cent = 64u32;
+        let (blob, json) = build_blob(64, dim, n_cent as usize, Metric::L2Sq);
         let r = VectorReader::open(blob, &json).expect("open");
         let col = &r.columns[0];
-        // k is the row count here; e-means leaves 14 of the 64 centroids with
-        // no row, and the build drops them.
-        const KEPT_CLUSTERS: u32 = 50;
-        let n_cent = col.n_cent;
-        assert_eq!(n_cent, KEPT_CLUSTERS);
         let (_, _, centroids, _) = r.cluster_centroids("embedding").expect("centroids");
 
         // Query equal to centroid 0 → cluster 0 is the nearest.

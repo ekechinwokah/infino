@@ -28,18 +28,19 @@ use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::Expr;
 use numpy::{IntoPyArray, PyArrayMethods};
 use pyo3::create_exception;
+use pyo3::sync::PyOnceLock;
 use pyo3::exceptions::{
-    PyException, PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+    PyException, PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyModule};
 
 use infino::{
-    Bm25FieldsOptions, Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, ConnectOptions, FieldClause, GcError, IdempotencyToken, InfinoError as CoreError, Metric, OptimizeError, OptimizeOptions, RecalibratePolicy, ReindexError, ReindexMode, ReindexOptions as CoreReindexOptions, SchemaError as SchemaCause, SchemaPatch, Stemmer, Stopwords, TokenStatus, VectorFilter,
-};
-use infino::hosted::{
-    FindOptions, LoadRequest, PromptCardsOptions, SubAgentOptions, TableCardOptions,
+    Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, ConnectOptions, GcError,
+    InfinoError as CoreError, Metric, OptimizeError, OptimizeOptions, RecalibratePolicy,
+    ReindexError, ReindexMode, ReindexOptions as CoreReindexOptions,
+    SchemaError as SchemaCause, SchemaPatch, Stemmer,
+    Stopwords, VectorFilter,
 };
 // Vector tuning knobs are a diagnostic-wheel-only surface; the type is off
 // the engine's public API and reachable only under `infino/test-helpers`.
@@ -78,17 +79,6 @@ create_exception!(
      compare-and-set precondition failed) and the engine's own retries were \
      exhausted. It is recoverable: nothing partial is visible, so catch it, \
      back off, and reissue the append / update / delete."
-);
-
-create_exception!(
-    infino,
-    UnavailableError,
-    InfinoError,
-    "Raised when the hosted service could not be reached or did not answer \
-     in time: a connection that failed or broke, a request past its \
-     `request_timeout`, or a 502, 503 or 504. It says nothing about the \
-     request itself, so the same request may succeed later. A write that \
-     timed out may still have been committed, so check before reissuing it."
 );
 
 create_exception!(
@@ -135,8 +125,6 @@ fn py_err(e: CoreError) -> PyErr {
         CoreError::OverBudget(m) => ConnectionMemoryBudgetError::new_err(m),
         // A lost CAS race: retryable
         CoreError::Conflict(m) => ConflictError::new_err(m),
-        // The hosted service did not answer: transient, so typed for retry.
-        CoreError::Unavailable(m) => UnavailableError::new_err(m),
         // A valid query using something the engine does not support yet.
         CoreError::Unsupported(m) => PyNotImplementedError::new_err(m),
         // The core error is `#[non_exhaustive]`: future variants fall back
@@ -256,16 +244,6 @@ fn cold_fetch_from_str(s: &str) -> PyResult<ColdFetchMode> {
 /// credentials fail there. Omit all for local / `memory://` /
 /// ambient-credential object storage.
 ///
-/// `allow_http=True` allows a hosted target over plaintext `http://` to any
-/// host (by default only loopback: `localhost`, `127.x`, `[::1]`). The API key is then
-/// sent unencrypted, so only use it on a network you trust.
-///
-/// `request_timeout` (seconds, a hosted connection only) is the deadline of
-/// each request, from connecting to the last byte of the answer; past it the
-/// call raises `UnavailableError`. The default, 620 s, is a little past the
-/// longest a hosted request can run (600 s). A write that times out may still
-/// commit, so check before reissuing it.
-///
 /// `connection_memory_budget_bytes` caps this connection's heap: the memory
 /// used to ingest data and run queries over it (keyword, vector, hybrid, or
 /// SQL). Crossing it raises `ConnectionMemoryBudgetError` rather than risking an
@@ -278,7 +256,7 @@ fn cold_fetch_from_str(s: &str) -> PyResult<ColdFetchMode> {
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (uri, *, storage_options=None, cache_dir=None, cache_budget_bytes=None,
                     connection_memory_budget_bytes=None, cold_fetch_mode=None, validate=None,
-                    api_key=None, request_timeout=None, allow_http=None))]
+                    api_key=None))]
 fn connect(
     py: Python<'_>,
     uri: &str,
@@ -289,8 +267,6 @@ fn connect(
     cold_fetch_mode: Option<String>,
     validate: Option<bool>,
     api_key: Option<String>,
-    request_timeout: Option<f64>,
-    allow_http: Option<bool>,
 ) -> PyResult<Connection> {
     // Opening a connection can touch object storage; release the GIL so
     // other Python threads run during the (blocking) I/O.
@@ -325,22 +301,6 @@ fn connect(
         }
         if let Some(key) = api_key {
             opts = opts.with_api_key(key);
-            has_options = true;
-        }
-        if let Some(secs) = request_timeout {
-            let timeout = Duration::try_from_secs_f64(secs)
-                .ok()
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "request_timeout must be a positive number of seconds, got {secs}"
-                    ))
-                })?;
-            opts = opts.with_request_timeout(timeout);
-            has_options = true;
-        }
-        if let Some(v) = allow_http {
-            opts = opts.with_allow_http(v);
             has_options = true;
         }
         // Preserve the plain `connect(uri)` path when no options are set.
@@ -408,16 +368,8 @@ impl IndexSpec {
     }
 
     /// Mark `column` (a UTF-8 string column) as full-text indexed,
-    /// tokenized by `analyzer`: `"standard"` (the default), the
-    /// Unicode-aware UAX #29 word tokenizer; `"keyword"`, which keeps
-    /// each value as one whole term; `"pattern"`, which splits at every
-    /// run of characters outside `[A-Za-z0-9_]` and lowercases, as Lucene's
-    /// pattern tokenizer with its default `\W+` does; or
-    /// `"split_by_non_alpha"`, for log text, which splits at every ASCII
-    /// character outside `[A-Za-z0-9]`, underscore included, and lowercases
-    /// ASCII letters, as ClickHouse's `splitByNonAlpha` does, so
-    /// `send_email` holds `email`. `keyword`, `pattern` and
-    /// `split_by_non_alpha` take no stopwords or stemmer.
+    /// tokenized by the Unicode-aware UAX #29 `standard` tokenizer.
+    /// `analyzer` names it; `"standard"`, the default, is the only one.
     /// `stored=False` makes the column index-only: searchable, but the
     /// raw text is never kept in the table, so it cannot be selected,
     /// projected, or filtered on (append/update batches still carry it).
@@ -649,278 +601,6 @@ impl Connection {
     fn query_sql<'py>(&self, py: Python<'py>, sql: &str) -> PyResult<Bound<'py, PyAny>> {
         let batches = py.detach(|| self.inner.query_sql(sql)).map_err(py_err)?;
         batches_to_pyarrow_table(py, batches)
-    }
-
-    // --- Preview operations of Infino Cloud -------------------------------
-    //
-    // Experimental: the signatures may change. Each is available on an
-    // Infino Cloud connection only and raises `NotImplementedError` on a
-    // local one. Each returns the parsed JSON body of the service's answer
-    // as a `dict`, unchanged: fields this version does not name are kept and
-    // fields the service left out are absent.
-
-    /// Find every line of a full-text-indexed column that holds `literal`.
-    /// Experimental. Infino Cloud only; the account needs the agent APIs
-    /// enabled (the service answers 403 otherwise). The keyword options are
-    /// `projection`, `group_by`, `line_base`, `ignore_case`, `limit` and
-    /// `rerank` (a dict with `question` and optionally `k`).
-    #[pyo3(signature = (table, field, literal, **options))]
-    fn find<'py>(
-        &self,
-        py: Python<'py>,
-        table: &str,
-        field: &str,
-        literal: &str,
-        options: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let options: FindOptions =
-            serde_json::from_value(options_json(py, options)?).map_err(bad_argument("find", options))?;
-        let found = py
-            .detach(|| self.inner.find_raw(table, field, literal, &options))
-            .map_err(py_err)?;
-        json_to_py(py, &found)
-    }
-
-    /// Ask whether `rows`, which `statement` returned, answer `question`.
-    /// Experimental. Infino Cloud only; the account needs the agent APIs
-    /// enabled (the service answers 403 otherwise).
-    #[pyo3(signature = (table, field, statement, rows, question=None))]
-    fn validate<'py>(
-        &self,
-        py: Python<'py>,
-        table: &str,
-        field: &str,
-        statement: &str,
-        rows: &Bound<'py, PyAny>,
-        question: Option<&str>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let rows = rows_from_py(py, rows)?;
-        let verdict = py
-            .detach(|| {
-                self.inner
-                    .validate_raw(table, field, statement, &rows, question)
-            })
-            .map_err(py_err)?;
-        json_to_py(py, &verdict)
-    }
-
-    /// Every join among `tables`, each as a predicate ready for `ON`.
-    /// Experimental. Infino Cloud only; the account needs the agent APIs
-    /// enabled (the service answers 403 otherwise).
-    fn join_keys<'py>(&self, py: Python<'py>, tables: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
-        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
-        let keys = py
-            .detach(|| self.inner.join_keys_raw(&names))
-            .map_err(py_err)?;
-        json_to_py(py, &keys)
-    }
-
-    /// Read one table's card: its schema with index roles, statistics and
-    /// sample rows. Experimental. Infino Cloud only; the account needs the
-    /// agent APIs enabled (the service answers 403 otherwise). The keyword
-    /// options are `tier`, `question`, `whole`, `families`, `pattern` and
-    /// `limit`.
-    #[pyo3(signature = (table, **options))]
-    fn table_card<'py>(
-        &self,
-        py: Python<'py>,
-        table: &str,
-        options: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let options: TableCardOptions = serde_json::from_value(options_json(py, options)?)
-            .map_err(bad_argument("table_card", options))?;
-        let record = py
-            .detach(|| self.inner.table_card_raw(table, &options))
-            .map_err(py_err)?;
-        json_to_py(py, &record)
-    }
-
-    /// Render several tables' cards as one text for a prompt. Experimental.
-    /// Infino Cloud only; the account needs the agent APIs enabled (the
-    /// service answers 403 otherwise). The keyword options are `tier`,
-    /// `question` and `overview`.
-    #[pyo3(signature = (tables, **options))]
-    fn prompt_cards<'py>(
-        &self,
-        py: Python<'py>,
-        tables: Vec<String>,
-        options: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let options: PromptCardsOptions = serde_json::from_value(options_json(py, options)?)
-            .map_err(bad_argument("prompt_cards", options))?;
-        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
-        let cards = py
-            .detach(|| self.inner.prompt_cards_raw(&names, &options))
-            .map_err(py_err)?;
-        json_to_py(py, &cards)
-    }
-
-    /// Hand `question` to the service's retrieval sub-agent and get the
-    /// facts back. Each call runs a model loop billed to the account.
-    /// Experimental. Infino Cloud only; the account needs the agent APIs
-    /// enabled (the service answers 403 otherwise). The keyword options are
-    /// `table`, `tables`, `projection`, `k`, `answer`, `context`, `facts`,
-    /// `include_transcript`, `max_turns`, `max_wall_secs` and `playbook`.
-    #[pyo3(signature = (question, **options))]
-    fn sub_agent<'py>(
-        &self,
-        py: Python<'py>,
-        question: &str,
-        options: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let options: SubAgentOptions = serde_json::from_value(options_json(py, options)?)
-            .map_err(bad_argument("sub_agent", options))?;
-        let answer = py
-            .detach(|| self.inner.sub_agent_raw(question, &options))
-            .map_err(py_err)?;
-        json_to_py(py, &answer)
-    }
-
-    /// Expand `rows` of `table` to the rows of other tables they point at.
-    /// Returns results only where the service has a graph for the database.
-    /// Experimental. Infino Cloud only; the account needs the agent APIs
-    /// enabled (the service answers 403 otherwise).
-    #[pyo3(signature = (table, rows, query=None, statement=None))]
-    fn graph_expand<'py>(
-        &self,
-        py: Python<'py>,
-        table: &str,
-        rows: &Bound<'py, PyAny>,
-        query: Option<&str>,
-        statement: Option<&str>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let rows = rows_from_py(py, rows)?;
-        let expansion = py
-            .detach(|| self.inner.graph_expand_raw(table, &rows, query, statement))
-            .map_err(py_err)?;
-        json_to_py(py, &expansion)
-    }
-
-    /// Run one SQL statement over `facts`, the facts the service's
-    /// knowledge graph holds. Returns rows only where the service has a
-    /// graph for the database. Experimental. Infino Cloud only; the account
-    /// needs the agent APIs enabled (the service answers 403 otherwise).
-    fn graph_facts<'py>(&self, py: Python<'py>, sql: &str) -> PyResult<Bound<'py, PyAny>> {
-        let facts = py
-            .detach(|| self.inner.graph_facts_raw(sql))
-            .map_err(py_err)?;
-        json_to_py(py, &facts)
-    }
-
-    /// Start a load: the service reads the files at the request's `source`
-    /// and writes their rows into a table. `request` is a dict in the
-    /// service's shape; only `source` is required. Experimental. Infino
-    /// Cloud only.
-    fn load<'py>(
-        &self,
-        py: Python<'py>,
-        request: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let request: LoadRequest = serde_json::from_value(py_to_json(py, request)?)
-            .map_err(bad_argument("load", None))?;
-        let submitted = py
-            .detach(|| self.inner.load_raw(&request))
-            .map_err(py_err)?;
-        json_to_py(py, &submitted)
-    }
-
-    /// Where `table`'s load stands. Experimental. Infino Cloud only.
-    fn load_status<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyAny>> {
-        let status = py
-            .detach(|| self.inner.load_status_raw(table))
-            .map_err(py_err)?;
-        json_to_py(py, &status)
-    }
-
-    /// Where the plan of a load that named no table stands. Experimental.
-    /// Infino Cloud only.
-    fn load_plan_status<'py>(&self, py: Python<'py>, plan: &str) -> PyResult<Bound<'py, PyAny>> {
-        let status = py
-            .detach(|| self.inner.load_plan_status_raw(plan))
-            .map_err(py_err)?;
-        json_to_py(py, &status)
-    }
-
-    /// Cancel `table`'s load when it is running, or clear its record when it
-    /// has ended. Returns the load being cancelled, or `None` when a record
-    /// was cleared. Experimental. Infino Cloud only.
-    fn cancel_load<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyAny>> {
-        let cancelled = py
-            .detach(|| self.inner.cancel_load_raw(table))
-            .map_err(py_err)?;
-        // No body: the record of a load that had ended was cleared.
-        json_to_py(py, &cancelled.unwrap_or(serde_json::Value::Null))
-    }
-
-    /// Bring a table loaded with `sync` back in line with its source now.
-    /// With `dry_run`, report the files that changed and apply nothing.
-    /// Experimental. Infino Cloud only.
-    #[pyo3(signature = (table, dry_run=false))]
-    fn sync<'py>(
-        &self,
-        py: Python<'py>,
-        table: &str,
-        dry_run: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let pass = py
-            .detach(|| self.inner.sync_raw(table, dry_run))
-            .map_err(py_err)?;
-        json_to_py(py, &pass)
-    }
-}
-
-/// A Python object as JSON, through Python's own `json` module.
-fn py_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
-    let text: String = py.import("json")?.call_method1("dumps", (obj,))?.extract()?;
-    serde_json::from_str(&text).map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-/// The service's answer as a Python object, through Python's `json` module:
-/// every field it carried and none added.
-fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
-    py.import("json")?
-        .call_method1("loads", (value.to_string(),))
-}
-
-/// A list of row dicts as JSON documents.
-fn rows_from_py(py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<Vec<serde_json::Value>> {
-    match py_to_json(py, rows)? {
-        serde_json::Value::Array(rows) => Ok(rows),
-        _ => Err(PyValueError::new_err("rows must be a list of dicts")),
-    }
-}
-
-/// A preview operation's keyword options as the JSON its options type reads.
-fn options_json(
-    py: Python<'_>,
-    options: Option<&Bound<'_, PyDict>>,
-) -> PyResult<serde_json::Value> {
-    match options {
-        Some(options) => py_to_json(py, options.as_any()),
-        None => Ok(serde_json::Value::Object(serde_json::Map::new())),
-    }
-}
-
-/// The error for an argument of `op` its type refuses. A keyword `op` does
-/// not take is a `TypeError`, as it is for any Python function; a value of
-/// the wrong kind, or a key a nested dict does not take, is a `ValueError`.
-fn bad_argument<'a>(
-    op: &'static str,
-    keywords: Option<&'a Bound<'_, PyDict>>,
-) -> impl Fn(serde_json::Error) -> PyErr + 'a {
-    move |e| {
-        let message = e.to_string();
-        let unknown = message
-            .strip_prefix("unknown field `")
-            .and_then(|rest| rest.split_once('`'))
-            .map(|(name, _)| name)
-            .filter(|name| keywords.is_some_and(|k| k.contains(name).unwrap_or(false)));
-        match unknown {
-            Some(name) => PyTypeError::new_err(format!(
-                "{op}() got an unexpected keyword argument '{name}'"
-            )),
-            None => PyValueError::new_err(format!("{op}: {message}")),
-        }
     }
 }
 
@@ -1210,23 +890,6 @@ impl PlannedRepair {
     }
 }
 
-/// An idempotency token as Python passes it: a `str` key, or a
-/// `(scope, seq)` tuple.
-#[derive(FromPyObject)]
-enum PyToken {
-    Key(String),
-    Sequence(String, u64),
-}
-
-impl PyToken {
-    fn as_token(&self) -> IdempotencyToken<'_> {
-        match self {
-            PyToken::Key(key) => IdempotencyToken::Key(key),
-            PyToken::Sequence(scope, seq) => IdempotencyToken::Sequence { scope, seq: *seq },
-        }
-    }
-}
-
 /// A single-table handle.
 #[pyclass]
 struct Table {
@@ -1242,30 +905,13 @@ impl Table {
     /// values, and a value whose type disagrees with the column's is
     /// refused. Durable when this returns — one `append` == one commit ==
     /// one sealed superfile, so batch rows per call.
-    ///
-    /// `idempotency_token` makes a retry safe: a `str` key, or a
-    /// `(scope, seq)` tuple for the `seq`th commit of the writer `scope`.
-    /// When the table already holds the token, the call returns without
-    /// appending again. Empty input records nothing. Refused for a table
-    /// with no storage (`memory://`).
-    #[pyo3(signature = (data, *, idempotency_token=None))]
-    fn append(
-        &self,
-        py: Python<'_>,
-        data: &Bound<'_, PyAny>,
-        idempotency_token: Option<PyToken>,
-    ) -> PyResult<()> {
-        let token = idempotency_token.as_ref().map(PyToken::as_token);
+    fn append(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         match append_input(py, data, &self.schema(py)?)? {
             // Append commits a superfile to storage — release the GIL. The
             // engine brings the batch to the table's shape: a column it does
             // not have joins the schema, an absent nullable one is null-filled.
-            AppendInput::Batch(batch) => py
-                .detach(|| self.inner.append(&batch, token))
-                .map_err(py_err),
-            AppendInput::Rows(rows) => py
-                .detach(|| self.inner.append_rows(&rows, token))
-                .map_err(py_err),
+            AppendInput::Batch(batch) => py.detach(|| self.inner.append(&batch)).map_err(py_err),
+            AppendInput::Rows(rows) => py.detach(|| self.inner.append_rows(&rows)).map_err(py_err),
             // Empty input — nothing to append (no empty commit).
             AppendInput::Empty => Ok(()),
         }
@@ -1275,66 +921,23 @@ impl Table {
     /// commit writes are keyed `data/<stem>-<uuid>.sf.parquet`, with the stem
     /// the key-safe form of `source_name` (lowercase `[a-z0-9_]`), so a
     /// bucket listing shows where each came from. The table behaves exactly
-    /// as after `append`, `idempotency_token` included; the name is a label
-    /// on the object key. Not available on a hosted table.
-    #[pyo3(signature = (data, source_name, *, idempotency_token=None))]
+    /// as after `append`; the name is a label on the object key. Not
+    /// available on a hosted table.
     fn append_named(
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         source_name: &str,
-        idempotency_token: Option<PyToken>,
     ) -> PyResult<()> {
-        let token = idempotency_token.as_ref().map(PyToken::as_token);
         match append_input(py, data, &self.schema(py)?)? {
             AppendInput::Batch(batch) => py
-                .detach(|| self.inner.append_named(&batch, source_name, token))
+                .detach(|| self.inner.append_named(&batch, source_name))
                 .map_err(py_err),
             AppendInput::Rows(rows) => py
-                .detach(|| self.inner.append_rows_named(&rows, source_name, token))
+                .detach(|| self.inner.append_rows_named(&rows, source_name))
                 .map_err(py_err),
             AppendInput::Empty => Ok(()),
         }
-    }
-
-    /// Whether the write that carried `token` committed, as the table holds
-    /// it now. Returns a dict whose `"status"` is `"committed"` (with
-    /// `manifest_id`, `committed_ms`, and for a `(scope, seq)` token `seq`,
-    /// the scope's latest committed number, at or past the one asked
-    /// about), `"absent"` (the table never held it, held it before
-    /// `since_ms`, or holds the scope at an earlier number), or `"expired"`
-    /// (retention may have dropped it after `since_ms`, so whether it
-    /// committed is unknown). `since_ms` is required: pass a time, in
-    /// milliseconds since the Unix epoch, before the write was first tried.
-    #[pyo3(signature = (token, since_ms))]
-    fn idempotency_token_status<'py>(
-        &self,
-        py: Python<'py>,
-        token: PyToken,
-        since_ms: u64,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let status = py
-            .detach(|| {
-                self.inner
-                    .idempotency_token_status(token.as_token(), since_ms)
-            })
-            .map_err(py_err)?;
-        let out = PyDict::new(py);
-        match status {
-            TokenStatus::Committed {
-                manifest_id,
-                committed_ms,
-                seq,
-            } => {
-                out.set_item("status", "committed")?;
-                out.set_item("manifest_id", manifest_id)?;
-                out.set_item("committed_ms", committed_ms)?;
-                out.set_item("seq", seq)?;
-            }
-            TokenStatus::Absent => out.set_item("status", "absent")?,
-            TokenStatus::Expired => out.set_item("status", "expired")?,
-        }
-        Ok(out)
     }
 
     /// BM25 search over one FTS column. Returns a pyarrow `Table`.
@@ -1391,47 +994,6 @@ impl Table {
                 let names = projection_refs(&projection);
                 self.inner
                     .bm25_search(column, query, k, opts, names.as_deref())
-            })
-            .map_err(py_err)?;
-        batches_to_pyarrow_table(py, batches)
-    }
-
-    /// BM25 over several FTS columns at once, scored *best fields*. Returns
-    /// a pyarrow `Table`, best first, ties by ascending `_id`.
-    ///
-    /// `clauses` is a sequence of `{"query": str, "fields": [str, ...]}`
-    /// dicts (or `(query, fields)` pairs). Each clause scores a row by its
-    /// best column (the largest `weight * BM25` among its `fields`), and the
-    /// row's score is the sum over the clauses it matches: one `dis_max`
-    /// (tie breaker 0) per clause, summed, as a multi-field `query_string`
-    /// or `multi_match` of type `best_fields` ranks. Each column keeps its
-    /// own analyzer and table-wide statistics.
-    ///
-    /// `mode` is `"or"` (default: a row matching any clause is a hit) or
-    /// `"and"` (it must match every clause), and is also the mode of each
-    /// clause's bare terms, as in `bm25_search`. `weights` maps a column to
-    /// what its scores are multiplied by (1 for a column not named).
-    /// `projection` is as for `bm25_search`.
-    #[pyo3(signature = (clauses, k, mode=None, weights=None, projection=None))]
-    fn bm25_search_fields<'py>(
-        &self,
-        py: Python<'py>,
-        clauses: &Bound<'py, PyAny>,
-        k: usize,
-        mode: Option<&str>,
-        weights: Option<HashMap<String, f32>>,
-        projection: Option<Vec<String>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let clauses = field_clauses(clauses)?;
-        let mut opts = Bm25FieldsOptions::new().with_mode(parse_mode(mode)?);
-        for (column, weight) in weights.unwrap_or_default() {
-            opts = opts.with_weight(column, weight);
-        }
-        let batches = py
-            .detach(|| {
-                let names = projection_refs(&projection);
-                self.inner
-                    .bm25_search_fields(&clauses, k, &opts, names.as_deref())
             })
             .map_err(py_err)?;
         batches_to_pyarrow_table(py, batches)
@@ -1760,9 +1322,8 @@ impl Table {
     }
 
     /// Delete rows matching a SQL predicate string, e.g. `"status = 'spam'"`.
-    /// Needs durable storage — a `memory://` table raises. Runs beside
-    /// appends in flight, and waits for another update or delete on the
-    /// table to finish.
+    /// Needs durable storage — a `memory://` table raises. Waits for appends
+    /// already in flight on the table to commit.
     fn delete(&self, py: Python<'_>, predicate: &str) -> PyResult<MutationStats> {
         // Parse and mutate both off the GIL — neither touches Python.
         let stats = py.detach(|| {
@@ -1774,9 +1335,8 @@ impl Table {
 
     /// Replace rows matching a SQL predicate with `new_rows` (same shapes as
     /// `append`). Replacement is 1:1 — the match count must equal the number
-    /// of rows supplied. Needs durable storage. Runs beside appends in
-    /// flight, and waits for another update or delete on the table to
-    /// finish.
+    /// of rows supplied. Needs durable storage. Waits for appends already in
+    /// flight on the table to commit.
     fn update(
         &self,
         py: Python<'_>,
@@ -1934,37 +1494,6 @@ fn batches_to_pyarrow_table<'py>(
     pyarrow
         .getattr("Table")?
         .call_method1("from_batches", (py_batches,))
-}
-
-/// `bm25_search_fields` clauses from a sequence of `{"query", "fields"}`
-/// dicts or `(query, fields)` pairs.
-fn field_clauses(clauses: &Bound<'_, PyAny>) -> PyResult<Vec<FieldClause>> {
-    let invalid = || {
-        pyo3::exceptions::PyTypeError::new_err(
-            "bm25_search_fields: each clause must be a {\"query\": str, \"fields\": [str]} \
-             dict or a (query, fields) pair",
-        )
-    };
-    let mut out = Vec::new();
-    for item in clauses.try_iter()? {
-        let item = item?;
-        let (query, fields): (String, Vec<String>) = match item.cast::<PyDict>() {
-            Ok(dict) => {
-                if dict.len() != 2 {
-                    return Err(invalid());
-                }
-                let query = dict.get_item("query")?.ok_or_else(invalid)?;
-                let fields = dict.get_item("fields")?.ok_or_else(invalid)?;
-                (
-                    query.extract().map_err(|_| invalid())?,
-                    fields.extract().map_err(|_| invalid())?,
-                )
-            }
-            Err(_) => item.extract().map_err(|_| invalid())?,
-        };
-        out.push(FieldClause::new(query, fields));
-    }
-    Ok(out)
 }
 
 /// Parse the `"or"` (default) / `"and"` boolean mode argument.
@@ -2178,8 +1707,7 @@ def nulled(value):
         .unbind())
     })?;
     let cleaned = nulled.bind(py).call1((records,))?;
-    json.call_method("dumps", (cleaned,), Some(strict))?
-        .extract()
+    json.call_method("dumps", (cleaned,), Some(strict))?.extract()
 }
 
 /// Rows carrying values JSON cannot spell, as one batch typed by the table's
@@ -2290,7 +1818,6 @@ fn infino_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<ConnectionMemoryBudgetError>(),
     )?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
-    m.add("UnavailableError", m.py().get_type::<UnavailableError>())?;
     m.add("SchemaError", m.py().get_type::<SchemaError>())?;
     m.add(
         "AlreadyRunningError",

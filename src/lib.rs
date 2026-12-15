@@ -176,10 +176,6 @@ pub use arrow_schema;
 /// concrete handle stays internal (reachable as `supertable::Supertable`
 /// only under `test-helpers`).
 pub use catalog::Supertable;
-/// The preview operations of Infino Cloud and the types they take and
-/// return: the agent operations and the load operations on a hosted
-/// [`Connection`].
-pub use catalog::hosted;
 /// Catalog entry points and handle: open a `Connection`, then create /
 /// open / drop / list tables.
 pub use catalog::{
@@ -208,7 +204,7 @@ pub use superfile::VectorSearchOptions;
 /// Value types named by the public method signatures.
 pub use superfile::{
     fts::{
-        analysis::{Analyzer, Stemmer, Stopwords},
+        analysis::{Stemmer, Stopwords},
         bm25::Bm25Params,
         reader::{Bm25SearchOptions, BoolMode},
     },
@@ -216,19 +212,13 @@ pub use superfile::{
 };
 pub use supertable::{
     Consistency, GcError, GcReport, MutationStats, OptimizeError, ReindexError,
-    idempotency::{IdempotencyToken, TokenStatus},
-    query::{
-        column_cache::set_decoded_column_cache_bytes,
-        multi_field::{Bm25FieldsOptions, FieldClause},
-        vector::VectorFilter,
-    },
+    query::vector::VectorFilter,
     reindex::{PlannedRepair, ReindexReport, StalenessReport},
     schema::{
         ColumnIndex, FieldDef, FieldId, TableSchema,
         change::{FieldPatch, SchemaPatch},
         error::SchemaError,
     },
-    writer::StagedAppend,
 };
 
 /// Convenience builders for test fixtures. Visible to:

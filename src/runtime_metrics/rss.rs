@@ -25,14 +25,8 @@ use std::{
 
 use tracing::debug;
 
-/// Force the global allocator to return memory it has freed to the OS.
-///
-/// With mimalloc (default-on) this frees the calling thread's empty pages
-/// and purges every arena, which holds the pages any thread has already
-/// given back. Empty pages another live thread still holds stay with it
-/// until that thread collects them. Without mimalloc on glibc (the
-/// language bindings), `malloc_trim` returns the free memory of every
-/// heap. A no-op on any other allocator.
+/// Force the global allocator (mimalloc, default-on) to return freed-but-
+/// retained arenas to the OS. No-op when mimalloc is not the global allocator.
 pub fn purge_allocator() {
     #[cfg(all(not(miri), feature = "mimalloc"))]
     {
@@ -40,20 +34,6 @@ pub fn purge_allocator() {
         // at any time; `true` forces a synchronous collection that
         // releases deferred pages back to the OS.
         unsafe { libmimalloc_sys::mi_collect(true) };
-    }
-    #[cfg(all(
-        not(miri),
-        not(feature = "mimalloc"),
-        target_os = "linux",
-        target_env = "gnu"
-    ))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-        // SAFETY: glibc's `malloc_trim` is thread-safe, takes no pointer
-        // and only releases memory no allocation holds.
-        unsafe { malloc_trim(0) };
     }
 }
 
@@ -490,24 +470,12 @@ pub fn fmt_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use std::hint::black_box;
-    #[cfg(all(not(miri), feature = "mimalloc"))]
-    use std::ptr;
 
-    #[cfg(all(not(miri), feature = "mimalloc"))]
-    use libmimalloc_sys::mi_reserve_os_memory_ex;
     use tempfile::TempDir;
 
     use super::*;
 
-    /// The arena size mimalloc asks for once the heap passes about 120 GiB.
-    #[cfg(all(not(miri), feature = "mimalloc"))]
-    const LARGEST_ARENA_BYTES: usize = 16 << 30;
-
     const TEST_SAMPLER_INTERVAL_MS: u64 = 1_000;
-    /// A sampler's peak is at least this share of the RSS read just after it starts: other tests
-    /// in this process free memory in between, but never half of it, and a sampler that reports
-    /// nothing still fails.
-    const TEST_RSS_FLOOR_DIVISOR: u64 = 2;
     const TEST_ALLOC_SIZE_BYTES: usize = 32 * 1024 * 1024;
     const TEST_PAGE_STRIDE_BYTES: usize = 4096;
     const TEST_MIN_RSS_GROWTH_BYTES: u64 = 16 * 1024 * 1024;
@@ -531,17 +499,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sampler_stopped_at_once_reports_the_process_memory() {
-        // A sampler started and stopped at once, with the process's RSS read just after it starts.
-        //  - Its peak is at least half that reading: other tests in this process free memory in
-        //    between, so the two need not match.
-        // This test pins that a sampler stopped at once still reports the process's memory.
+    fn sampler_returns_at_least_start_rss() {
+        purge_allocator();
+        let before = current_rss_bytes();
         let s = PeakSampler::start(Duration::from_millis(TEST_SAMPLER_INTERVAL_MS));
         let after_start = current_rss_bytes();
         let peak = s.stop();
-        if let Some(after) = after_start {
-            let floor = after / TEST_RSS_FLOOR_DIVISOR;
-            assert!(peak >= floor, "peak {peak} < floor {floor} of {after}");
+        if let (Some(before), Some(after)) = (before, after_start) {
+            let floor = before.min(after);
+            assert!(peak >= floor, "peak {peak} < floor {floor} — seed missing");
         }
     }
 
@@ -724,20 +690,5 @@ mod tests {
         let slice = root.join("system.slice");
         let levels: Vec<&Path> = cgroup_levels(root, &leaf).collect();
         assert_eq!(levels, [leaf.as_path(), slice.as_path(), root]);
-    }
-
-    #[cfg(all(not(miri), feature = "mimalloc"))]
-    #[test]
-    fn the_allocator_takes_a_16_gib_arena() {
-        // Reserve address space for one 16 GiB arena of its own, nothing committed:
-        //  - unpatched mimalloc 3.3.2 refuses it, and past 120 GiB of heap falls back to one
-        //    mapping per 64 KiB until the process aborts at the kernel's mapping limit
-        //  - the patched crate that `[patch.crates-io]` in `Cargo.toml` builds takes it
-        // This test pins that the build links the patched crate, not the crates.io one.
-        let mut arena = ptr::null_mut();
-        // SAFETY: mimalloc reserves fresh address space and writes the new arena's id to `arena`.
-        let status =
-            unsafe { mi_reserve_os_memory_ex(LARGEST_ARENA_BYTES, false, false, true, &mut arena) };
-        assert_eq!(status, 0);
     }
 }

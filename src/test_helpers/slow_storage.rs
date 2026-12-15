@@ -45,9 +45,8 @@ pub struct SlowStorage {
     max_in_flight: AtomicUsize,
     /// Each read's start and finish, in order, by the object it read.
     read_log: Mutex<Vec<ReadEvent>>,
-    /// Which reads are parked before they reach the inner provider: those of an object whose path
-    /// contains this fragment (an empty one parks all), or none.
-    held: watch::Sender<Option<String>>,
+    /// Whether reads are parked before they reach the inner provider.
+    held: watch::Sender<bool>,
 }
 
 impl SlowStorage {
@@ -60,25 +59,19 @@ impl SlowStorage {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             read_log: Mutex::new(Vec::new()),
-            held: watch::Sender::new(None),
+            held: watch::Sender::new(false),
         })
     }
 
     /// Park reads, those in flight and those to come, until
     /// [`Self::release_reads`]. A parked read still counts as started.
     pub fn hold_reads(&self) {
-        self.hold_reads_of("");
-    }
-
-    /// [`Self::hold_reads`] for reads of an object whose path contains `fragment` only; other reads
-    /// go on.
-    pub fn hold_reads_of(&self, fragment: &str) {
-        self.held.send_replace(Some(fragment.to_owned()));
+        self.held.send_replace(true);
     }
 
     /// Let parked reads go on.
     pub fn release_reads(&self) {
-        self.held.send_replace(None);
+        self.held.send_replace(false);
     }
 
     /// Reads started so far, finished or not.
@@ -92,21 +85,6 @@ impl SlowStorage {
             .iter()
             .filter(|event| event.started && event.uri.contains(fragment))
             .count()
-    }
-
-    /// How many reads each object whose path contains `fragment` had, fewest first.
-    pub fn reads_per_object_of(&self, fragment: &str) -> Vec<usize> {
-        let mut reads: HashMap<String, usize> = HashMap::new();
-        for event in self
-            .log()
-            .iter()
-            .filter(|event| event.started && event.uri.contains(fragment))
-        {
-            *reads.entry(event.uri.clone()).or_default() += 1;
-        }
-        let mut counts: Vec<usize> = reads.into_values().collect();
-        counts.sort_unstable();
-        counts
     }
 
     /// The most objects whose path contains `fragment` that ever had a read
@@ -129,21 +107,6 @@ impl SlowStorage {
         most
     }
 
-    /// The most reads of objects whose path contains `fragment` that were ever in flight at
-    /// once, of one object or several.
-    pub fn max_reads_in_flight_of(&self, fragment: &str) -> usize {
-        let mut reading = 0usize;
-        let mut most = 0;
-        for event in self.log().iter().filter(|e| e.uri.contains(fragment)) {
-            match event.started {
-                true => reading += 1,
-                false => reading = reading.saturating_sub(1),
-            }
-            most = most.max(reading);
-        }
-        most
-    }
-
     fn log(&self) -> MutexGuard<'_, Vec<ReadEvent>> {
         self.read_log.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -158,14 +121,10 @@ impl SlowStorage {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
-    /// What a read of `uri` waits for: the delay, then any hold on it.
-    async fn wait(&self, uri: &str) {
+    /// What a read waits for: the delay, then any hold.
+    async fn wait(&self) {
         sleep(self.delay).await;
-        let _ = self
-            .held
-            .subscribe()
-            .wait_for(|held| !held.as_deref().is_some_and(|f| uri.contains(f)))
-            .await;
+        let _ = self.held.subscribe().wait_for(|held| !held).await;
     }
 
     /// Count a read in for as long as the returned guard lives, so a read
@@ -224,13 +183,13 @@ impl StorageProvider for SlowStorage {
 
     async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
         let _read = self.start_read(uri);
-        self.wait(uri).await;
+        self.wait().await;
         self.inner.get(uri).await
     }
 
     async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
         let _read = self.start_read(uri);
-        self.wait(uri).await;
+        self.wait().await;
         self.inner.get_range(uri, range).await
     }
 

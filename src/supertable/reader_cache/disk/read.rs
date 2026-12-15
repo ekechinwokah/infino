@@ -21,7 +21,7 @@ use crate::{
     supertable::{
         StorageRangeSource,
         manifest::{SubsectionOffsets, SuperfileUri},
-        reader_cache::disk::{heap::free_elsewhere, *},
+        reader_cache::disk::*,
     },
 };
 
@@ -319,9 +319,7 @@ impl DiskCacheStore {
         let entry = self
             .fetch_from_source(uri, storage_key, intent, offsets, storage)
             .await?;
-        // Freeing thousands of footers and page indexes takes seconds: the open that crossed the
-        // cap does not wait for it.
-        free_elsewhere(self.release_unheld_lazy_entries_over_cap());
+        self.release_unheld_lazy_entries_over_cap();
         Ok((entry, OpenTier::Source))
     }
 
@@ -1052,7 +1050,7 @@ mod tests {
         );
         source.range(0, 64).await.expect("range read fills a block");
 
-        store.block_jobs_settled().await;
+        store.block_writes_settled().await;
 
         drop(source);
         assert!(

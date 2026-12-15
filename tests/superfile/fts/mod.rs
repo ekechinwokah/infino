@@ -11,7 +11,6 @@ pub mod multi_column;
 pub mod must_should;
 pub mod negation;
 pub mod old_format_superfile;
-pub mod pattern_tokenizer;
 pub mod phrase;
 pub mod pipeline;
 pub mod score_floor;

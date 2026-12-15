@@ -71,7 +71,7 @@ use crate::{
             SuperfileHit,
             dispatch::apply_tombstone_filter,
             exec::common::{
-                Arity, arg_to_string, arg_to_usize, output_schema_with_score, resolve_hits,
+                arg_to_string, arg_to_usize, output_schema_with_score, resolve_hits,
                 top_k_statistics, traced_tvf,
             },
             vector::{MissingRow, place_for_scalar_resolve},
@@ -84,12 +84,9 @@ use crate::{
 pub(crate) const GRAPH_WALK_UDTF: &str = "graph_walk";
 /// SQL name of the ranked walk.
 pub(crate) const GRAPH_RANK_UDTF: &str = "graph_rank";
-/// The arguments after the catalog adapter has taken the table name.
-const GRAPH_ARITY: Arity = Arity {
-    min: 4,
-    max: 4,
-    arguments: "seed_table, seed_ids, hops, k",
-};
+/// Argument count after the catalog adapter has taken the table name:
+/// `(seed_table, seed_ids, hops, k)`.
+const GRAPH_ARG_COUNT: usize = 4;
 /// Most hops a walk may take from its seeds. The walk reaches every node
 /// within the hops before its rows are filtered to the target table, so the
 /// hops bound how much of a connected graph one statement touches; past
@@ -158,11 +155,11 @@ impl TableFunctionImpl for GraphFunc {
     fn call_with_args(&self, args: TableFunctionArgs) -> DfResult<Arc<dyn TableProvider>> {
         let name = self.traversal.name();
         let args = args.exprs();
-        if !GRAPH_ARITY.takes(args.len()) {
-            return Err(DataFusionError::Plan(GRAPH_ARITY.expects(
-                name,
-                args.len(),
-                &["table"],
+        if args.len() != GRAPH_ARG_COUNT {
+            return Err(DataFusionError::Plan(format!(
+                "{name} expects {} arguments (table, seed_table, seed_ids, hops, k), got {}",
+                GRAPH_ARG_COUNT + 1,
+                args.len() + 1
             )));
         }
         let seed_table = arg_to_string(&args[0], &format!("{name} seed_table"))?;
@@ -618,7 +615,6 @@ mod tests {
     use crate::{
         catalog::{Connection, IndexSpec, connect},
         config::{CompactionSettings, OptimizeOptions},
-        runtime_metrics::op_stats::with_op_stats,
         supertable::schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE},
     };
 
@@ -648,7 +644,7 @@ mod tests {
         .expect("things");
         db.create_table(THINGS, schema, IndexSpec::new())
             .expect("create things")
-            .append(&batch, None)
+            .append(&batch)
             .expect("append things");
         let rows = db
             .query_sql("SELECT _id FROM things ORDER BY _id")
@@ -701,7 +697,7 @@ mod tests {
         let table = graph
             .create_table(EDGES, schema, IndexSpec::new())
             .expect("create edges");
-        table.append(&batch, None).expect("append edges");
+        table.append(&batch).expect("append edges");
         table
             .optimize(
                 &OptimizeOptions::compact(CompactionSettings::default()).with_adjacency(
@@ -908,56 +904,6 @@ mod tests {
         drop(graph);
         let gone = rows_db.query_sql(&walk).expect_err("the graph was dropped");
         assert!(gone.to_string().contains("dropped"), "{gone}");
-    }
-
-    /// One scoped statement's `tables_read`.
-    fn tables_read(db: &Connection, sql: &str) -> u64 {
-        let (_, stats) = with_op_stats(|| db.query_sql(sql).expect("query_sql"));
-        stats.tables_read
-    }
-
-    /// A walk reads its edge table and the table whose rows it returns, each
-    /// counted once however often the statement names it.
-    #[test]
-    fn a_walk_counts_each_table_it_reads_once() {
-        let dir = TempDir::new().expect("tempdir");
-        let db = connect(format!("file://{}", dir.path().display())).expect("connect");
-        let ids = things(&db);
-        edges(&db, &ids);
-
-        let join = format!(
-            "SELECT t.name FROM graph_walk('edges', 'things', 'things', [{}], 1, 1) g \
-             JOIN things t ON t._id = g._id",
-            ids[0]
-        );
-        assert_eq!(tables_read(&db, &join), 2, "edges, and things once");
-    }
-
-    /// An attached graph's edge table is a table of its own catalog: it
-    /// counts apart from a table of this catalog that shares its name.
-    #[test]
-    fn an_attached_edge_table_counts_apart_from_a_namesake() {
-        let dir = TempDir::new().expect("tempdir");
-        let rows_db = connect("memory://").expect("connect");
-        let ids = things(&rows_db);
-        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
-        rows_db
-            .create_table(EDGES, schema, IndexSpec::new())
-            .expect("create this catalog's edges");
-        let graph = connect(format!("file://{}", dir.path().display())).expect("connect");
-        edges(&graph, &ids);
-        rows_db.attach_graph(&graph, EDGES);
-
-        let sql = format!(
-            "SELECT e.name FROM edges e \
-             CROSS JOIN graph_walk('things', 'things', [{}], 1, 10) g",
-            ids[0]
-        );
-        assert_eq!(
-            tables_read(&rows_db, &sql),
-            3,
-            "this catalog's edges and things, and the graph's edges"
-        );
     }
 
     /// One id, an array literal and an unfolded `make_array` all read as

@@ -38,7 +38,6 @@ pub mod ids;
 #[cfg(not(feature = "test-helpers"))]
 pub(crate) mod ids;
 pub mod lazy_source;
-pub(crate) mod load_watch;
 pub(crate) mod range;
 pub mod reader;
 pub mod stats;
@@ -48,7 +47,5 @@ pub use error::{BuildError, FtsError, ReadError, VectorError};
 pub use lazy_source::{
     BytesLazyByteSource, CacheBlocks, CacheRoom, LazyByteSource, LazyByteSourceError,
 };
-pub(crate) use lazy_source::{
-    LazySubSource, PrefetchedSource, RangeHint, held_buffer_bytes, held_table_bytes,
-};
+pub(crate) use lazy_source::{LazySubSource, PrefetchedSource};
 pub use reader::{OpenOptions, SuperfileReader, VectorSearchOptions};

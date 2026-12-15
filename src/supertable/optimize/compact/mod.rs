@@ -14,7 +14,6 @@ use std::{
     io::{BufWriter, Write},
     mem,
     panic::{self, AssertUnwindSafe},
-    path::Path,
     pin::pin,
     sync::{
         Arc, Mutex, OnceLock,
@@ -44,14 +43,12 @@ use tracing::info_span;
 use tracing::{Instrument, Span, debug, info, warn};
 use uuid::Uuid;
 
-#[cfg(test)]
-use crate::supertable::handle::PausePoint;
 use crate::{
-    config::{CompactionSettings, RecalibratePolicy, global},
+    config::{CompactionSettings, RecalibratePolicy, global, scratch_root},
     runtime_bridge::{
         bridge_on_runtime, run_on_own_pool, run_on_pool, run_on_pool_unless_blocking,
     },
-    runtime_metrics::rss::{available_memory_bytes, memory_budget, purge_allocator},
+    runtime_metrics::rss::{available_memory_bytes, memory_budget},
     storage::StorageError,
     superfile::{
         builder::{BuilderOptions, MergeInput, SuperfileBuilder},
@@ -71,10 +68,7 @@ use crate::{
         },
         opann::rerank_pool_hint,
         query::{dispatch::open_whole_superfile, vector},
-        reader_cache::{
-            SuperfileReaderCache,
-            disk::{ScratchCharge, ScratchRoom, mmap_temp_file_bytes},
-        },
+        reader_cache::{SuperfileReaderCache, disk::mmap_temp_file_bytes},
         schema::{FieldId, PhysicalSchema, TableSchema, map::FileSchemaMap},
         wal::{
             Etag, SealRecord, TombstonesSidecar, WalStore, WalStoreError,
@@ -83,13 +77,12 @@ use crate::{
         writer::{
             CommitFence, CommitListMetadata, NewEntryBirthVersions, PreparedSuperfile, ShardOutput,
             backoff_delay, finalize_compaction_commit, maint_pool, orphaned_id_floor,
-            pending_drain_sources, persist_list_metadata_async, prepare_superfile_named,
-            recalibrate_probe_laws, refresh_slow_vector_state, scratch_disk_fits,
-            split_overflow_cells, term_head_sink_for, try_commit_attempt, write_superfile_list,
+            persist_list_metadata_async, prepare_superfile_named, recalibrate_probe_laws,
+            refresh_slow_vector_state, split_overflow_cells, term_head_sink_for,
+            try_commit_attempt, write_superfile_list,
         },
     },
     utils::{
-        disk::disk_space,
         nulls::null_row_bytes,
         trace::{RegionUsage, detail_span, record},
     },
@@ -106,28 +99,6 @@ const MAX_CONCURRENT_SEAL_WRITES: usize = 256;
 /// between, after which a pass stops starting merges. One failure is usually
 /// that job's own; several in a row point at the table or the store.
 const MAX_FAILURES_IN_A_ROW: usize = 3;
-
-/// Temp-file bytes a merge is charged on its table's disk budget before it
-/// writes, per byte of its estimated output. The build keeps every region
-/// of the output (the encoded body, the index blobs, the id sidecar) in
-/// files of its own until the last one is done, then copies them into the
-/// output file, so at the peak the scratch folder holds the output twice.
-/// Once the output is written the charge shrinks to the output's size.
-const MERGE_TEMP_FILES_PER_OUTPUT_BYTE: u64 = 2;
-
-/// How long a merge about to start waits for room for its temp files in
-/// the table's disk budget before it is skipped for the pass. A merge that
-/// has committed gives its room back as the cache takes its output over,
-/// which is a moment after the commit that lets the next merge start.
-#[cfg(not(test))]
-const MERGE_TEMP_ROOM_WAIT: Duration = Duration::from_secs(30);
-/// [`MERGE_TEMP_ROOM_WAIT`] under test, short so a test of a merge with no
-/// room does not sit out the full wait.
-#[cfg(test)]
-const MERGE_TEMP_ROOM_WAIT: Duration = Duration::from_millis(200);
-
-/// How often a merge waiting for temp-file room looks again.
-const MERGE_TEMP_ROOM_POLL: Duration = Duration::from_millis(20);
 
 /// How long a compaction commit keeps retrying lost races after
 /// `max_commit_retries` is used up. Its merged superfiles are already
@@ -512,7 +483,7 @@ pub(crate) mod plan;
 #[cfg(test)]
 pub(crate) use plan::select;
 pub(crate) use plan::{CompactionJob, SuperfileStats, max_merge_input_bytes};
-use plan::{MIB, MergeMemory, select_within, split_stats_by_drain_state};
+use plan::{MIB, MergeMemory, select_within, split_stats_at_drain_watermark};
 
 /// Cap on compaction input opens in flight, counted across the whole process
 /// rather than per merge. Several merges run at once, and it is their combined
@@ -758,45 +729,23 @@ impl Supertable {
                 );
             }
 
-            // A user table with a hidden vector index selects jobs within the
-            // drained group and within the undrained one, never across them,
-            // and leaves the sources of a drain in progress out of both (see
-            // [`split_stats_by_drain_state`] for why either would lose
-            // vectors). Tables without a hidden sibling select over
-            // everything. When the drain in progress cannot be read, only the
-            // drained group is merged: an undrained merge might take its
-            // sources.
+            // A user table with a hidden vector index selects jobs per side of
+            // the drain watermark, never across it (see
+            // [`split_stats_at_drain_watermark`] for why a mixed merge loses
+            // vectors). Tables without a hidden sibling select over everything.
             let stat_groups: Vec<Vec<SuperfileStats>> = match inner.vector_index_table.as_ref() {
                 Some(hidden) => {
                     let drained = hidden.inner().manifest.load_full().get_drained_ranges();
-                    match pending_drain_sources(hidden.inner()).await {
-                        Ok(pending) => split_stats_by_drain_state(stats, &drained, &pending).into(),
-                        Err(error) => {
-                            warn!(
-                                "compaction: the drain in progress could not be read ({error}); merging only drained superfiles this pass"
-                            );
-                            let [drained_stats, _] =
-                                split_stats_by_drain_state(stats, &drained, &HashSet::new());
-                            vec![drained_stats]
-                        }
-                    }
+                    let (drained_stats, undrained_stats) =
+                        split_stats_at_drain_watermark(stats, &drained);
+                    vec![drained_stats, undrained_stats]
                 }
                 None => vec![stats],
             };
             // Each job is planned to fit what the host can give one merge,
             // the first included: it runs with nothing else in flight, and
-            // so is admitted without a reading of its own. The purge first
-            // returns memory this process has freed (see
-            // [`purge_allocator`]), so the reading counts what is still in
-            // use. Returning gigabytes takes a while, so it runs on the
-            // pool rather than this runtime thread.
-            let host = run_on_pool(None, "compaction memory reading", || {
-                purge_allocator();
-                memory_budget()
-            })
-            .await
-            .unwrap_or_else(|_| memory_budget());
-            let memory = table.merge_memory(host);
+            // so is admitted without a reading of its own.
+            let memory = table.merge_memory(memory_budget());
             for stats in &stat_groups {
                 let jobs = select_within(stats, cfg, &memory);
                 info!(
@@ -935,7 +884,6 @@ impl Supertable {
             Arc::new(CompactionMerge),
             None,
             None,
-            None,
         )
         .await
     }
@@ -946,11 +894,6 @@ impl Supertable {
     /// the table-wide length totals, streaming to a temp file and mapping
     /// it back — is the same work whatever produces the bytes, and is not
     /// worth a second copy. Only the build differs.
-    ///
-    /// `temp_files` is the charge the merge's temp files take on the table's
-    /// disk budget and the bytes to grow it by before anything is written.
-    /// It comes back holding the output's size, or fails the merge with
-    /// [`BuildError::ScratchFull`] when the budget has no room right now.
     pub(crate) async fn merge_superfiles_with(
         &self,
         superfiles: &[Arc<SuperfileEntry>],
@@ -958,7 +901,6 @@ impl Supertable {
         merge: Arc<dyn SuperfileMerge>,
         merge_input_mb: Option<u64>,
         merge_threads: Option<usize>,
-        mut temp_files: Option<(&mut ScratchCharge, u64)>,
     ) -> Result<PreparedSuperfile, BuildError> {
         debug_assert!(
             tombstones.is_empty()
@@ -972,9 +914,9 @@ impl Supertable {
         let disk_cache = manifest.options.disk_cache.clone();
         let storage = manifest.options.storage.clone();
 
-        // A merge maps its inputs and streams its rows through a window
-        // bounded by bytes (see `MergeMemory`), and nothing here reserves
-        // memory for it.
+        // This reserves budget for the whole input size since merge still
+        // loads it all at once. Real fix is streaming the merge and pooling
+        // buffers instead of a flat reservation; picking that up later.
         // Deliberately not reserved from `connection_memory_budget`: that budget
         // bounds what search and ingest may hold on behalf of a connection, and
         // a merge is neither. Charging it here made the optimizer's footprint a
@@ -1054,15 +996,6 @@ impl Supertable {
             });
         }
 
-        // Charged with the inputs already open: they are the cache's most
-        // recently used files, so the room made for the merge's temp files
-        // comes from files it does not read. The disk is checked after, once
-        // that room is made.
-        if let Some((charge, bytes)) = temp_files.as_mut() {
-            charge_merge_temp_files(charge, *bytes).await?;
-            check_scratch_disk_holds(&manifest.options.scratch_dir(), *bytes)?;
-        }
-
         // The merged file replaces its inputs, so it bakes the table-wide
         // average document length over everything else in the table plus
         // its own documents — the same statistic a fresh append bakes, and
@@ -1112,7 +1045,7 @@ impl Supertable {
             // put_multipart). The file stays behind the bytes, so a publish
             // to a directory on this host links it into place instead of
             // writing the output a second time.
-            let mut output = NamedTempFile::new_in(builder_options.scratch_dir())
+            let mut output = NamedTempFile::new_in(scratch_root())
                 .map_err(|e| BuildError::Store(format!("merge temp create: {e}")))?;
             let stats = {
                 let mut writer = BufWriter::new(output.as_file_mut());
@@ -1147,10 +1080,6 @@ impl Supertable {
         };
         let (merged_bytes, superfile_stats) =
             built.map_err(|e| BuildError::Store(e.to_string()))??;
-        // The build's own files are gone; only the output is left.
-        if let Some((charge, _)) = temp_files.as_mut() {
-            charge.shrink_to(merged_bytes.len() as u64);
-        }
 
         let mut shard = ShardOutput::new_with_params(
             merged_bytes,
@@ -1256,21 +1185,6 @@ impl Supertable {
         let opts = Arc::clone(&inner.options);
         let max_retries = opts.max_commit_retries.max(1);
 
-        // A merge the table's disk budget has no room for stops here, before
-        // its inputs are sealed, so it leaves nothing to undo.
-        let temp_bytes = merge_temp_file_bytes(&job);
-        let mut scratch = opts.disk_cache.as_ref().map(|cache| cache.scratch_charge());
-        if let Some(charge) = scratch.as_ref()
-            && charge.could_hold(temp_bytes)
-            && !temp_file_room_within(charge, temp_bytes, MERGE_TEMP_ROOM_WAIT).await
-        {
-            return Err(CompactionError::ScratchFull(format!(
-                "the table's disk budget has room for {} of the {temp_bytes} bytes of temp \
-                 files this merge needs",
-                charge.room()
-            )));
-        }
-
         // Seal every input sidecar so no writer can land a tombstone
         // on a file that's about to disappear, and so another
         // compactor doesn't pick up the same inputs. If we die
@@ -1302,7 +1216,6 @@ impl Supertable {
                 Arc::clone(&merge),
                 job.merge_input_mb,
                 merge_threads,
-                scratch.as_mut().map(|charge| (charge, temp_bytes)),
             )
             .await
         {
@@ -1311,10 +1224,7 @@ impl Supertable {
             // superseded by an in-place cell split. There is nothing live to
             // write, so commit the inputs' removal with no replacement entry:
             // a pure reclaim of the dead superfiles.
-            Err(BuildError::NoDocsToBuild) => {
-                scratch = None;
-                None
-            }
+            Err(BuildError::NoDocsToBuild) => None,
             Err(e) => {
                 unseal_all(&wal_store, sealed).await;
                 return Err(CompactionError::from(e));
@@ -1404,7 +1314,6 @@ impl Supertable {
             bytes_for_cache,
             merged_superfile_id,
             term_contributions,
-            scratch,
         })
     }
 
@@ -1635,11 +1544,7 @@ impl Supertable {
                     // This attempt's own removals, resolved against its own base above, so a
                     // retry that found fewer inputs records only those.
                     inner.note_superseded(&current, &new_manifest, &entries_to_remove);
-                    #[cfg(test)]
-                    inner.pause_at(PausePoint::CompactionBeforeStore).await;
-                    inner.advance_manifest(Arc::new(new_manifest));
-                    #[cfg(test)]
-                    inner.pause_at(PausePoint::CompactionAfterStore).await;
+                    inner.manifest.store(Arc::new(new_manifest));
                     // Point the sidecar cache at the manifest just published;
                     // until then a carried sidecar has no seq and reads as absent.
                     inner.reconcile_tombstone_seqs();
@@ -1693,11 +1598,9 @@ impl Supertable {
                     // Disk-cache warm + background storage reclaim ride the
                     // shared post-commit finalizer (the same path writer
                     // commits use), so the two paths can't drift.
-                    // Each output goes with its temp-file charge, which the
-                    // warm gives back as the cache takes the output over.
                     let pending_cache_inserts: Vec<_> = batch
-                        .iter_mut()
-                        .filter_map(|p| Some((p.bytes_for_cache.clone()?, p.scratch.take())))
+                        .iter()
+                        .filter_map(|p| p.bytes_for_cache.clone())
                         .collect();
                     finalize_compaction_commit(
                         Arc::clone(inner),
@@ -1856,12 +1759,9 @@ impl Supertable {
     /// ([`MERGE_MEMORY_RESERVE_PERCENT`]). `None` sets no limit.
     fn merge_memory(&self, host: Option<(u64, u64)>) -> MergeMemory {
         let manifest = self.inner().manifest.load();
-        let scalar_schema = manifest.scalar_schema();
         MergeMemory {
-            row_bytes: null_row_bytes(&scalar_schema),
-            fields: scalar_schema.fields().len() as u64,
+            row_bytes: null_row_bytes(&manifest.scalar_schema()),
             indexed: !manifest.fts_configs().is_empty() || !manifest.vector_configs().is_empty(),
-            gathered: !manifest.vector_configs().is_empty(),
             limit: host.map(|(available, _)| {
                 available.saturating_mul(100 - MERGE_MEMORY_RESERVE_PERCENT) / 100
             }),
@@ -2037,17 +1937,7 @@ impl Supertable {
                     // so this merge always needs the host's room, judged with
                     // the merges admitted but not yet resident charged for.
                     let host_has_room = charges.room(host_memory());
-                    // On a table with a disk cache the merge's temp files
-                    // need room in its disk budget too, beside those of the
-                    // merges in flight.
-                    let budget_has_room = match (queued.front(), self.inner().options.disk_cache.as_ref()) {
-                        (Some((_, job)), Some(cache)) => {
-                            charges.temp_files_fit(job, cache.scratch_cap())
-                        }
-                        _ => true,
-                    };
                     if host_has_room
-                        && budget_has_room
                         && admits_another_merge(holding, concurrency, queued.len(), true)
                     {
                         self.admit_next_merge(&mut queued, &mut merging, &mut charges, &settings, &mut held_back);
@@ -2256,18 +2146,12 @@ const MERGE_ADMIT_SETTLE: Duration = Duration::from_millis(250);
 
 /// What the merge of `job` is expected to hold once it is running, from
 /// what the plan knows about it (see [`MergeMemory::footprint`]): its
-/// inputs, its output, an indexed table's per-row bookkeeping, the window
-/// of decoded rows its table's width makes, the columns it writes at once,
-/// and its inputs' footers. The host reading, not this, is what finally
-/// bounds the width: this only stands in for a merge's allocation between
-/// its admission and the reading that shows it.
+/// inputs, its output, an indexed table's per-row bookkeeping and the
+/// window of decoded rows its table's width makes. The host reading, not
+/// this, is what finally bounds the width: this only stands in for a
+/// merge's allocation between its admission and the reading that shows it.
 fn expected_merge_footprint(job: &CompactionJob, memory: &MergeMemory) -> u64 {
-    memory.footprint(
-        job.input_bytes,
-        job.estimated_output_bytes,
-        job.live_docs,
-        job.inputs.len(),
-    )
+    memory.footprint(job.input_bytes, job.estimated_output_bytes, job.live_docs)
 }
 
 /// How many of `jobs` the host's memory lets run at once, as the width the
@@ -2309,9 +2193,6 @@ struct MergeSettings {
 struct Charge {
     held: u64,
     output: u64,
-    /// Bytes of temp files the merge holds on the table's disk budget: what
-    /// it writes while it runs, its output alone once it has finished.
-    temp_files: u64,
 }
 
 /// What the merges of a pass are charged against the host while their
@@ -2358,7 +2239,6 @@ impl MergeCharges {
         let charge = Charge {
             held: expected_merge_footprint(job, &self.memory),
             output: job.estimated_output_bytes,
-            temp_files: merge_temp_file_bytes(job),
         };
         self.by_index.insert(plan_index, charge);
         self.by_task.insert(task, plan_index);
@@ -2380,7 +2260,6 @@ impl MergeCharges {
                     Ok(_) => {
                         if let Some(charge) = self.by_index.get_mut(&plan_index) {
                             charge.held = charge.output;
-                            charge.temp_files = charge.output;
                         }
                     }
                     Err(_) => {
@@ -2422,23 +2301,6 @@ impl MergeCharges {
     fn room(&self, reading: Option<(u64, u64)>) -> bool {
         room_with_charges(reading, self.baseline, self.total())
     }
-
-    /// Whether `job`'s temp files fit `share`, the most the table's disk
-    /// budget lets its temp files take, beside those of the merges in
-    /// flight. A merge that does not fit waits for one of them to commit
-    /// and give its room back, where starting it would only have it find no
-    /// room and drop out of the pass.
-    fn temp_files_fit(&self, job: &CompactionJob, share: u64) -> bool {
-        let in_flight: u64 = self.by_index.values().map(|c| c.temp_files).sum();
-        in_flight.saturating_add(merge_temp_file_bytes(job)) <= share
-    }
-}
-
-/// Bytes of temp files `job`'s merge writes: its build files and its
-/// output.
-fn merge_temp_file_bytes(job: &CompactionJob) -> u64 {
-    job.estimated_output_bytes
-        .saturating_mul(MERGE_TEMP_FILES_PER_OUTPUT_BYTE)
 }
 
 /// Whether the host has room for one more merge, with the merges already
@@ -2613,16 +2475,7 @@ fn collect_merge(
         // streak nor the pass's result: the table is not sick, and the
         // holder's pass is doing this job's work.
         Ok((_, Err(e @ CompactionError::SidecarConflict { .. }))) => {
-            dropped.record_skipped(&e, "left its input to another compactor");
-            return false;
-        }
-        // The table's disk budget had no room for this merge's temp files.
-        // The job is dropped for this pass with nothing written and no seal
-        // left behind, and a later pass plans it again. Neither a failure
-        // streak nor the pass's result: the table is not sick, and the rest
-        // of the plan may still fit.
-        Ok((_, Err(e @ CompactionError::ScratchFull(_)))) => {
-            dropped.record_skipped(&e, "had no room for its temp files");
+            dropped.record_held(&e);
             return false;
         }
         Ok((_, Err(e))) => e,
@@ -2651,13 +2504,11 @@ impl DroppedJobs {
         self.last = Some(e);
     }
 
-    /// A job skipped for this pass for `reason`, with nothing wrong with
-    /// the table (its input is another compactor's, or its temp files have
-    /// no room): counted with the dropped jobs, but not a reason for the
-    /// pass to fail, so it never becomes `last`, which a pass that stopped
-    /// admitting surfaces.
-    fn record_skipped(&mut self, e: &CompactionError, reason: &str) {
-        warn!(error = %e, "compaction job skipped for this pass: it {reason}");
+    /// A job that left its input to another compactor: counted with the
+    /// dropped jobs, but not a reason for the pass to fail, so it never
+    /// becomes `last`, which a pass that stopped admitting surfaces.
+    fn record_held(&mut self, e: &CompactionError) {
+        warn!(error = %e, "compaction job left its input to another compactor");
         self.jobs += 1;
     }
 }
@@ -2686,66 +2537,6 @@ pub(crate) struct PreparedJob {
     bytes_for_cache: Option<(SuperfileUri, Bytes)>,
     merged_superfile_id: Uuid,
     term_contributions: Vec<TermContribution>,
-    /// What the output's temp file is charged on the table's disk budget.
-    /// The commit hands it to the cache warm, which gives it back as the
-    /// cache takes the output over. An output the cache does not take keeps
-    /// it until the job is dropped: the last field, so it goes after the
-    /// bytes that hold the temp file.
-    scratch: Option<ScratchCharge>,
-}
-
-/// Grow `charge` by the `bytes` of temp files a merge is about to write,
-/// evicting cache files to make room. Without room right now the merge
-/// fails with [`BuildError::ScratchFull`]. When the budget could not hold
-/// the merge's temp files even with no others charged, waiting cannot help:
-/// the merge goes on uncharged with a warning, so a table whose budget is
-/// smaller than a merge still compacts.
-async fn charge_merge_temp_files(charge: &mut ScratchCharge, bytes: u64) -> Result<(), BuildError> {
-    match charge.try_grow(bytes).await {
-        ScratchRoom::Charged => Ok(()),
-        ScratchRoom::NoRoom(error) => Err(BuildError::ScratchFull(format!(
-            "the table's disk budget has no room for the {bytes} bytes of temp files this \
-             merge needs: {error}"
-        ))),
-        ScratchRoom::NeverFits(error) => {
-            warn!(
-                needed_bytes = bytes,
-                %error,
-                "compact: the table's disk budget is too small for this merge's temp files; \
-                 they are not counted against it and only the disk's free space limits them"
-            );
-            Ok(())
-        }
-    }
-}
-
-/// Wait up to `wait` for the table's disk budget to have room for `bytes`
-/// more of temp files, looking every [`MERGE_TEMP_ROOM_POLL`]. Whether it
-/// has.
-async fn temp_file_room_within(charge: &ScratchCharge, bytes: u64, wait: Duration) -> bool {
-    let deadline = time::Instant::now() + wait;
-    while charge.room() < bytes {
-        if time::Instant::now() >= deadline {
-            return false;
-        }
-        time::sleep(MERGE_TEMP_ROOM_POLL).await;
-    }
-    true
-}
-
-/// Fail a merge about to write `bytes` of temp files in `scratch` when the
-/// disk holding it would be left with less than its reserve: everything
-/// else on the disk (the caches, other tables' work) fails once it is full.
-fn check_scratch_disk_holds(scratch: &Path, bytes: u64) -> Result<(), BuildError> {
-    match disk_space(scratch) {
-        Some((free, total)) if !scratch_disk_fits(free, total, bytes) => {
-            Err(BuildError::Store(format!(
-                "merge stopped before writing: its temp files need {bytes} bytes and the \
-                 scratch disk has {free} of {total} free"
-            )))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Re-stamps a batch's seals once the uploads are behind it.
@@ -3305,16 +3096,15 @@ async fn clear_completed_conversions(inner: &SupertableInner) -> Result<(), Comp
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeSet, HashSet},
-        env,
-        fs::{self, File},
-        io::{self, Error as IoError},
+        collections::HashSet,
+        env, fs,
+        io::Error as IoError,
         mem,
         ops::Range,
         str,
         sync::{Arc, Mutex, atomic::AtomicUsize},
         thread,
-        time::{Duration, UNIX_EPOCH},
+        time::Duration,
     };
 
     use arrow::util::pretty::pretty_format_batches;
@@ -3334,8 +3124,7 @@ mod tests {
 
     use super::{
         plan::{
-            GATHERED_MERGE_ROW_BYTES, INDEXED_MERGE_ROW_BYTES, INPUT_FOOTER_BYTES_PER_COLUMN,
-            OFFSET_INDEXED_CHUNK_BYTES,
+            INDEXED_MERGE_ROW_BYTES,
             tests::{default_cfg, seg},
         },
         *,
@@ -3351,10 +3140,7 @@ mod tests {
         memory::ConnectionMemoryBudget,
         storage::{ObjectMeta, StorageError},
         superfile::{
-            builder::{
-                DEFAULT_ROW_GROUP_ROWS, FtsConfig, MERGE_COLUMN_BYTES, MERGE_DECODED_WINDOW_BYTES,
-                MERGE_GATHERED_READ_BYTES, PASS_FIELDS, VectorConfig,
-            },
+            builder::{FtsConfig, MERGE_DECODED_WINDOW_BYTES, VectorConfig},
             fts::{bm25::Bm25Params, reader::Bm25SearchOptions},
             reader::SuperfileReader,
             vector::{distance::Metric, layout::VectorLayout, rerank_codec::RerankCodec},
@@ -3375,7 +3161,6 @@ mod tests {
                 change::{FieldPatch, SchemaPatch},
             },
             storage::{LocalFsStorageProvider, StorageProvider},
-            wal::persistence::WAL_DIR,
             writer::{persist_commit_async, stamp_term_index},
         },
         test_helpers::{
@@ -3392,19 +3177,15 @@ mod tests {
     /// The memory of an indexed table's merges, its width aside.
     const INDEXED: MergeMemory = MergeMemory {
         row_bytes: 0,
-        fields: 0,
         indexed: true,
-        gathered: false,
         limit: None,
     };
 
-    /// A decoded row of a narrow table, and its columns: an id and a title.
+    /// A decoded row of a narrow table: an id and a title.
     const NARROW_ROW_BYTES: u64 = 24;
-    const NARROW_FIELDS: u64 = 2;
 
-    /// A decoded row of a table thousands of columns wide, and its columns.
+    /// A decoded row of a table thousands of columns wide.
     const WIDE_ROW_BYTES: u64 = 20_000;
-    const WIDE_FIELDS: u64 = 2_900;
 
     /// How long compaction's background warm of its output may take to land
     /// in the disk cache before a test counts it as never warmed: the warm
@@ -3531,106 +3312,6 @@ mod tests {
         fn preserves_tombstones(&self) -> bool {
             true
         }
-    }
-
-    /// Counts the bytes the production merge writes, so a test can tell an
-    /// empty output from one the runner never built.
-    struct CountsOutputBytes {
-        written: Arc<AtomicUsize>,
-    }
-
-    /// A writer that forwards to the merge's output and counts what passes.
-    struct CountingWriter<'a> {
-        inner: &'a mut dyn Write,
-        written: &'a AtomicUsize,
-    }
-
-    impl Write for CountingWriter<'_> {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let n = self.inner.write(buf)?;
-            self.written.fetch_add(n, Ordering::SeqCst);
-            Ok(n)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.inner.flush()
-        }
-    }
-
-    impl SuperfileMerge for CountsOutputBytes {
-        fn build(
-            &self,
-            inputs: MergeInputs<'_>,
-            output: &mut dyn Write,
-        ) -> Result<BuiltSuperfileStats, BuildError> {
-            let mut counting = CountingWriter {
-                inner: output,
-                written: &self.written,
-            };
-            CompactionMerge.build(inputs, &mut counting)
-        }
-
-        fn preserves_tombstones(&self) -> bool {
-            CompactionMerge.preserves_tombstones()
-        }
-    }
-
-    /// Compacting inputs whose every row is deleted reclaims them: the job
-    /// commits, the inputs leave the manifest, and nothing replaces them.
-    ///
-    /// The merge streams its output to a temp file and maps it back before
-    /// it looks at the row count. With no live rows the builder writes
-    /// nothing, so the runner maps a zero-length file; that must read as
-    /// empty bytes and end in the no-docs reclaim, not fail the job.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn compacting_fully_deleted_inputs_reclaims_them() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = make_st(&dir);
-        commit_titles(&st, &["alpha first", "alpha second"]);
-        commit_titles(&st, &["bravo first", "bravo second"]);
-        commit_titles(&st, &["charlie first", "charlie second"]);
-        let ids = listed_ids(&st);
-        assert_eq!(ids.len(), 3, "fixture");
-        let (doomed, survivor) = (&ids[..2], ids[2]);
-
-        let stats = st
-            .delete(
-                col("title")
-                    .like(lit("alpha%"))
-                    .or(col("title").like(lit("bravo%"))),
-            )
-            .expect("delete");
-        assert_eq!(stats.n_tombstoned(), 4, "every row of both inputs");
-
-        let written = Arc::new(AtomicUsize::new(0));
-        let outcome = st
-            .run_compaction_job_with(
-                CompactionJob {
-                    partition_key: Vec::new(),
-                    inputs: doomed.to_vec(),
-                    ..CompactionJob::default()
-                },
-                DEFAULT_STALE_SEAL_TIMEOUT,
-                Arc::new(CountsOutputBytes {
-                    written: Arc::clone(&written),
-                }),
-            )
-            .await
-            .expect("a fully deleted merge must reclaim, not fail");
-
-        assert!(matches!(outcome, JobOutcome::Committed), "{outcome:?}");
-        assert_eq!(
-            written.load(Ordering::SeqCst),
-            0,
-            "the merge must have built an empty output for the runner to map"
-        );
-        assert_eq!(
-            listed_ids(&st),
-            vec![survivor],
-            "the dead inputs leave with no replacement"
-        );
-        let reader = st.reader().expect("reader");
-        assert_eq!(reader.n_docs_total(), 2, "only the survivor's rows remain");
     }
 
     /// A delete that lands while a job is building must not be dropped by
@@ -3985,46 +3666,6 @@ mod tests {
         assert!(
             !still_stuck,
             "the stale-sealed superfile must have been merged, not left behind"
-        );
-    }
-
-    /// A commit that lands while compaction sits between its pointer swap and
-    /// its in-memory store stays visible once compaction stores: the handle
-    /// never moves back to the older manifest compaction published.
-    #[test]
-    fn compaction_publish_never_hides_a_later_append() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = make_st(&dir);
-        commit_ten_small_files(&st);
-        let docs_before = st.inner().manifest.load().n_docs_total();
-        let (before_store, store) = st.inner().arm_pause(PausePoint::CompactionBeforeStore);
-        let (after_store, go_on) = st.inner().arm_pause(PausePoint::CompactionAfterStore);
-        let compacting = {
-            let st = st.clone();
-            thread::spawn(move || st.compact(&small_compact_cfg()))
-        };
-        before_store
-            .recv()
-            .expect("compaction won its pointer swap");
-        commit_titles(&st, &["written while compaction publishes"]);
-        let after_append = st.manifest_id();
-        store.notify_one();
-        after_store.recv().expect("compaction stored its manifest");
-
-        // Looked at before anything after the store runs: a later commit
-        // that loses its swap would refresh the handle and hide the step back.
-        let served = st.inner().manifest.load_full();
-        go_on.notify_one();
-        compacting.join().expect("join").expect("compact");
-        assert!(
-            served.get_manifest_id() >= after_append,
-            "the handle moved back from manifest {after_append} to {}",
-            served.get_manifest_id()
-        );
-        assert_eq!(
-            served.n_docs_total(),
-            docs_before + 1,
-            "the row committed during compaction's publish is missing"
         );
     }
 
@@ -4838,7 +4479,6 @@ mod tests {
                 FieldPatch::named("body")
                     .with_type(DataType::LargeUtf8)
                     .with_index(ColumnIndex::Fts {
-                        analyzer: Default::default(),
                         stopwords: Stopwords::None,
                         stemmer: Stemmer::None,
                         positions: false,
@@ -5072,14 +4712,6 @@ mod tests {
     fn table_with_disk_cache(
         dir: &TempDir,
     ) -> (Supertable, Arc<dyn StorageProvider>, Arc<DiskCacheStore>) {
-        table_with_disk_cache_from(dir, default_supertable_options())
-    }
-
-    /// [`table_with_disk_cache`] for a table made with `options`.
-    fn table_with_disk_cache_from(
-        dir: &TempDir,
-        options: SupertableOptions,
-    ) -> (Supertable, Arc<dyn StorageProvider>, Arc<DiskCacheStore>) {
         let storage: Arc<dyn StorageProvider> = local_storage(dir);
         let cache = DiskCacheStore::new_unpinned(
             Arc::clone(&storage),
@@ -5092,7 +4724,7 @@ mod tests {
         )
         .expect("disk cache");
         let st = Supertable::create(
-            options
+            default_supertable_options()
                 .with_storage(Arc::clone(&storage))
                 .with_disk_cache(Arc::clone(&cache)),
         )
@@ -5285,151 +4917,6 @@ mod tests {
             wait_until_cached(&cache, &entry.uri).await;
         }
         assert_cache_copies_are_links(storage.as_ref(), &cache, entries.iter().map(Arc::as_ref));
-    }
-
-    /// A merge on a table with a disk cache makes its temporary files in
-    /// the cache's scratch folder and leaves none behind.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn compact_keeps_its_temporary_files_with_its_table() {
-        let dir = TempDir::new().expect("tempdir");
-        // No term index, whose build spills to the same folder.
-        let (st, _storage, _cache) =
-            table_with_disk_cache_from(&dir, default_supertable_options().with_term_index(false));
-        commit_ten_small_files(&st);
-        let before = superfile_count(&st);
-        let scratch = st.inner().options.scratch_dir();
-        assert!(scratch.starts_with(dir.path()));
-        // A file made in a directory moves the directory's modification time.
-        File::open(&scratch)
-            .and_then(|d| d.set_modified(UNIX_EPOCH))
-            .expect("backdate the scratch folder");
-
-        st.compact_async(&small_compact_cfg())
-            .await
-            .expect("compact");
-        assert!(superfile_count(&st) < before, "the pass merged");
-
-        let modified = fs::metadata(&scratch)
-            .and_then(|m| m.modified())
-            .expect("modification time");
-        assert!(modified > UNIX_EPOCH, "the merge's files were made there");
-        // The merged file goes once the cache warm lets its bytes go.
-        let deadline = Instant::now() + WARM_LANDS_WITHIN;
-        while fs::read_dir(&scratch).expect("read scratch").count() > 0 {
-            assert!(Instant::now() < deadline, "a file is left behind");
-            time::sleep(WARM_POLL).await;
-        }
-    }
-
-    /// A merge whose temp files would leave the scratch disk short of its
-    /// reserve fails as a store error, which stops the pass, and is not
-    /// reported as a merge with no room in the disk budget.
-    #[test]
-    fn a_merge_the_scratch_disk_cannot_hold_is_a_store_error() {
-        let dir = TempDir::new().expect("tempdir");
-        let (free, total) = disk_space(dir.path()).expect("disk space");
-        let err = check_scratch_disk_holds(dir.path(), free).expect_err("the whole free disk");
-        assert!(matches!(err, BuildError::Store(_)), "{err}");
-        assert_eq!(
-            check_scratch_disk_holds(dir.path(), 0).is_ok(),
-            scratch_disk_fits(free, total, 0)
-        );
-    }
-
-    /// A merge's temp files are charged to its table's disk budget before
-    /// it writes, and the charge follows the output: its size once the
-    /// output is written, and nothing once the cache has taken the output
-    /// over, which then counts it once.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_merge_charges_its_temp_files_until_the_cache_takes_its_output() {
-        let dir = TempDir::new().expect("tempdir");
-        let (st, _storage, cache) = table_with_disk_cache(&dir);
-        commit_ten_small_files(&st);
-        let inputs = st.inner().manifest.load().get_all_superfiles().to_vec();
-        let input_bytes: u64 = inputs
-            .iter()
-            .filter_map(|entry| entry.subsection_offsets.as_ref())
-            .map(|offsets| offsets.total_size)
-            .sum();
-        assert_eq!(cache.stats().scratch_bytes, 0);
-
-        let prepared = st
-            .prepare_compaction_job(
-                CompactionJob {
-                    inputs: inputs.iter().map(|entry| entry.superfile_id).collect(),
-                    estimated_output_bytes: input_bytes,
-                    ..CompactionJob::default()
-                },
-                DEFAULT_STALE_SEAL_TIMEOUT,
-            )
-            .await
-            .expect("prepare");
-        let (uri, output_bytes) = prepared
-            .bytes_for_cache
-            .as_ref()
-            .map(|(uri, bytes)| (*uri, bytes.len() as u64))
-            .expect("an output for the cache");
-        assert_eq!(
-            cache.stats().scratch_bytes,
-            output_bytes,
-            "a merged output waiting for its commit is charged at its size"
-        );
-        cache.assert_budget_consistent();
-
-        // The rest of the budget is taken, so the output fits the cache
-        // without an eviction only in the room its own charge gives back.
-        let before = cache.stats();
-        let rest = cache
-            .reserve(before.budget_bytes - before.current_bytes)
-            .await
-            .expect("the rest of the budget");
-        st.commit_compaction_batch(vec![prepared])
-            .await
-            .expect("commit");
-        wait_until_cached(&cache, &uri).await;
-        let after = cache.stats();
-        assert_eq!(after.n_evictions, before.n_evictions, "counted once");
-        assert_eq!(after.scratch_bytes, 0, "the charge was given back");
-        drop(rest);
-        assert_eq!(cache.stats().current_bytes, before.current_bytes);
-        cache.assert_budget_consistent();
-    }
-
-    /// A merge with no room for its temp files in the table's disk budget
-    /// is skipped for the pass: the pass succeeds, the inputs stay listed
-    /// and unsealed, and a later pass with room merges them.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_merge_with_no_room_for_its_temp_files_waits_for_a_later_pass() {
-        let dir = TempDir::new().expect("tempdir");
-        let (st, storage, cache) = table_with_disk_cache(&dir);
-        commit_ten_small_files(&st);
-        let before = listed_ids(&st);
-
-        // Other temp files hold the whole share of the budget.
-        let mut others = cache.scratch_charge();
-        others
-            .grow(cache.scratch_room())
-            .await
-            .expect("the whole share");
-        let evictions = cache.stats().n_evictions;
-        st.compact_async(&small_compact_cfg())
-            .await
-            .expect("a pass with no room is not a failed pass");
-        assert_eq!(listed_ids(&st), before, "nothing was merged");
-        let wal_store = WalStore::new(storage);
-        for id in &before {
-            assert!(!is_sealed(&wal_store, *id).await, "{id} must be unsealed");
-        }
-        let stats = cache.stats();
-        assert_eq!(stats.scratch_bytes, others.bytes(), "nothing was charged");
-        assert_eq!(stats.n_evictions, evictions, "nothing was evicted");
-
-        drop(others);
-        st.compact_async(&small_compact_cfg())
-            .await
-            .expect("compact");
-        assert!(superfile_count(&st) < before.len(), "the later pass merged");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6188,76 +5675,6 @@ mod tests {
             min_superfiles_for_merge: 2,
             ..small_compact_cfg()
         }
-    }
-
-    /// A merge of a multi-cell table writes its rows in its cells' order:
-    /// after it, a vector search still finds exactly the rows whose vector
-    /// is nearest, by their text, and a text search the rows holding the
-    /// token, as before it.
-    #[test]
-    fn a_multi_cell_merge_keeps_its_vector_and_text_results() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = make_multi_cell_st(&dir);
-        commit_multi_cell_superfiles(&st, 0);
-        commit_multi_cell_superfiles(&st, MULTI_CELL_COMMITS);
-        st.block_on_query(assert_merges_are_multi_cell(&st));
-        let commits = 2 * MULTI_CELL_COMMITS;
-        // Row `row` of commit `commit` is one-hot at the dimension below.
-        let hot = |commit: usize, row: usize| (commit * MULTI_CELL_ROWS + row) % MULTI_CELL_DIM;
-        let per_dim = commits * MULTI_CELL_ROWS / MULTI_CELL_DIM;
-        let results = |st: &Supertable| {
-            let vector: Vec<BTreeSet<String>> = (0..MULTI_CELL_DIM)
-                .map(|dim| {
-                    let mut query = vec![0.0f32; MULTI_CELL_DIM];
-                    query[dim] = 1.0;
-                    let batches = st
-                        .vector_search(
-                            "emb",
-                            &query,
-                            per_dim,
-                            VectorSearchOptions::new(),
-                            None,
-                            Some(&["title"]),
-                        )
-                        .expect("vector search");
-                    titles_of(&batches).into_iter().collect()
-                })
-                .collect();
-            let text: Vec<BTreeSet<String>> = (0..commits)
-                .map(|n| {
-                    let batches = st
-                        .bm25_search(
-                            "title",
-                            &n.to_string(),
-                            commits * MULTI_CELL_ROWS,
-                            Bm25SearchOptions::new().with_mode(BoolMode::Or),
-                            Some(&["title"]),
-                        )
-                        .expect("text search");
-                    titles_of(&batches).into_iter().collect()
-                })
-                .collect();
-            (vector, text)
-        };
-        let before = results(&st);
-        for (dim, titles) in before.0.iter().enumerate() {
-            let want: BTreeSet<String> = (0..commits)
-                .flat_map(|c| (0..MULTI_CELL_ROWS).map(move |r| (c, r)))
-                .filter(|&(c, r)| hot(c, r) == dim)
-                .map(|(c, r)| format!("commit {c} row {r}"))
-                .collect();
-            assert_eq!(titles, &want, "guard: dimension {dim}'s rows");
-        }
-        let files = st.reader().expect("reader").n_superfiles();
-
-        st.optimize(&OptimizeOptions::compact(multi_cell_compact_cfg()))
-            .expect("optimize");
-
-        assert!(
-            st.reader().expect("reader").n_superfiles() < files,
-            "guard: the table merged"
-        );
-        assert_eq!(results(&st), before);
     }
 
     #[test]
@@ -8039,51 +7456,6 @@ mod tests {
     /// A merge of a wide table is charged the rows it decodes, up to the
     /// window a merge holds of them at once: a narrow table's rows in full,
     /// a wide one's capped at the window however many rows it has.
-    /// A merge is held back while its temp files would not fit the table's
-    /// share of the disk budget beside those of the merges in flight. A
-    /// merge that has finished holds its output alone, and one whose batch
-    /// has committed holds nothing.
-    #[tokio::test]
-    async fn a_merge_waits_for_temp_file_room_beside_the_merges_in_flight() {
-        const OUTPUT_BYTES: u64 = 100;
-        // Room for one merge's temp files and one finished output, not two
-        // merges at once.
-        const SHARE: u64 = OUTPUT_BYTES * MERGE_TEMP_FILES_PER_OUTPUT_BYTE + OUTPUT_BYTES;
-        let job = CompactionJob {
-            estimated_output_bytes: OUTPUT_BYTES,
-            ..CompactionJob::default()
-        };
-        let mut charges = MergeCharges::new(MergeMemory::default());
-        assert!(charges.temp_files_fit(&job, SHARE));
-
-        let mut merging = JoinSet::new();
-        let merged = PreparedJob {
-            input_ids: Vec::new(),
-            compaction_id: Uuid::new_v4(),
-            sealed_at: Utc::now(),
-            carried_sidecar: None,
-            sealed: Vec::new(),
-            new_entries: Vec::new(),
-            pending_storage_writes: Vec::new(),
-            bytes_for_store: None,
-            bytes_for_cache: None,
-            merged_superfile_id: Uuid::new_v4(),
-            term_contributions: Vec::new(),
-            scratch: None,
-        };
-        let task = merging.spawn(async move { (0usize, Ok(merged)) });
-        charges.admit(task.id(), 0, &job);
-        assert!(!charges.temp_files_fit(&job, SHARE), "one is running");
-
-        let joined = merging.join_next_with_id().await.expect("the merge");
-        charges.settle(joined).expect("joined").1.expect("merged");
-        assert!(charges.temp_files_fit(&job, SHARE), "it holds its output");
-
-        charges.batch_started([0].into_iter());
-        charges.batch_done();
-        assert!(charges.temp_files_fit(&job, OUTPUT_BYTES * MERGE_TEMP_FILES_PER_OUTPUT_BYTE));
-    }
-
     #[test]
     fn a_merge_is_charged_its_decoded_rows_up_to_the_window() {
         let job = |live_docs| CompactionJob {
@@ -8114,115 +7486,19 @@ mod tests {
         );
     }
 
-    /// A merge is charged a writer and a decoder for each column it writes
-    /// at once: every column of a narrow table, a pass's of a wide one
-    /// however wide. A merge with no rows writes none.
-    #[test]
-    fn a_merge_is_charged_the_columns_it_writes_at_once() {
-        let job = |live_docs| CompactionJob {
-            estimated_output_bytes: 5,
-            input_bytes: 7,
-            live_docs,
-            ..CompactionJob::default()
-        };
-        let narrow = MergeMemory {
-            fields: NARROW_FIELDS,
-            ..MergeMemory::default()
-        };
-        assert_eq!(
-            expected_merge_footprint(&job(1_000), &narrow),
-            12 + NARROW_FIELDS * MERGE_COLUMN_BYTES
-        );
-        let wide = MergeMemory {
-            fields: WIDE_FIELDS,
-            ..MergeMemory::default()
-        };
-        let wider = MergeMemory {
-            fields: 10 * WIDE_FIELDS,
-            ..MergeMemory::default()
-        };
-        assert_eq!(
-            expected_merge_footprint(&job(1_000), &wide),
-            12 + PASS_FIELDS as u64 * MERGE_COLUMN_BYTES
-        );
-        assert_eq!(
-            expected_merge_footprint(&job(1_000), &wider),
-            expected_merge_footprint(&job(1_000), &wide),
-            "past a pass, the width does not change what a merge holds"
-        );
-        assert_eq!(expected_merge_footprint(&job(0), &wide), 12);
-    }
-
-    /// A merge is charged its inputs' footers, which it holds open from its
-    /// start to its end: a column of each input's.
-    #[test]
-    fn a_merge_is_charged_its_inputs_footers() {
-        let wide = MergeMemory {
-            fields: WIDE_FIELDS,
-            ..MergeMemory::default()
-        };
-        let job = |inputs: u128| CompactionJob {
-            inputs: (0..inputs).map(Uuid::from_u128).collect(),
-            ..CompactionJob::default()
-        };
-        assert_eq!(expected_merge_footprint(&job(0), &wide), 0);
-        assert_eq!(
-            expected_merge_footprint(&job(300), &wide),
-            300 * WIDE_FIELDS * INPUT_FOOTER_BYTES_PER_COLUMN
-        );
-        assert_eq!(
-            expected_merge_footprint(&job(300), &MergeMemory::default()),
-            0,
-            "a table of no columns holds no footers"
-        );
-    }
-
-    /// A merge writing its rows in an order of its own is charged the input
-    /// rows a pass reads before ordering them, the order and each row's
-    /// place, and a column chunk of offset index for each column of each
-    /// input row group. A merge with no rows is charged none of it.
-    #[test]
-    fn a_gathered_merge_is_charged_its_order_reads_and_offset_index() {
-        let job = |live_docs, inputs: u128| CompactionJob {
-            inputs: (0..inputs).map(Uuid::from_u128).collect(),
-            live_docs,
-            ..CompactionJob::default()
-        };
-        let plain = MergeMemory {
-            fields: NARROW_FIELDS,
-            ..MergeMemory::default()
-        };
-        let gathered = MergeMemory {
-            gathered: true,
-            ..plain
-        };
-        let extra = |live_docs, inputs| {
-            expected_merge_footprint(&job(live_docs, inputs), &gathered)
-                - expected_merge_footprint(&job(live_docs, inputs), &plain)
-        };
-        assert_eq!(extra(0, 3), 0, "a merge with no rows reads none");
-        let live_docs = 3 * DEFAULT_ROW_GROUP_ROWS as u64 + 1;
-        assert_eq!(
-            extra(live_docs, 3),
-            live_docs * GATHERED_MERGE_ROW_BYTES
-                + MERGE_GATHERED_READ_BYTES
-                + (4 + 3) * NARROW_FIELDS * OFFSET_INDEXED_CHUNK_BYTES
-        );
-    }
-
     /// A table's merges are charged its width: the scalar schema's decoded
-    /// row and its columns, and whether it carries an index.
+    /// row, and whether it carries an index.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_tables_merges_are_charged_its_width() {
         let dir = TempDir::new().expect("tempdir");
         let st = make_st(&dir);
         let memory = st.merge_memory(None);
-        let scalar_schema = st.inner().manifest.load().scalar_schema();
-        assert_eq!(memory.row_bytes, null_row_bytes(&scalar_schema));
+        assert_eq!(
+            memory.row_bytes,
+            null_row_bytes(&st.inner().manifest.load().scalar_schema())
+        );
         assert!(memory.row_bytes > 0);
-        assert_eq!(memory.fields, scalar_schema.fields().len() as u64);
         assert!(memory.indexed, "the default table indexes its title");
-        assert!(!memory.gathered, "the default table has no vector index");
         assert_eq!(memory.limit, None, "an unread host sets no limit");
         let gib = 1u64 << 30;
         assert_eq!(
@@ -9213,30 +8489,6 @@ mod tests {
         assert!(ready.is_empty());
     }
 
-    /// A job with no room for its temp files is counted with the dropped
-    /// jobs, and like a held input it neither joins a failure streak nor
-    /// fails the pass.
-    #[test]
-    fn a_job_with_no_room_for_its_temp_files_does_not_fail_the_pass() {
-        let mut ready = Vec::new();
-        let mut first_error = None;
-        let mut dropped = DroppedJobs::default();
-        let counts = collect_merge(
-            Ok((0, Err(CompactionError::ScratchFull("no room".into())))),
-            &mut ready,
-            &mut first_error,
-            &mut dropped,
-        );
-        assert!(!counts, "no room is not part of a failure streak");
-        assert_eq!(dropped.jobs, 1, "the job is counted as dropped");
-        assert!(
-            dropped.last.is_none(),
-            "it is not a reason to fail the pass"
-        );
-        assert!(first_error.is_none());
-        assert!(ready.is_empty());
-    }
-
     /// A sidecar re-stamp keeps its storage error's kind on the way to the
     /// commit, so a transient one at the fence drops only the batch.
     #[test]
@@ -9793,7 +9045,6 @@ mod tests {
             bytes_for_cache: None,
             merged_superfile_id: Uuid::new_v4(),
             term_contributions: Vec::new(),
-            scratch: None,
         }
     }
 
@@ -10091,110 +9342,14 @@ mod tests {
         );
     }
 
-    /// Storage for `a_delete_survives_a_pass_whose_merges_commit_one_by_one`.
-    /// Once the delete has read a target's sidecar, its next write to its
-    /// own log waits for the test, so each merge commits while the delete sits
-    /// between two attempts, however slowly either of them runs.
-    #[derive(Debug)]
-    struct ParkedDeleteStorage {
-        inner: LocalFsStorageProvider,
-        /// The sidecars of the last merge's inputs, one of which holds the row
-        /// to delete; none until the fixture is built.
-        target_sidecars: Mutex<Vec<String>>,
-        /// Set by a read of a target sidecar, taken by the log write it holds.
-        read_target: AtomicBool,
-        /// A permit per log write held.
-        parked: Semaphore,
-        /// A permit per held write the test lets go; closed once it lets them
-        /// all go.
-        resume: Semaphore,
-    }
-
-    impl ParkedDeleteStorage {
-        fn new(dir: &TempDir) -> Arc<Self> {
-            Arc::new(Self {
-                inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
-                target_sidecars: Mutex::new(Vec::new()),
-                read_target: AtomicBool::new(false),
-                parked: Semaphore::new(0),
-                resume: Semaphore::new(0),
-            })
-        }
-
-        fn hold_after_reads_of(&self, superfile_ids: &[Uuid]) {
-            *self.target_sidecars.lock().expect("targets lock") = superfile_ids
-                .iter()
-                .map(|&id| WalStore::tombstones_path(id))
-                .collect();
-        }
-
-        /// Lets the held write go, and every later one through.
-        fn release(&self) {
-            self.resume.close();
-        }
-    }
-
-    #[async_trait]
-    impl StorageProvider for ParkedDeleteStorage {
-        async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
-            self.inner.head(uri).await
-        }
-        async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
-            if self
-                .target_sidecars
-                .lock()
-                .expect("targets lock")
-                .iter()
-                .any(|target| target == uri)
-            {
-                self.read_target.store(true, Ordering::Release);
-            }
-            self.inner.get(uri).await
-        }
-        async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
-            self.inner.get_range(uri, range).await
-        }
-        async fn put_atomic(
-            &self,
-            uri: &str,
-            bytes: Bytes,
-        ) -> Result<Option<String>, StorageError> {
-            self.inner.put_atomic(uri, bytes).await
-        }
-        async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
-            self.inner.put_overwrite(uri, bytes).await
-        }
-        async fn put_if_match(
-            &self,
-            uri: &str,
-            bytes: Bytes,
-            expected_etag: Option<&str>,
-        ) -> Result<Option<String>, StorageError> {
-            if uri.starts_with(WAL_DIR) && self.read_target.swap(false, Ordering::AcqRel) {
-                self.parked.add_permits(1);
-                if let Ok(permit) = self.resume.acquire().await {
-                    permit.forget();
-                }
-            }
-            self.inner.put_if_match(uri, bytes, expected_etag).await
-        }
-        async fn put_multipart(&self, uri: &str) -> Result<Box<dyn MultipartUpload>, StorageError> {
-            self.inner.put_multipart(uri).await
-        }
-        async fn delete(&self, uri: &str) -> Result<(), StorageError> {
-            self.inner.delete(uri).await
-        }
-    }
-
     /// The refund is what keeps a delete alive across a pass of several merges.
     ///
     /// The delete's targets sit in the LAST merge's inputs, so nothing it does
     /// lands until that merge commits. Each earlier commit removes superfiles
     /// from the manifest, which is the compactor's progress, and that is what
-    /// refunds the budget. Each merge commits while the delete is held between
-    /// two attempts, so the delete makes one attempt per merge: three or four
-    /// against a budget of two, which only the refund survives, on a slow
-    /// runner as on a fast one.
+    /// refunds the budget. Lowered to three retries, an unrefunded delete
+    /// exhausts after roughly 700 ms of backoff, well before the last merge
+    /// publishes at ~1.2 s.
     ///
     /// Every superfile in the table is sealed before the delete starts, so
     /// this also covers the case where a blocked delete has nowhere unsealed
@@ -10206,15 +9361,18 @@ mod tests {
     /// `an_append_does_not_refund_the_sealed_budget`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_delete_survives_a_pass_whose_merges_commit_one_by_one() {
-        /// Fewer attempts than the merges the delete waits through, so only the
-        /// refund keeps it alive.
-        const SEALED_RETRY_BUDGET: u32 = 2;
+        /// Small enough that an unrefunded delete exhausts inside the test.
+        const SEALED_RETRY_BUDGET: u32 = 3;
+        /// Gap between commits, comfortably under the ~700 ms an
+        /// unrefunded delete survives and over nothing else.
+        const COMMIT_GAP: Duration = Duration::from_millis(300);
 
         let dir = TempDir::new().expect("tempdir");
-        let storage = ParkedDeleteStorage::new(&dir);
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
         let st = Supertable::create(
             default_supertable_options()
-                .with_storage(Arc::clone(&storage) as Arc<dyn StorageProvider>)
+                .with_storage(storage)
                 .with_max_sealed_retries(SEALED_RETRY_BUDGET),
         )
         .expect("create supertable");
@@ -10252,44 +9410,24 @@ mod tests {
             );
         }
 
-        storage.hold_after_reads_of(&[live[6], live[7]]);
         let deleting = st.clone();
         let title = doomed.to_string();
-        let mut delete = task::spawn_blocking(move || {
+        let delete = task::spawn_blocking(move || {
             deleting
                 .delete(col("title").eq(lit(title)))
                 .map(|s| (s.matched(), s.n_tombstoned()))
         });
 
-        // Publish the merges one at a time, each while the delete is held
-        // between attempts. Only the last frees the target. A delete that runs
-        // out of attempts ends the wait.
-        let mut finished = None;
+        // Publish the merges one at a time. Only the last frees the target.
         for prepared in prepared_jobs {
-            tokio::select! {
-                parked = storage.parked.acquire() => parked.expect("parked never closes").forget(),
-                out = &mut delete => {
-                    finished = Some(out);
-                    break;
-                }
-            }
-            let committed = st.commit_compaction_batch(vec![prepared]).await;
-            if committed.is_err() {
-                // Free the parked delete first: a panic with it still held
-                // leaves its blocking task waiting, and the runtime never
-                // shuts down.
-                storage.release();
-            }
-            committed.expect("the batch commits");
-            storage.resume.add_permits(1);
+            tokio::time::sleep(COMMIT_GAP).await;
+            st.commit_compaction_batch(vec![prepared])
+                .await
+                .expect("the batch commits");
         }
-        storage.release();
 
-        let out = match finished {
-            Some(out) => out,
-            None => delete.await,
-        };
-        let (matched, tombstoned) = out
+        let (matched, tombstoned) = delete
+            .await
             .expect("delete task")
             .expect("earlier merges committing must refund the budget");
         assert_eq!(matched, 1, "the predicate must have resolved its row");

@@ -134,12 +134,6 @@ pub enum BuildError {
     )]
     SchemaMoved { expected: u32, current: u32 },
 
-    #[error(
-        "another writer gave the table its vector cell grid while this commit trained one; \
-         it is rebuilt against that grid"
-    )]
-    GridMoved,
-
     #[error("error from underlying superfile layer: {0}")]
     Superfile(#[from] SuperfileBuildError),
 
@@ -158,14 +152,6 @@ pub enum BuildError {
     #[error("superfile store: {0}")]
     Store(String),
 
-    /// The build's temp files have no room right now in the table's disk
-    /// budget. Nothing is wrong with the table, so maintenance skips the
-    /// step for now rather than failing; the message says what stopped and
-    /// what it needed. A full disk is not this: it is a [`Self::Store`]
-    /// error.
-    #[error("{0}")]
-    ScratchFull(String),
-
     /// A superfile the build reads is in a format this engine does not read
     /// (see [`QueryError::Unsupported`]). Carried as its own variant rather
     /// than folded into [`Self::Store`] so the public mapping reports
@@ -181,12 +167,6 @@ pub enum BuildError {
     /// `From<CommitError> for BuildError`.
     #[error("permission denied: {0}")]
     PermissionDenied(String),
-
-    /// A held idempotency token was passed with a write of another row
-    /// count: not a retry of the write that recorded it. Nothing is
-    /// published. Routes to `InfinoError::AlreadyExists`.
-    #[error("{0}")]
-    IdempotencyTokenReused(String),
 
     /// The table was dropped and purged while this handle was open, so the
     /// commit had no pointer to fence against. Carried as its own variant
@@ -249,7 +229,6 @@ impl BuildError {
                 expected: *expected,
                 current: *current,
             },
-            BuildError::GridMoved => BuildError::GridMoved,
             BuildError::TableGone => BuildError::TableGone,
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
@@ -269,15 +248,12 @@ impl BuildError {
     /// compare-and-set race, so reissuing against fresh state can succeed.
     pub(crate) fn is_conflict(&self) -> bool {
         match self {
-            // An exclusive writer holds this table's writer slot: the same
+            // Another writer holds this table's single writer slot: the same
             // retry-after-the-other-writer answer as a lost commit race.
             BuildError::WriteContention | BuildError::SupertableInUse => true,
             // The schema moved under this build: rebuilding against the
             // winner's schema and reissuing can succeed.
             BuildError::SchemaMoved { .. } => true,
-            // Another writer gave the table its grid first: rebuilding against
-            // it and reissuing can succeed.
-            BuildError::GridMoved => true,
             BuildError::Schema(SchemaError::SchemaConflict { .. }) => true,
             BuildError::StorageConstruction(e) => e.is_conflict(),
             _ => false,
@@ -337,12 +313,6 @@ impl From<ReadError> for BuildError {
     }
 }
 
-impl From<crate::supertable::idempotency::TokenReused> for BuildError {
-    fn from(e: crate::supertable::idempotency::TokenReused) -> Self {
-        BuildError::IdempotencyTokenReused(e.to_string())
-    }
-}
-
 impl From<CommitError> for BuildError {
     /// Commit failures reach the build path as `Store` carrying the message —
     /// except a vanished pointer and a lost commit race, which keep their own
@@ -355,12 +325,6 @@ impl From<CommitError> for BuildError {
             CommitError::SchemaMoved { expected, current } => {
                 BuildError::SchemaMoved { expected, current }
             }
-            CommitError::GridMoved => BuildError::GridMoved,
-            // The commit's own refusals, which say what to do; a stringified
-            // `Build` would read as a backend fault.
-            CommitError::Build(
-                inner @ (BuildError::IdempotencyTokenReused(_) | BuildError::Unsupported(_)),
-            ) => inner,
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -424,13 +388,6 @@ pub enum CommitError {
 
     #[error("the table's schema moved from {expected} to {current} under this commit")]
     SchemaMoved { expected: u32, current: u32 },
-
-    /// The commit trained the table's vector cell grid, and the table has
-    /// one now: another writer's first batch published first. The commit's
-    /// rows are placed in cells of its own grid, so it is rebuilt against
-    /// the table's.
-    #[error("the table gained its vector cell grid under this commit")]
-    GridMoved,
 }
 
 impl CommitError {
@@ -445,8 +402,7 @@ impl CommitError {
             // All three are a race lost to another writer with nothing published.
             CommitError::WriteContentionExhausted
             | CommitError::InputsChanged { .. }
-            | CommitError::SchemaMoved { .. }
-            | CommitError::GridMoved => true,
+            | CommitError::SchemaMoved { .. } => true,
             CommitError::Storage(e) => e.is_conflict(),
             CommitError::Build(b) => b.is_conflict(),
             _ => false,
@@ -761,7 +717,7 @@ impl From<CompactionError> for OptimizeError {
                 OptimizeError::Seal(format!("seal retries exhausted for {superfile_id}"))
             }
             CompactionError::Seal(s) => OptimizeError::Seal(s),
-            CompactionError::Build(s) | CompactionError::ScratchFull(s) => OptimizeError::Build(s),
+            CompactionError::Build(s) => OptimizeError::Build(s),
             CompactionError::Unsupported(s) => OptimizeError::Unsupported(s),
             CompactionError::Commit(s) | CompactionError::BatchDropped(s) => {
                 OptimizeError::Commit(s)
@@ -843,12 +799,6 @@ pub(crate) enum CompactionError {
     #[error("compaction batch dropped: {0}")]
     BatchDropped(String),
 
-    /// The merge's temp files have no room in the table's disk budget right
-    /// now (see [`BuildError::ScratchFull`]). The job is skipped for this
-    /// pass; it is not a failed merge.
-    #[error("{0}")]
-    ScratchFull(String),
-
     /// Refreshing the in-memory manifest after a successful commit failed.
     #[error("post-commit manifest refresh failed: {0}")]
     Refresh(String),
@@ -859,14 +809,12 @@ pub(crate) enum CompactionError {
 }
 
 /// A compaction input that failed to build: [`CompactionError::Unsupported`]
-/// for a superfile this engine does not read, [`CompactionError::ScratchFull`]
-/// for a merge with no room for its temp files, otherwise
+/// for a superfile this engine does not read, otherwise
 /// [`CompactionError::Build`] carrying the message.
 impl From<BuildError> for CompactionError {
     fn from(e: BuildError) -> Self {
         match e {
             BuildError::Unsupported(m) => CompactionError::Unsupported(m),
-            BuildError::ScratchFull(m) => CompactionError::ScratchFull(m),
             other => CompactionError::Build(other.to_string()),
         }
     }
@@ -980,9 +928,7 @@ impl From<ReadError> for QueryError {
         if let ReadError::Fts(fts) = &e
             && matches!(
                 fts.as_ref(),
-                FtsError::PositionsUnavailable { .. }
-                    | FtsError::NegationOnly
-                    | FtsError::FuzzyNeedsTable
+                FtsError::PositionsUnavailable { .. } | FtsError::NegationOnly
             )
         {
             return QueryError::InvalidQuery(e.to_string());
