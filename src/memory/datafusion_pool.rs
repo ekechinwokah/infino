@@ -261,6 +261,15 @@ pub(crate) fn budgeted_session_context(
     // converted, so SQL string results are always `LargeUtf8`, never a view.
     config.options_mut().optimizer.expand_views_at_output = true;
 
+    // EXPERIMENT ONLY (never merged): a statement's partition count from the
+    // environment, to measure what small tables pay for the default.
+    if let Some(n) = std::env::var("INFINO_EXP_TARGET_PARTITIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        config.options_mut().execution.target_partitions = n;
+    }
+
     // Skip DataFusion's partial (pre-)aggregation sooner on high-cardinality
     // GROUP BY (see PARTIAL_AGG_SKIP_PROBE_RATIO). Execution strategy only;
     // results are identical.
