@@ -125,7 +125,6 @@ use crate::{
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             text_match::{BindTextMatch, register_text_match},
-            word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
         schema::sql_schema,
@@ -290,8 +289,7 @@ pub(crate) fn term_counts_batch(
 }
 
 /// The rows of a `GROUP BY column, COUNT(*)` as one batch of `schema`
-/// ([`value_count_schema`]): each column found by its name, since a hosted
-/// table answers the count first, and cast to its type there, so a string
+/// ([`value_count_schema`]): each column cast to its type there, so a string
 /// the scan read as a view comes back as the table holds it.
 pub(crate) fn conform_value_counts(
     batches: &[RecordBatch],
@@ -300,13 +298,11 @@ pub(crate) fn conform_value_counts(
     let conformed = batches
         .iter()
         .map(|batch| {
-            let columns = schema
-                .fields()
+            let columns = batch
+                .columns()
                 .iter()
-                .map(|field| {
-                    let column = batch.column(batch.schema_ref().index_of(field.name())?);
-                    cast(column, field.data_type())
-                })
+                .zip(schema.fields())
+                .map(|(column, field)| cast(column, field.data_type()))
                 .collect::<Result<Vec<_>, _>>()?;
             RecordBatch::try_new(Arc::clone(schema), columns)
         })
@@ -583,9 +579,6 @@ pub(crate) fn sql_session_context(
     let ctx = budgeted_session_context(budget, spill)?;
     // Appended after the built-in rules, so they see pushed-down, normalized
     // plans: a `LIMIT` already folded into its sort as the fetch.
-    // A distinct over the words of a text near a target, read as a filter on its rows, ahead
-    // of the rules below and of the next pass's filter pushdown.
-    ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
@@ -1544,47 +1537,10 @@ mod tests {
             Supertable, SupertableOptions,
             manifest::{ManifestSnapshot, list::VALUE_TABLES_BUDGET_BYTES},
             query::{
-                candidate::LIKE_MAX_TERMS,
-                sql::{
-                    VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts, value_count_schema,
-                },
-                text_match::register_text_match,
+                candidate::LIKE_MAX_TERMS, sql::build_sql_schemas, text_match::register_text_match,
             },
         },
     };
-
-    /// A grouped count answered with the count before the value, as a hosted
-    /// table answers it, keeps each value with its own count.
-    #[test]
-    fn value_counts_conform_by_name_whatever_the_column_order() {
-        let schema =
-            value_count_schema(&Field::new("status", DataType::Int64, true)).expect("schema");
-        let answered = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new(VALUE_COUNT_COLUMN, DataType::Int64, false),
-                Field::new("status", DataType::Int64, true),
-            ])),
-            vec![
-                Arc::new(Int64Array::from(vec![1_343_857, 333_147])),
-                Arc::new(Int64Array::from(vec![200, 304])),
-            ],
-        )
-        .expect("batch");
-        let conformed = conform_value_counts(&[answered], &schema).expect("conformed");
-        assert_eq!(conformed.schema(), schema);
-        let values = conformed
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("values");
-        let counts = conformed
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("counts");
-        assert_eq!(values.values(), &[200, 304]);
-        assert_eq!(counts.values(), &[1_343_857, 333_147]);
-    }
 
     /// One more distinct `i64` than a superfile's value table holds within its
     /// budget (each entry stores the value and its 8-byte count), so a column
@@ -3313,12 +3269,16 @@ mod tests {
         ] {
             assert_answered_exactly(&st, sql);
         }
-        // A count projects no column: it is counted from the index, with no Parquet scan at all.
+        // A count projects no column, so the text is never decoded.
         let count = explain_physical(
             &st,
             "SELECT COUNT(*) FROM supertable WHERE title ILIKE '%bbc%'",
         );
-        assert!(!count.contains("DataSourceExec"), "{count}");
+        let scan = count
+            .lines()
+            .find(|l| l.contains("DataSourceExec"))
+            .expect("a DataSourceExec in the physical plan");
+        assert!(!scan.contains("title"), "{scan}");
         // Beside a verified conjunct, only that conjunct is checked.
         let mixed = assert_answered_exactly(
             &st,

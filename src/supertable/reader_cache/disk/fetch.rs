@@ -9,7 +9,6 @@ use std::{
     fs,
     io::{ErrorKind, SeekFrom},
     mem,
-    ops::Range,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
@@ -55,7 +54,7 @@ use crate::{
             config::ColdFetchMode,
             disk::{
                 fill_wait::{FillWait, FillWaiters, PromotionDefer},
-                sources::{mmap_readonly_with_handle, open_mapped_reader},
+                sources::mmap_readonly_with_handle,
                 *,
             },
         },
@@ -133,7 +132,7 @@ impl DiskCacheStore {
         verify_crc: bool,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let (mmap, bytes) = mmap_readonly_with_handle(path).map_err(DiskCacheError::Io)?;
-        let reader = open_mapped_reader(&mmap, bytes, OpenOptions { verify_crc })?;
+        let reader = SuperfileReader::open_with(bytes, OpenOptions { verify_crc })?;
         Ok(self.build_mmap_entry(Arc::new(reader), mmap, size, None))
     }
 
@@ -317,39 +316,12 @@ impl DiskCacheStore {
         removable: impl Fn(&CachedEntry) -> bool,
     ) -> Option<Arc<CachedEntry>> {
         let slot = self.cached.entry(*uri);
-        self.cancel_fill(uri);
+        if let Some((_, fill)) = self.fills.remove(uri) {
+            fill.cancelled.store(true, Ordering::Release);
+        }
         match slot {
             Entry::Occupied(entry) if removable(entry.get()) => Some(entry.remove()),
             Entry::Occupied(_) | Entry::Vacant(_) => None,
-        }
-    }
-
-    /// Remove `uri`'s entry and cancel its download, under the entry's lock as
-    /// [`Self::remove_entry_cancelling_fill`] does, unless a query holds it then: both stay. A
-    /// query may still take it just after, as it may any entry eviction removes. With no entry,
-    /// the download is cancelled all the same.
-    pub(super) fn remove_unheld_entry_cancelling_fill(
-        &self,
-        uri: &SuperfileUri,
-    ) -> Option<Arc<CachedEntry>> {
-        match self.cached.entry(*uri) {
-            Entry::Occupied(entry) if !entry.get().held_by_query() => {
-                self.cancel_fill(uri);
-                Some(entry.remove())
-            }
-            Entry::Occupied(_) => None,
-            // The idle cap may have dropped it: nothing holds its download now.
-            Entry::Vacant(_) => {
-                self.cancel_fill(uri);
-                None
-            }
-        }
-    }
-
-    /// Unregister `uri`'s download and tell it to stop at its next check.
-    fn cancel_fill(&self, uri: &SuperfileUri) {
-        if let Some((_, fill)) = self.fills.remove(uri) {
-            fill.cancelled.store(true, Ordering::Release);
         }
     }
 
@@ -1018,8 +990,7 @@ impl DiskCacheStore {
         // their tempfile for the same reason; the mmap survives the rename,
         // since it is the same inode under a new name.
         let (mmap, bytes) = mmap_readonly_with_handle(&tmp).map_err(DiskCacheError::Io)?;
-        let reader = match open_mapped_reader(
-            &mmap,
+        let reader = match SuperfileReader::open_with(
             bytes,
             OpenOptions {
                 verify_crc: self.config.crc_verification.verifies_on_landing(),
@@ -1157,8 +1128,7 @@ async fn finalize_to_mmap(
         drop(file);
         // A landing: the finalizer has just completed the file on disk.
         let (mmap, bytes) = mmap_readonly_with_handle(&tmp_path)?;
-        let reader = open_mapped_reader(
-            &mmap,
+        let reader = SuperfileReader::open_with(
             bytes,
             OpenOptions {
                 verify_crc: store.config.crc_verification.verifies_on_landing(),
@@ -1811,8 +1781,7 @@ async fn lazy_background_fill(
                 .await?
         }
         None => {
-            let reader = open_mapped_reader(
-                &mmap_arc,
+            let reader = SuperfileReader::open_with(
                 mapped,
                 OpenOptions {
                     verify_crc: store.config.crc_verification.verifies_on_landing(),
@@ -2009,20 +1978,6 @@ impl LazyByteSource for HoleFallbackSource {
         // Spanning sync reads are rare; force the async path.
         None
     }
-
-    fn will_need(&self, ranges: &[Range<u64>]) {
-        let (mut local, mut fallback) = (Vec::new(), Vec::new());
-        for r in ranges {
-            let len = r.end - r.start;
-            if !self.overlaps_hole(r.start, len) {
-                local.push(r.clone());
-            } else if self.fully_in_hole(r.start, len) {
-                fallback.push(r.clone());
-            }
-        }
-        self.local.will_need(&local);
-        self.fallback.will_need(&fallback);
-    }
 }
 
 #[cfg(test)]
@@ -2070,7 +2025,7 @@ mod tests {
                 },
                 config::{ColdFetchMode, DiskCacheConfig},
                 disk::{
-                    CachedEntry, EntryAccounting, Residency, fetch::*,
+                    CachedEntry, EntryAccounting, HeapBudget, Residency, fetch::*,
                     sources::mmap_readonly_with_handle, test_support::*,
                 },
             },
@@ -2083,6 +2038,9 @@ mod tests {
 
     /// Fills parked behind one held reader in the polling test.
     const PARKED_FILLS: usize = 64;
+
+    /// What the holed-copy release test counts of its reader's decoded metadata.
+    const COUNTED_METADATA_BYTES: u64 = 100;
 
     /// How long the short-lived runtime in the runtime-shutdown test lives.
     const SHORT_RUNTIME_LIFE: Duration = Duration::from_millis(50);
@@ -4472,41 +4430,6 @@ mod tests {
         assert!(store.is_cached(&uri), "and evicted nothing");
     }
 
-    /// Eviction passes over a held entry without cancelling its download, and takes it, download
-    /// and all, once the query lets go. A download whose entry is gone is cancelled.
-    #[tokio::test]
-    async fn a_held_entry_keeps_its_download_until_the_query_lets_go() {
-        let (_dir, store, uri, query) = store_with_held_file();
-        let fill: Arc<BackgroundFill> = Arc::default();
-        store.fills.insert(uri, Arc::clone(&fill));
-
-        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_none());
-        assert!(store.is_cached(&uri));
-        assert!(
-            !fill.cancelled.load(Ordering::Acquire),
-            "its download goes on"
-        );
-        assert!(store.fills.contains_key(&uri));
-
-        drop(query);
-        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_some());
-        assert!(!store.is_cached(&uri));
-        assert!(fill.cancelled.load(Ordering::Acquire));
-        assert!(!store.fills.contains_key(&uri));
-
-        let orphan: Arc<BackgroundFill> = Arc::default();
-        store.fills.insert(uri, Arc::clone(&orphan));
-        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_none());
-        assert!(
-            orphan.cancelled.load(Ordering::Acquire),
-            "no entry, no reason to download"
-        );
-        assert!(
-            !store.fills.contains_key(&uri),
-            "so the next read can start one"
-        );
-    }
-
     /// A fill waiting to download holds only a weak reference to its store, so dropping the store
     /// ends the fill instead of the fill keeping the whole store alive while a query holds the
     /// reader.
@@ -4952,6 +4875,62 @@ mod tests {
         assert_eq!(after.n_disk_reuses - before.n_disk_reuses, 1, "copy reused");
         assert!(restarted.hole_path(&uri).exists(), "copy still on disk");
         restarted.assert_budget_consistent();
+    }
+
+    /// Short of memory, the metadata budget lets a holed copy's reader go like any other file's,
+    /// and the next read reopens the copy from disk.
+    #[tokio::test]
+    async fn a_holed_copy_leaves_under_memory_pressure_and_is_reopened_from_disk() {
+        // A promoted copy with a hole, its reader counted against a budget of 0, the process short
+        // of memory.
+        //  - the pass lets its reader go, and its count with it;
+        //  - its copy stays on disk, and the disk budget matches what is there;
+        //  - the next read reopens the copy, with no read of the whole file.
+        // This test pins that copies of files with a vector index keep their metadata to the
+        // budget: neither counted nor let go, every one a run of scans mapped kept its footer.
+        let (_dir, store) = test_store_with(|cfg| {
+            cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+        });
+        let budget = HeapBudget::with_budget(Some(0));
+        budget.set_short_of_memory(true);
+        store.use_heap_budget(budget);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_vector_superfile_bytes()).await;
+        drop(
+            store
+                .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
+                .await
+                .expect("warm open"),
+        );
+        store
+            .wait_until_mmap_promoted(&uri, PROMOTE_TIMEOUT)
+            .await
+            .expect("promote");
+        assert!(store.hole_path(&uri).exists(), "promoted with a hole");
+        let reader = store
+            .cached
+            .get(&uri)
+            .map(|entry| Arc::clone(&entry.reader))
+            .expect("cached");
+        store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
+        drop(reader);
+        assert_eq!(budget.charged(), COUNTED_METADATA_BYTES, "counted");
+
+        budget.release_over_budget();
+        assert!(!store.is_cached(&uri), "its reader went");
+        assert_eq!(budget.charged(), 0, "and its count with it");
+        assert!(store.hole_path(&uri).exists(), "its copy stayed");
+        store.assert_budget_consistent();
+
+        let before = store.stats();
+        store
+            .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+            .await
+            .expect("reopen");
+        let after = store.stats();
+        assert_eq!(after.n_cold_fetches, before.n_cold_fetches, "no refetch");
+        assert_eq!(after.n_disk_reuses - before.n_disk_reuses, 1, "copy reused");
+        store.assert_budget_consistent();
     }
 
     /// Evicting a promoted copy with a hole deletes it under its own name, together with the

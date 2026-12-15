@@ -462,10 +462,7 @@ impl SupertableReader {
         } = text_match_call(conjunct)?;
         let tokens = query.tokens();
         let manifest = self.manifest();
-        // A fuzzy word's rows are its expansions', which no token here counts.
-        if tokens.is_empty()
-            || !query.fuzzies.is_empty()
-            || manifest.try_fts_tokenizer_for(&column)?.name() != analyzer.as_str()
+        if tokens.is_empty() || manifest.try_fts_tokenizer_for(&column)?.name() != analyzer.as_str()
         {
             return None;
         }

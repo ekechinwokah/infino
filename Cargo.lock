@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "infino"
-version = "0.13.7"
+version = "0.13.6"
 dependencies = [
  "apache-avro",
  "arc-swap",
@@ -2417,7 +2417,6 @@ dependencies = [
  "hdrhistogram",
  "httpdate",
  "infino-bench-utils",
- "libc",
  "libmimalloc-sys",
  "memmap2",
  "memory-stats",

@@ -78,9 +78,6 @@ pub(crate) fn pack_lanes_u32(buf: &mut [u8], lanes: &[u32], width: u8) {
             chunk.copy_from_slice(&(acc as u32).to_le_bytes()[..chunk.len()]);
             acc >>= u32::BITS;
             held -= u32::BITS;
-            // A width dividing 32 fills each word exactly, so a flush leaves
-            // a fresh call's state; the Kani pack proofs rely on it.
-            debug_assert!(u32::BITS % u32::from(width) != 0 || (held == 0 && acc == 0));
         }
     }
     if let Some(chunk) = chunks.next() {
@@ -386,8 +383,7 @@ const LANE_GROUP: usize = 8;
 /// `start_bit` is the first lane's bit position; every lane's 8-byte load
 /// must lie inside `payload`.
 fn unpack_groups(payload: &[u8], start_bit: usize, width: u8, out: &mut [u32]) {
-    // Kani does not model x86 intrinsics; its proofs check the scalar path.
-    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    #[cfg(target_arch = "x86_64")]
     let (start_bit, out) =
         if width <= SIMD_UNPACK_MAX_WIDTH && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: avx2 is present (checked above); see the function's notes
@@ -418,7 +414,7 @@ fn unpack_groups_scalar(payload: &[u8], start_bit: usize, width: u8, out: &mut [
 
 /// Widest lane [`unpack_groups_avx2`] reads: a lane's bits, shifted by up to
 /// 7 within its first byte, fit the 32-bit load it is gathered into.
-#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[cfg(target_arch = "x86_64")]
 const SIMD_UNPACK_MAX_WIDTH: u8 = 25;
 
 /// [`unpack_groups`] eight lanes per step: two 16-byte loads (lanes 0–3 and
@@ -437,7 +433,7 @@ const SIMD_UNPACK_MAX_WIDTH: u8 = 25;
 /// each store lies inside `out` (while `done + 8` fits), and `width` is at
 /// most [`SIMD_UNPACK_MAX_WIDTH`], so every shuffle index stays inside its
 /// 16-byte lane and every shift plus width inside 32 bits.
-#[cfg(all(target_arch = "x86_64", not(kani)))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn unpack_groups_avx2(
     payload: &[u8],
@@ -609,9 +605,6 @@ unsafe fn expand_bitset_avx512(words: &[u8], base: u32, out: &mut [u32]) -> usiz
     }
     j
 }
-
-#[cfg(kani)]
-mod proofs;
 
 #[cfg(test)]
 mod tests {

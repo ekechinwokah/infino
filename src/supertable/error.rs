@@ -980,9 +980,7 @@ impl From<ReadError> for QueryError {
         if let ReadError::Fts(fts) = &e
             && matches!(
                 fts.as_ref(),
-                FtsError::PositionsUnavailable { .. }
-                    | FtsError::NegationOnly
-                    | FtsError::FuzzyNeedsTable
+                FtsError::PositionsUnavailable { .. } | FtsError::NegationOnly
             )
         {
             return QueryError::InvalidQuery(e.to_string());
