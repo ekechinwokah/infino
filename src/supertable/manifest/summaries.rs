@@ -11,14 +11,14 @@
 //! reads a handful of columns of them. So they live here, grouped by
 //! Arrow type into a few record batches whose rows are (column,
 //! superfile) pairs, with a directory from column to its rows. A handle
-//! keeps the section's header and decodes a type group the first time a
-//! query asks for a column in it, reading the group's bytes back from the
+//! keeps the section's header and decodes a column's type group the first
+//! time a query asks for the column, reading the group's bytes back from the
 //! table's metadata disk cache, where the loader wrote the section; only
 //! a section with no cache to read from keeps its bytes. So an open table
 //! costs each section's header, not its bytes, which at thousands of
 //! columns over thousands of superfiles are most of the manifest's
-//! weight. A bound read out of a group is a slice of the group's arrays,
-//! never a buffer of its own.
+//! weight. A query keeps only the runs of the columns it reads, copied
+//! out of their group, so the group's other columns go once it is read.
 //!
 //! Layout, little-endian:
 //!
@@ -53,6 +53,7 @@ use std::{
     collections::HashMap,
     fmt,
     io::Cursor,
+    ops::Range,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -60,7 +61,7 @@ use std::{
 };
 
 use arrow::{
-    array::make_comparator,
+    array::{ArrayData, MutableArrayData, make_array, make_comparator},
     buffer::{NullBuffer, OffsetBuffer},
     compute::{SortOptions, concat},
     ipc::{reader::StreamReader, writer::StreamWriter},
@@ -72,6 +73,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use datafusion::{logical_expr::type_coercion::binary::comparison_coercion, scalar::ScalarValue};
+use rustc_hash::FxHashSet;
 use thiserror::Error;
 use tracing::warn;
 use uuid::Uuid;
@@ -200,6 +202,74 @@ struct Group {
     /// Whether each row's value table can be searched (see [`table_searchable`]), checked the first
     /// time an `=` or `IN` reads it: a byte per row, none when the group keeps no tables.
     searchable: Box<[AtomicU8]>,
+    /// The bytes the group holds: the IPC body when decoded from it, which
+    /// its arrays share (each array reports that body as its own, so their
+    /// sizes are not summed), or its own arrays' when copied out of another
+    /// group.
+    bytes: usize,
+}
+
+impl Group {
+    /// The `len` rows from `start`, copied into arrays of their own: a slice
+    /// would keep the whole group's buffers alive. The caller checked the
+    /// range against the group's rows.
+    fn rows(&self, start: usize, len: usize) -> Self {
+        let value_counts = self
+            .value_counts
+            .as_ref()
+            .map(|list| ListArray::from(copied(list, start, len)));
+        let searchable = unchecked_tables(value_counts.as_ref(), len);
+        let mut rows = Self {
+            superfile: UInt32Array::from(copied(&self.superfile, start, len)),
+            min: make_array(copied(&self.min, start, len)),
+            max: make_array(copied(&self.max, start, len)),
+            null_count: UInt64Array::from(copied(&self.null_count, start, len)),
+            sum: self
+                .sum
+                .as_ref()
+                .map(|sum| make_array(copied(sum, start, len))),
+            hll: self
+                .hll
+                .as_ref()
+                .map(|hll| BinaryArray::from(copied(hll, start, len))),
+            value_counts,
+            values_sketches: Mutex::default(),
+            searchable,
+            bytes: 0,
+        };
+        rows.bytes = rows.arrays_size();
+        rows
+    }
+
+    /// The bytes the group's arrays hold, each counted whole: the group's
+    /// size only when no two arrays share a buffer, as in a copy.
+    fn arrays_size(&self) -> usize {
+        self.superfile.get_array_memory_size()
+            + self.min.get_array_memory_size()
+            + self.max.get_array_memory_size()
+            + self.null_count.get_array_memory_size()
+            + self
+                .sum
+                .as_ref()
+                .map_or(0, |sum| sum.get_array_memory_size())
+            + self
+                .hll
+                .as_ref()
+                .map_or(0, |hll| hll.get_array_memory_size())
+            + self
+                .value_counts
+                .as_ref()
+                .map_or(0, |list| list.get_array_memory_size())
+            + self.searchable.len()
+    }
+}
+
+/// The `len` rows of `array` from `start`, in buffers of their own.
+fn copied(array: &dyn Array, start: usize, len: usize) -> ArrayData {
+    let data = array.to_data();
+    let mut copy = MutableArrayData::new(vec![&data], false, len);
+    copy.extend(0, start, start + len);
+    copy.freeze()
 }
 
 /// A row's table not yet checked, in [`Group::searchable`].
@@ -751,21 +821,41 @@ impl FixedHeader {
 /// The read state of one group.
 #[derive(Default)]
 struct GroupCell {
-    /// The group, decoded and checked, or why it does not decode: set once
-    /// the group's bytes are read, and kept, since the same bytes decode
-    /// the same way. A read that fails sets nothing (see `read_failed`).
-    decoded: OnceLock<Result<Group, SummariesError>>,
-    /// Held while the group is read, so concurrent first readers read it
-    /// once.
+    /// Why the group does not decode, or disagrees with the directory: set
+    /// the first time its bytes are read and found so, and kept, since the
+    /// same bytes decode the same way. Every run of such a group reads as
+    /// no statistics. A read that fails sets nothing (see `read_failed`).
+    defect: OnceLock<SummariesError>,
+    /// Held while the group is read, so concurrent first readers of its
+    /// runs read it once.
     reading: Mutex<()>,
     /// Whether the last read of the group's bytes failed. Such a failure
-    /// is not kept in `decoded`: the cache file may be back by the next
+    /// is not kept in `defect`: the cache file may be back by the next
     /// read, which tries again.
     read_failed: AtomicBool,
 }
 
-/// A section, parsed to its directory; groups decode on first use, from
-/// resident bytes or from the metadata disk cache (see [`GroupSource`]).
+/// One directory run's rows, as a reader finds them: set the first time
+/// the run is read, and kept.
+struct RunRows {
+    /// The decoded rows: the run's alone, copied out of its group when a
+    /// read wanted only some of the group's runs, or the whole group,
+    /// shared by every run of it, when a read wanted them all.
+    group: Arc<Group>,
+    /// Where the run's rows start in `group`.
+    start: usize,
+}
+
+/// A section, parsed to its directory; a column's runs decode on first
+/// use, from resident bytes or from the metadata disk cache (see
+/// [`GroupSource`]).
+///
+/// A group holds every column of its type, and on a wide table one type's
+/// group is most of the section: thousands of columns' bounds, sketches and
+/// value tables. A query reads a handful of those columns, so a read keeps
+/// only the runs it asked for, copied out of the decoded group, and lets
+/// the rest of the group go. Only a read of every run of a group (a writer
+/// re-encoding the section) keeps the group whole.
 pub struct SummariesSection {
     source: GroupSource,
     /// The section's length on the wire, which a group range is checked
@@ -779,7 +869,10 @@ pub struct SummariesSection {
     directory: Vec<DirectoryEntry>,
     /// Each group's `(offset, length)` in the section.
     groups: Vec<(usize, usize)>,
+    /// Each group's read state, in group order.
     cells: Vec<GroupCell>,
+    /// Each directory run's rows once read, in directory order.
+    runs: Vec<OnceLock<RunRows>>,
 }
 
 impl fmt::Debug for SummariesSection {
@@ -999,6 +1092,7 @@ impl SummariesSection {
             groups,
         } = head;
         let cells = (0..groups.len()).map(|_| GroupCell::default()).collect();
+        let runs = (0..directory.len()).map(|_| OnceLock::new()).collect();
         Self {
             source,
             len,
@@ -1007,6 +1101,7 @@ impl SummariesSection {
             directory,
             groups,
             cells,
+            runs,
         }
     }
 
@@ -1036,30 +1131,29 @@ impl SummariesSection {
     /// defect, and reading no statistics keeps every superfile rather
     /// than dropping one.
     pub fn column(&self, row: u32, column: FieldId) -> Option<ColumnRow<'_>> {
-        let first = self.directory.partition_point(|entry| entry.field < column);
-        self.directory[first..]
-            .iter()
-            .take_while(|entry| entry.field == column)
-            .find_map(|entry| self.row_in_run(entry, row))
+        let runs = self.runs_of_column(column);
+        self.read_runs(runs.clone());
+        runs.into_iter().find_map(|run| self.row_in_run(run, row))
     }
 
-    /// The row of superfile `row` inside the directory run `entry`, when
-    /// the run's group decodes and holds it. The run was checked against
-    /// the group's length when the group decoded, so the slice is in
-    /// bounds; `get` keeps a defect from reaching a panic regardless.
-    fn row_in_run(&self, entry: &DirectoryEntry, row: u32) -> Option<ColumnRow<'_>> {
-        let group = self.group(entry.group as usize)?;
-        let start = entry.row_start as usize;
-        let end = start.checked_add(entry.row_count as usize)?;
-        let i = group
+    /// The row of superfile `row` inside directory run `run`, when the run
+    /// has been read and holds it. The run was checked against its group's
+    /// length when the group decoded, so the slice is in bounds; `get`
+    /// keeps a defect from reaching a panic regardless. Reads nothing.
+    fn row_in_run(&self, run: usize, row: u32) -> Option<ColumnRow<'_>> {
+        let rows = self.runs.get(run)?.get()?;
+        let count = self.directory.get(run)?.row_count as usize;
+        let end = rows.start.checked_add(count)?;
+        let i = rows
+            .group
             .superfile
             .values()
-            .get(start..end)?
+            .get(rows.start..end)?
             .binary_search(&row)
             .ok()?;
         Some(ColumnRow {
-            group,
-            index: start + i,
+            group: &rows.group,
+            index: rows.start + i,
         })
     }
 
@@ -1069,20 +1163,21 @@ impl SummariesSection {
     }
 
     /// Every column the superfile at `row` carries, each read in place.
+    /// Reads every run, each group once, and keeps them.
     pub fn row_columns(&self, row: u32) -> Vec<(FieldId, ColumnRow<'_>)> {
+        self.read_runs(0..self.directory.len());
         self.directory
             .iter()
-            .filter_map(|entry| Some((entry.field, self.row_in_run(entry, row)?)))
+            .enumerate()
+            .filter_map(|(run, entry)| Some((entry.field, self.row_in_run(run, row)?)))
             .collect()
     }
 
-    /// Whether the superfile at `row` carries statistics for any column:
-    /// the directory is walked until a run holds the row, decoding only
-    /// the groups walked.
+    /// Whether the superfile at `row` carries statistics for any column.
+    /// Reads every run, each group once, and keeps them.
     pub fn row_has_statistics(&self, row: u32) -> bool {
-        self.directory
-            .iter()
-            .any(|entry| self.row_in_run(entry, row).is_some())
+        self.read_runs(0..self.directory.len());
+        (0..self.directory.len()).any(|run| self.row_in_run(run, row).is_some())
     }
 
     /// Every column's statistics for the superfile at `row`, every
@@ -1107,62 +1202,72 @@ impl SummariesSection {
         })
     }
 
-    /// Read and decode, now, every group that holds a row of one of
-    /// `columns`, so the readers that follow find them decoded. Blocking:
-    /// the loader's caller runs it off the runtime
-    /// ([`load_section_groups`](super::load_section_groups)). A group that
-    /// cannot be read reads as it would on first use.
-    pub(crate) fn decode_groups_of(&self, columns: &[FieldId]) {
-        for index in self.groups_of(columns) {
-            let _ = self.group(index);
-        }
-    }
-
-    /// Whether every group that holds a row of one of `columns` has been
-    /// read, decoded or not: what a query asks before it hands a section to
-    /// [`Self::decode_groups_of`], so a warm handle starts no task. A group
-    /// whose read failed has not been read, and the next load tries it
-    /// again. Cheap: it reads nothing.
-    pub(crate) fn groups_of_read(&self, columns: &[FieldId]) -> bool {
-        self.groups_of(columns).all(|index| {
-            self.cells
-                .get(index)
-                .is_none_or(|cell| cell.decoded.get().is_some())
-        })
-    }
-
-    /// The groups that hold a row of one of `columns`, a group once per
-    /// column that names it.
-    fn groups_of<'a>(&'a self, columns: &'a [FieldId]) -> impl Iterator<Item = usize> + 'a {
-        columns.iter().flat_map(move |column| {
-            let first = self
-                .directory
-                .partition_point(|entry| entry.field < *column);
-            self.directory[first..]
+    /// Read and decode, now, every run of one of `columns`, each group once,
+    /// so the readers that follow find them decoded. Blocking: the loader's
+    /// caller runs it off the runtime
+    /// ([`load_section_groups`](super::load_section_groups)). A run whose
+    /// group cannot be read reads as it would on first use.
+    pub(crate) fn decode_runs_of(&self, columns: &[FieldId]) {
+        self.read_runs(
+            columns
                 .iter()
-                .take_while(move |entry| entry.field == *column)
-                .map(|entry| entry.group as usize)
-        })
+                .flat_map(|column| self.runs_of_column(*column))
+                .collect::<Vec<_>>(),
+        );
     }
 
-    /// Whether every group decodes, reading each that has not been read:
-    /// what a writer asks before it re-encodes the section's rows into a
-    /// new section, or carries an entry's statistics into a rewritten
+    /// Whether every run of one of `columns` has been read, decoded or not:
+    /// what a query asks before it hands a section to
+    /// [`Self::decode_runs_of`], so a warm handle starts no task. A run whose
+    /// group's read failed has not been read, and the next load tries it
+    /// again. Cheap: it reads nothing.
+    pub(crate) fn runs_of_read(&self, columns: &[FieldId]) -> bool {
+        columns
+            .iter()
+            .flat_map(|column| self.runs_of_column(*column))
+            .all(|run| self.run_read(run))
+    }
+
+    /// Whether run `run` has been read: its rows are kept, or its group does
+    /// not decode.
+    fn run_read(&self, run: usize) -> bool {
+        self.runs.get(run).is_none_or(|rows| rows.get().is_some())
+            || self
+                .directory
+                .get(run)
+                .and_then(|entry| self.cells.get(entry.group as usize))
+                .is_some_and(|cell| cell.defect.get().is_some())
+    }
+
+    /// The directory runs of `column`, one per group that holds it.
+    fn runs_of_column(&self, column: FieldId) -> Range<usize> {
+        let first = self.directory.partition_point(|entry| entry.field < column);
+        let end = first
+            + self.directory[first..]
+                .iter()
+                .take_while(|entry| entry.field == column)
+                .count();
+        first..end
+    }
+
+    /// Whether every group decodes, reading every run that has not been
+    /// read: what a writer asks before it re-encodes the section's rows into
+    /// a new section, or carries an entry's statistics into a rewritten
     /// superfile, since a group that cannot be read would be written as no
     /// statistics, for good. False when any group cannot be read or does
     /// not decode. A group whose read failed before is read again, so a
     /// section whose cache file is back reads whole again.
     pub(crate) fn all_groups_readable(&self) -> bool {
-        (0..self.groups.len()).all(|index| self.group(index).is_some())
+        self.read_runs(0..self.directory.len());
+        (0..self.directory.len()).all(|run| self.runs[run].get().is_some())
     }
 
     /// Whether a group does not decode, or its last read failed. Cheap: it
     /// reads nothing, so a handle can ask per superfile.
     pub(crate) fn has_unreadable_group(&self) -> bool {
-        self.cells.iter().any(|cell| {
-            cell.read_failed.load(Ordering::Acquire)
-                || cell.decoded.get().is_some_and(|group| group.is_err())
-        })
+        self.cells
+            .iter()
+            .any(|cell| cell.read_failed.load(Ordering::Acquire) || cell.defect.get().is_some())
     }
 
     /// Whether the section holds its bytes rather than reading them back
@@ -1173,40 +1278,66 @@ impl SummariesSection {
     }
 
     /// Bytes resident for this section: its bytes when it holds them, and
-    /// each decoded group once, since the IPC reader copies a group's body
-    /// into its arrays. (The arrays themselves report that shared body
-    /// once per array, so they are not what is summed here.) A section
-    /// read through the cache costs its header and the groups decoded so
-    /// far.
+    /// the rows its runs keep, each kept group once. A section read through
+    /// the cache costs its header and the runs read so far.
     pub fn resident_bytes(&self) -> usize {
+        let mut seen: FxHashSet<*const Group> = FxHashSet::default();
         self.source.resident_bytes()
             + self
-                .cells
+                .runs
                 .iter()
-                .zip(&self.groups)
-                .filter(|(cell, _)| cell.decoded.get().is_some_and(|group| group.is_ok()))
-                .map(|(_, (_, length))| *length)
+                .filter_map(OnceLock::get)
+                .filter(|rows| seen.insert(Arc::as_ptr(&rows.group)))
+                .map(|rows| rows.group.bytes)
                 .sum::<usize>()
     }
 
-    /// Group `index`, decoded on first use and checked against the
-    /// directory: a run that reaches past the group's rows makes the whole
-    /// group read as no statistics, since the directory and the group
+    /// Read the directory runs in `runs` not yet read, each group once.
+    ///
+    /// A group's bytes are read and decoded, then checked against the
+    /// directory: a run that reaches past the group's rows makes every run
+    /// of the group read as no statistics, since the directory and the group
     /// disagree and neither can be trusted. That is kept, and logged once.
+    /// A group none of whose runs is read again is not decoded.
+    ///
+    /// A read that wants every run of a group keeps the decoded group whole,
+    /// shared by its runs; one that wants some keeps a copy of each of their
+    /// rows, and the decoded group goes when the read ends, so a statement
+    /// over one column of a wide table keeps that column's statistics, not
+    /// its type's.
     ///
     /// A group whose bytes cannot be read back from the cache (the file is
     /// gone, or does not hold what it held when verified) reads as no
     /// statistics too, but is not kept: the next read tries again, so a
     /// handle recovers once the file is back. Logged once per run of
     /// failures.
-    fn group(&self, index: usize) -> Option<&Group> {
-        let cell = self.cells.get(index)?;
-        if let Some(decoded) = cell.decoded.get() {
-            return decoded.as_ref().ok();
+    fn read_runs(&self, runs: impl IntoIterator<Item = usize>) {
+        let mut by_group: Vec<(usize, usize)> = runs
+            .into_iter()
+            .filter(|run| !self.run_read(*run))
+            .filter_map(|run| Some((self.directory.get(run)?.group as usize, run)))
+            .collect();
+        if by_group.is_empty() {
+            return;
         }
+        by_group.sort_unstable();
+        by_group.dedup();
+        for wanted in by_group.chunk_by(|a, b| a.0 == b.0) {
+            let group = wanted[0].0;
+            self.read_group_runs(group, wanted.iter().map(|(_, run)| *run));
+        }
+    }
+
+    /// Read group `index` and keep the rows of `runs`, each a run of it
+    /// (see [`Self::read_runs`]).
+    fn read_group_runs(&self, index: usize, runs: impl Iterator<Item = usize>) {
+        let Some(cell) = self.cells.get(index) else {
+            return;
+        };
         let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(decoded) = cell.decoded.get() {
-            return decoded.as_ref().ok();
+        let wanted: Vec<usize> = runs.filter(|run| !self.run_read(*run)).collect();
+        if wanted.is_empty() {
+            return;
         }
         let (offset, length) = self.groups[index];
         let bytes = match self.source.read(index, offset, length) {
@@ -1215,19 +1346,46 @@ impl SummariesSection {
                 if !cell.read_failed.swap(true, Ordering::AcqRel) {
                     warn!(%error, group = index, "summaries section group could not be read");
                 }
-                return None;
+                return;
             }
         };
         cell.read_failed.store(false, Ordering::Release);
-        let decoded = self.decode_checked(index, &bytes);
-        if let Err(error) = &decoded {
-            warn!(%error, group = index, "summaries section group does not decode");
+        let decoded = match self.decode_checked(index, &bytes) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                warn!(%error, group = index, "summaries section group does not decode");
+                let _ = cell.defect.set(error);
+                return;
+            }
+        };
+        let runs_of_group = self
+            .directory
+            .iter()
+            .filter(|entry| entry.group as usize == index)
+            .count();
+        if wanted.len() == runs_of_group {
+            let group = Arc::new(decoded);
+            for run in wanted {
+                let start = self.directory[run].row_start as usize;
+                let _ = self.runs[run].set(RunRows {
+                    group: Arc::clone(&group),
+                    start,
+                });
+            }
+            return;
         }
-        cell.decoded.get_or_init(|| decoded).as_ref().ok()
+        for run in wanted {
+            let entry = self.directory[run];
+            let rows = decoded.rows(entry.row_start as usize, entry.row_count as usize);
+            let _ = self.runs[run].set(RunRows {
+                group: Arc::new(rows),
+                start: 0,
+            });
+        }
     }
 
     /// Decode group `index` from `bytes` and check it against the
-    /// directory (see [`Self::group`]).
+    /// directory (see [`Self::read_runs`]).
     fn decode_checked(&self, index: usize, bytes: &[u8]) -> Result<Group, SummariesError> {
         let group = decode_group(bytes)?;
         let rows = group.superfile.len();
@@ -1643,6 +1801,7 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
         value_counts,
         values_sketches: Mutex::default(),
         searchable,
+        bytes: bytes.len(),
     })
 }
 
@@ -2107,17 +2266,7 @@ mod tests {
 
         let amount = cached.stat(0, AMOUNT).expect("amount");
         assert_eq!(Some(amount), whole.stat(0, AMOUNT));
-        let (_, int_group_length) = cached.groups[cached
-            .directory
-            .iter()
-            .find(|entry| entry.field == AMOUNT)
-            .expect("amount is in the directory")
-            .group as usize];
-        assert_eq!(
-            cached.resident_bytes(),
-            int_group_length,
-            "one group decoded"
-        );
+        assert!(cached.resident_bytes() > 0, "amount's run decoded");
         assert!(cached.resident_bytes() < bytes.len());
 
         for (column, superfile, stats) in &owned.0 {
@@ -2131,6 +2280,70 @@ mod tests {
             cached.resident_bytes(),
             whole.resident_bytes() - bytes.len()
         );
+    }
+
+    /// String columns in the wide test section.
+    const WIDE_COLUMNS: u32 = 100;
+    /// Superfiles in the wide test section.
+    const WIDE_SUPERFILES: u32 = 4;
+    /// Distinct values each wide column holds in each superfile, so each
+    /// carries a value table.
+    const WIDE_DISTINCT_VALUES: usize = 20;
+
+    /// A read of one column of a wide section keeps that column's rows, not
+    /// its type group's: the group holds every string column, so keeping it
+    /// would cost the handle every column the statement never named. A
+    /// writer that reads every run afterwards still reads every statistic.
+    #[tokio::test]
+    async fn reading_one_column_keeps_its_runs_not_its_whole_group() {
+        let mut owned = Vec::new();
+        for superfile in 0..WIDE_SUPERFILES {
+            for column in 0..WIDE_COLUMNS {
+                let values: Vec<String> = (0..WIDE_DISTINCT_VALUES)
+                    .map(|value| format!("column {column} superfile {superfile} value {value}"))
+                    .collect();
+                owned.push((
+                    FieldId(column),
+                    superfile,
+                    stats_of(Arc::new(StringArray::from(values))),
+                ));
+            }
+        }
+        let owned = Owned(owned);
+        let ids = ids(WIDE_SUPERFILES as usize);
+        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let (_dir, cache, hash) = cache_holding(&bytes).await;
+        let section = SummariesSection::open_cached(&cache, hash)
+            .expect("open")
+            .expect("the cache holds the section");
+        assert_eq!(section.groups.len(), 1, "one type, one group");
+
+        let column = FieldId(WIDE_COLUMNS / 2);
+        section.decode_runs_of(&[column]);
+        assert!(section.runs_of_read(&[column]));
+        assert!(!section.runs_of_read(&[FieldId(0)]));
+        let one_column = section.resident_bytes();
+        assert!(one_column > 0, "the column's run decoded");
+        for (field, superfile, stats) in &owned.0 {
+            if *field == column {
+                assert_eq!(section.stat(*superfile, column).as_ref(), Some(stats));
+            }
+        }
+        assert_eq!(
+            section.resident_bytes(),
+            one_column,
+            "the reads found the run decoded"
+        );
+
+        assert!(section.all_groups_readable());
+        let every_column = section.resident_bytes();
+        assert!(
+            one_column * (WIDE_COLUMNS as usize / 2) < every_column,
+            "one column kept {one_column} bytes of the {every_column} every column keeps"
+        );
+        for (field, superfile, stats) in &owned.0 {
+            assert_eq!(section.stat(*superfile, *field).as_ref(), Some(stats));
+        }
     }
 
     /// A section the cache does not hold opens as none, so the loader
@@ -2418,6 +2631,7 @@ mod tests {
             searchable: unchecked_tables(Some(&value_counts), rows),
             value_counts: Some(value_counts),
             values_sketches: Mutex::default(),
+            bytes: 0,
         }
     }
 

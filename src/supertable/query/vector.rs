@@ -94,8 +94,6 @@ use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 pub use crate::superfile::reader::VectorSearchOptions;
-#[cfg(test)]
-use crate::supertable::handle::PausePoint;
 #[cfg(feature = "test-helpers")]
 use crate::test_helpers::{admit_trace, check_hits_probe, served_shortlist_probe};
 #[cfg(feature = "detailed-tracing")]
@@ -1545,51 +1543,6 @@ const CENTROID_GRAPH_FANOUT_SQRT_COEFF: f64 = 3.0;
 /// Minimum deterministic graph fanout, so small tables still scan enough fine
 /// clusters for coverage (clamped to the cluster count for tiny tables).
 const CENTROID_GRAPH_FANOUT_FLOOR: usize = 32;
-
-/// Vector width the centroid-graph rerank depth is stated at.
-const GRAPH_RERANK_REFERENCE_DIM: f64 = 768.0;
-/// Rows a scanned fine cluster keeps for exact rerank at the reference width
-/// and the reference `k`.
-const GRAPH_RERANK_REFERENCE_ROWS: f64 = 15.0;
-/// `k` the reference depth is stated at; a smaller `k` keeps the same depth.
-const GRAPH_RERANK_REFERENCE_K: usize = 10;
-/// Fewest rows a scanned fine cluster keeps for exact rerank, whatever the
-/// vector width, unless `k` is larger.
-const GRAPH_RERANK_MIN_ROWS: usize = 30;
-/// Most rows one query keeps for exact rerank across all scanned clusters,
-/// unless the per-cluster minimum needs more.
-const GRAPH_RERANK_MAX_TOTAL_ROWS: usize = 500_000;
-
-/// Rows each scanned fine cluster keeps for exact rerank on the
-/// centroid-graph path. A 1-bit code ranks rows less accurately as the
-/// vector narrows, so the depth grows with the square of the width ratio; it
-/// grows with the square root of `k` above the reference `k`. The depth
-/// shrinks so that `fanout` clusters together keep at most
-/// `GRAPH_RERANK_MAX_TOTAL_ROWS`. Every cluster keeps at least `k` rows, and
-/// never fewer than `GRAPH_RERANK_MIN_ROWS`.
-fn graph_rerank_rows_per_cluster(dim: usize, k: usize, fanout: usize) -> usize {
-    let width = GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64;
-    let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
-    let depth = (GRAPH_RERANK_REFERENCE_ROWS * width * width * k_scale).ceil() as usize;
-    depth
-        .min(GRAPH_RERANK_MAX_TOTAL_ROWS / fanout.max(1))
-        .max(k.max(GRAPH_RERANK_MIN_ROWS))
-}
-
-/// Rerank depth per scanned fine cluster as a multiple of `k`: the caller's
-/// `rerank_mult` wins, then a non-zero configured one, else the multiple
-/// that covers `graph_rerank_rows_per_cluster`.
-fn graph_rerank_mult(
-    caller_mult: Option<usize>,
-    configured_mult: usize,
-    dim: usize,
-    k: usize,
-    fanout: usize,
-) -> usize {
-    caller_mult
-        .or((configured_mult > 0).then_some(configured_mult))
-        .unwrap_or_else(|| graph_rerank_rows_per_cluster(dim, k, fanout).div_ceil(k.max(1)))
-}
 
 /// Deterministic coverage fanout for the centroid-graph path: scan about
 /// `CENTROID_GRAPH_FANOUT_SQRT_COEFF · √n_fine` fine clusters, clamped to
@@ -5293,18 +5246,30 @@ impl SupertableReader {
         let section = self.centroid_section().await.ok_or_else(|| {
             QueryError::Internal("global-fine: centroid section unavailable".into())
         })?;
-        let rerank_mult = graph_rerank_mult(
-            options.rerank_mult(),
-            config::global().vector.global_fine_rerank_mult,
-            query.len(),
-            k,
-            fanout,
-        );
-        // With the per-cluster budget each scanned fine cluster keeps
-        // `k·rerank_mult` candidates and the whole pool is exact-reranked;
-        // `false` restores the per-cell budget cut by a global 1-bit
-        // shortlist.
+        // Path-scoped rerank: a caller-set `rerank_mult` wins, else this
+        // path's own configured default — never the shared 256 that serves
+        // the stamped / filtered / user-table paths.
+        let rerank_mult = options
+            .rerank_mult()
+            .unwrap_or(config::global().vector.global_fine_rerank_mult);
+        // Grid-independent per-cluster rerank budget + rerank-all: each
+        // scanned fine cluster keeps `k·rerank_mult` candidates (pool =
+        // `fanout·k·rerank_mult`, independent of the coarse grid) and the
+        // whole pool is exact-reranked, instead of a per-cell budget cut by
+        // a global 1-bit shortlist. `false` restores the legacy per-cell
+        // budget + global 1-bit cut.
         let per_cluster = config::global().vector.global_fine_per_cluster_budget;
+        // Pool floor: at small N, `fanout` (≈√fine-clusters) is tiny, so
+        // `fanout·k·rerank_mult` under-reranks and recall turns depth-limited.
+        // Boost the per-cluster budget so the pooled — and fully reranked —
+        // count stays ≥ the configured floor. The floor binds only at small N;
+        // large tables already pool above it, so it's a no-op there.
+        let pool_floor = config::global().vector.global_fine_rerank_pool_floor;
+        let effective_rerank_mult = if per_cluster {
+            rerank_mult.max(pool_floor.div_ceil(k.max(1).saturating_mul(fanout.max(1))))
+        } else {
+            rerank_mult
+        };
 
         // Phase 1: build the global candidate pool. Scores are comparable
         // across cells/superfiles (one metric + one query), so a single
@@ -5443,8 +5408,8 @@ impl SupertableReader {
                         k,
                         &fetch,
                         score_only.as_deref(),
-                        rerank_mult,
-                        rerank_mult,
+                        effective_rerank_mult,
+                        effective_rerank_mult,
                         per_cluster,
                         None,
                         None,
@@ -8454,8 +8419,6 @@ impl SupertableReader {
             CandidatePlan::Unbounded => None,
             bounded => Some(self.admitted_from_plan(&superfiles, bounded).await?),
         };
-        #[cfg(test)]
-        self.inner_arc().pause_at(PausePoint::ScopeResolved).await;
         Ok(RankScope { superfiles, allow })
     }
 
@@ -9352,10 +9315,7 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use roaring::RoaringBitmap;
 
-    use super::{
-        IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster,
-        publish_centroid_router_section,
-    };
+    use super::{IndexOutcome, publish_centroid_router_section};
     use crate::{
         superfile::{
             fts::reader::Bm25SearchOptions,
@@ -9530,86 +9490,6 @@ mod tests {
             select_eager_router_column(VectorSearchMode::Ivf, IvfRouter::CentroidGraph, &[]),
             None,
         );
-    }
-
-    /// The centroid-graph rerank depth quadruples each time the vector width
-    /// halves, grows with the square root of `k` above 10, shrinks to hold the
-    /// query's total under the cap, and never drops under `k` or the fixed
-    /// minimum.
-    #[test]
-    fn graph_rerank_depth_follows_width_k_and_fanout() {
-        /// Fewest rows every cluster keeps.
-        const MIN_ROWS: usize = 30;
-        /// Depth at 768 dims and `k = 10` before the margin applies.
-        const DEPTH_768: usize = 15;
-        /// Most rows one query keeps across all scanned clusters.
-        const MAX_TOTAL: usize = 500_000;
-        /// A fanout small enough that the total cap never applies.
-        const FEW: usize = 100;
-        /// A fanout large enough that the total cap applies at 96 dims.
-        const MANY: usize = 1000;
-
-        // Width: 15 rows at 768 dims, x4 per halving.
-        assert_eq!(graph_rerank_rows_per_cluster(96, 10, FEW), DEPTH_768 * 64);
-        assert_eq!(graph_rerank_rows_per_cluster(192, 10, FEW), DEPTH_768 * 16);
-        assert_eq!(graph_rerank_rows_per_cluster(384, 10, FEW), DEPTH_768 * 4);
-        // From 768 dims up the minimum sets the depth.
-        assert_eq!(graph_rerank_rows_per_cluster(768, 10, FEW), MIN_ROWS);
-        assert_eq!(graph_rerank_rows_per_cluster(4096, 10, FEW), MIN_ROWS);
-        // A smaller `k` keeps the `k = 10` depth and the same minimum.
-        assert_eq!(graph_rerank_rows_per_cluster(96, 1, FEW), DEPTH_768 * 64);
-        assert_eq!(graph_rerank_rows_per_cluster(768, 1, FEW), MIN_ROWS);
-        // `k = 1000` is 100x the reference `k`, so the depth is 10x; the
-        // total cap then holds it to the cap's share per cluster.
-        assert_eq!(
-            graph_rerank_rows_per_cluster(192, 1000, FEW),
-            DEPTH_768 * 16 * 10
-        );
-        assert_eq!(
-            graph_rerank_rows_per_cluster(96, 1000, FEW),
-            MAX_TOTAL / FEW
-        );
-        // A `k` above the minimum keeps `k` rows.
-        assert_eq!(graph_rerank_rows_per_cluster(768, 100, FEW), 100);
-        // Many scanned clusters share the total cap.
-        assert_eq!(
-            graph_rerank_rows_per_cluster(96, 10, MANY),
-            MAX_TOTAL / MANY
-        );
-        assert_eq!(graph_rerank_rows_per_cluster(768, 10, MANY), MIN_ROWS);
-        // `k` and the minimum win over the cap.
-        assert_eq!(graph_rerank_rows_per_cluster(96, 1000, MAX_TOTAL), 1000);
-        assert_eq!(graph_rerank_rows_per_cluster(96, 10, MAX_TOTAL), MIN_ROWS);
-        // A zero width or fanout is treated as one, not a division by zero.
-        assert!(graph_rerank_rows_per_cluster(0, 10, 0) > 0);
-    }
-
-    /// A caller's `rerank_mult` beats the configured one, a non-zero
-    /// configured one beats the width rule, and zero means the width rule.
-    #[test]
-    fn graph_rerank_mult_prefers_caller_then_config_then_rule() {
-        /// Multiple the caller asks for.
-        const CALLER_MULT: usize = 7;
-        /// Multiple set in config.
-        const CONFIGURED_MULT: usize = 3;
-        /// Vector width the rule is asked about.
-        const DIM: usize = 96;
-        /// Neighbours asked for.
-        const K: usize = 10;
-        /// Fine clusters scanned.
-        const FANOUT: usize = 100;
-
-        let rule_mult = graph_rerank_rows_per_cluster(DIM, K, FANOUT).div_ceil(K);
-        assert_ne!(rule_mult, CALLER_MULT);
-        assert_ne!(rule_mult, CONFIGURED_MULT);
-
-        let mult = |caller, configured| graph_rerank_mult(caller, configured, DIM, K, FANOUT);
-        assert_eq!(mult(Some(CALLER_MULT), CONFIGURED_MULT), CALLER_MULT);
-        assert_eq!(mult(Some(CALLER_MULT), 0), CALLER_MULT);
-        assert_eq!(mult(None, CONFIGURED_MULT), CONFIGURED_MULT);
-        assert_eq!(mult(None, 0), rule_mult);
-        // `k = 0` does not divide by zero.
-        assert!(graph_rerank_mult(None, 0, DIM, 0, FANOUT) > 0);
     }
 
     /// `ivf_router = auto` picks `centroid_graph` only for a concentrated
