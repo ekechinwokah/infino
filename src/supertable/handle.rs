@@ -24,7 +24,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -49,7 +49,7 @@ use super::{
         list::{CellRoutingParams, PartitionStrategy, decode as decode_list},
         part::ContentHash,
     },
-    options::SupertableOptions,
+    options::{KeepBetweenQueries, SupertableOptions},
     schema::LegacyNames,
 };
 #[cfg(test)]
@@ -88,7 +88,7 @@ use crate::{
         wal::{
             WalStore, gc,
             lease::DEFAULT_LEASE_DURATION,
-            recovery::{RecoveryError, RecoveryReport, scan_and_recover},
+            recovery::{RecoveryError, RecoveryReport, scan_and_recover, settle_scope_fenced_off},
             unfinished::UnfinishedWals,
         },
         writer::{AppendQueue, WriterSlot, builder_options_of},
@@ -153,6 +153,164 @@ impl Supertable {
     /// a handle holds.
     pub(crate) fn manifest_snapshot(&self) -> Arc<ManifestSnapshot> {
         self.inner.manifest.load_full()
+    }
+}
+
+impl Supertable {
+    /// What this table keeps between queries (see [`KeepBetweenQueries`]).
+    pub(crate) fn keep_between_queries(&self) -> KeepBetweenQueries {
+        self.inner.options.keep_between_queries
+    }
+
+    /// End a query on a table that keeps only metadata between queries
+    /// ([`KeepBetweenQueries::Metadata`]): drop everything the query read from
+    /// the table's data, or worked out from it, that would otherwise serve the
+    /// next. A no-op on a table that keeps everything. Called once a
+    /// top-level query (a statement, a search, a count) has returned, for
+    /// every table the connection holds; within a query nothing is dropped,
+    /// so what it reads is read once and shared.
+    ///
+    /// Every cache a query fills and how it fares here is listed in
+    /// `CROSS_QUERY_CACHES` (`supertable/keep.rs`), which a test holds to the
+    /// fields of the structs that keep caches.
+    /// What stays: the manifest and its parts and statistics, the term
+    /// index's root, head levels and slice block indexes, and each kept
+    /// reader's footer, page index, dictionary index and directories. A query
+    /// running beside the one that ended may lose what it shared with it and
+    /// read it again; its answer does not change.
+    pub(crate) fn forget_query_data(&self) {
+        if self.keep_between_queries() != KeepBetweenQueries::Metadata {
+            return;
+        }
+        let inner = &self.inner;
+        inner.options.store.forget_query_data();
+        inner.global_idf_cache.clear();
+        inner.decoded_scalar_cache.clear();
+        inner.deleted_stats.clear();
+        *inner
+            .sql_session_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *inner
+            .sql_logical_plan_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        // A query building a placement holds the lock; what it builds is
+        // dropped after the query that follows.
+        if let Ok(mut placements) = inner.options.gapped_id_placement_cache.try_lock() {
+            placements.entries.clear();
+        }
+        inner.tier_policy.reset();
+        inner.open_cost_ns.store(0, Ordering::Relaxed);
+        inner.tier_entry_cost_ns.store(0, Ordering::Relaxed);
+        if let Some(loader) = inner.manifest.load().part_loader() {
+            loader.forget_query_data();
+        }
+        if let Some(index) = &inner.vector_index_table {
+            index.forget_query_data();
+        }
+        let companions: Vec<Arc<Supertable>> = inner
+            .companions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(|slot| match slot {
+                CompanionSlot::Open { table, .. } => Some(Arc::clone(table)),
+                _ => None,
+            })
+            .collect();
+        for companion in companions {
+            companion.forget_query_data();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Supertable {
+    /// What each cache [`Self::forget_query_data`] drops holds now, by
+    /// `owner::field` as `CROSS_QUERY_CACHES` names it: bytes, entries, or a nonzero mark for one that holds
+    /// anything. The kept readers' own caches count together under
+    /// `InMemoryReaderCache::kept_lazy`.
+    pub(crate) fn query_data_held(&self) -> Vec<(&'static str, usize)> {
+        let inner = &self.inner;
+        let (tiers, whole, runs) = inner
+            .manifest
+            .load()
+            .part_loader()
+            .map_or((0, 0, 0), |loader| loader.query_data_held());
+        let held = |cache: bool| usize::from(cache);
+        vec![
+            (
+                "SupertableInner::open_cost_ns",
+                inner.open_cost_ns.load(Ordering::Relaxed) as usize,
+            ),
+            (
+                "SupertableInner::tier_entry_cost_ns",
+                inner.tier_entry_cost_ns.load(Ordering::Relaxed) as usize,
+            ),
+            (
+                "SupertableInner::tier_policy",
+                held(inner.tier_policy.measured_any()),
+            ),
+            (
+                "SupertableInner::sql_session_cache",
+                held(
+                    inner
+                        .sql_session_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some(),
+                ),
+            ),
+            (
+                "SupertableInner::sql_logical_plan_cache",
+                held(
+                    inner
+                        .sql_logical_plan_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some(),
+                ),
+            ),
+            (
+                "SupertableInner::decoded_scalar_cache",
+                inner.decoded_scalar_cache.bytes(),
+            ),
+            (
+                "SupertableInner::deleted_stats",
+                inner.deleted_stats.bytes(),
+            ),
+            (
+                "SupertableInner::global_idf_cache",
+                inner.global_idf_cache.len(),
+            ),
+            (
+                "SupertableOptions::gapped_id_placement_cache",
+                inner
+                    .options
+                    .gapped_id_placement_cache
+                    .try_lock()
+                    .map_or(1, |placements| placements.entries.len()),
+            ),
+            (
+                "InMemoryReaderCache::kept_lazy",
+                inner.options.store.query_data_bytes(),
+            ),
+            (
+                "InMemoryReaderCache::kept_ranges",
+                inner.options.store.kept_ranges_bytes(),
+            ),
+            ("TermIndex::runs", runs),
+            ("TierChunks::resident", tiers),
+            ("TierChunks::slices", whole),
+        ]
+    }
+
+    /// How many readers the table keeps, and what they hold together
+    /// ([`SuperfileReader::held_bytes`](crate::superfile::SuperfileReader)):
+    /// the metadata a table keeping only metadata keeps.
+    pub(crate) fn kept_reader_bytes(&self) -> (usize, usize) {
+        self.inner.options.store.kept_readers()
     }
 }
 
@@ -1094,9 +1252,10 @@ impl Supertable {
         &self,
         op_stats: Option<Arc<OpStatsCollector>>,
     ) -> SupertableReader {
+        let manifest = self.inner.manifest.load_full();
         SupertableReader {
-            manifest: self.inner.manifest.load_full(),
-            tombstone_cache: self.inner.tombstone_cache.clone(),
+            tombstone_cache: pinned_cache(self.inner.tombstone_cache.as_ref(), &manifest),
+            manifest,
             inner: Arc::clone(&self.inner),
             op_stats,
         }
@@ -1453,6 +1612,39 @@ impl Supertable {
         }
         self.recover_unfinished().await;
         Ok(())
+    }
+
+    /// Finish the updates and deletes of the writers a takeover of fence
+    /// scope `scope` just replaced, best-effort. Their plans are fenced off
+    /// from here on, so they are settled without waiting for their leases to
+    /// expire: an update whose new rows were already published has its old
+    /// rows retired, and a plan that published nothing is dropped. Without
+    /// this a writer killed between an update's two steps leaves the old rows
+    /// beside the new ones until a later open of the table, since an open
+    /// right after the crash finds the dead writer's lease still live. Only
+    /// those plans are touched (see `recovery::settle_scope_fenced_off`).
+    /// Reads the statistics first when this handle opened without them, as
+    /// finishing an update needs them; that read runs the sweep an open
+    /// deferred, which settles them too.
+    pub(crate) fn finish_replaced_writers_mutations(&self, scope: &str) {
+        if self.inner.options.storage.is_none() {
+            return;
+        }
+        if !self.statistics_loaded() {
+            if let Err(e) = self.load_statistics() {
+                warn!(error = %e, "reading statistics to finish replaced writers' updates failed (best-effort)");
+            }
+            return;
+        }
+        let settled = self.block_on_query(settle_scope_fenced_off(
+            self,
+            scope,
+            self.inner.handle_id,
+            DEFAULT_LEASE_DURATION,
+        ));
+        if let Err(e) = settled {
+            warn!(error = %e, "settling replaced writers' updates failed (best-effort)");
+        }
     }
 
     /// Finish the updates a crashed writer left, best-effort: a failure leaves them to the next
@@ -2390,6 +2582,7 @@ fn hidden_table_options(
         .with_reader_pool(Arc::clone(&user_opts.reader_pool))
         .with_writer_pool(Arc::clone(&user_opts.writer_pool))
         .with_read_consistency(user_opts.read_consistency)
+        .with_keep_between_queries(user_opts.keep_between_queries)
         .with_superfiles_in_flight(user_opts.superfiles_in_flight);
     opts.connection_memory_budget = Arc::clone(&user_opts.connection_memory_budget);
     if let Some(cache) = user_opts.disk_cache.as_ref() {
@@ -2846,6 +3039,15 @@ fn build_tombstone_cache(
     )))
 }
 
+/// `cache` for a reader of `manifest`: its deletes are read as of that
+/// manifest (see [`SidecarCache::pinned_to`]).
+pub(crate) fn pinned_cache(
+    cache: Option<&Arc<SidecarCache>>,
+    manifest: &Arc<ManifestSnapshot>,
+) -> Option<Arc<SidecarCache>> {
+    cache.map(|c| Arc::new(c.pinned_to(Arc::clone(manifest))))
+}
+
 /// The tombstone-seq view of `manifest`, in the shape the sidecar
 /// cache validates against. An in-process-only manifest (no
 /// persisted list) has no sidecars, so its view is empty.
@@ -2955,6 +3157,7 @@ impl WeakReader {
     /// This handle over `manifest`, another snapshot of the same table.
     pub(crate) fn over(&self, manifest: Arc<ManifestSnapshot>) -> Self {
         Self {
+            tombstone_cache: pinned_cache(self.tombstone_cache.as_ref(), &manifest),
             manifest,
             ..self.clone()
         }
@@ -7463,6 +7666,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -7470,6 +7674,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let no_removals = Vec::new();
         // The hidden table's own scoped provider — its pointer file, not the
@@ -7669,6 +7874,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -7676,6 +7882,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -7752,6 +7959,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -7759,6 +7967,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let zero_manifest = hidden
             .block_on_query(persist_commit_async(
@@ -7960,6 +8169,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -7967,6 +8177,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -8147,6 +8358,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -8154,6 +8366,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let hidden_storage = hidden
             .inner()

@@ -19,13 +19,13 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
-    future::Future,
+    future::{Future, pending},
     ops::Range,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arrow::compute::{
@@ -50,7 +50,7 @@ use datafusion::{
     execution::{TaskContext, context::ExecutionProps},
     logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType},
     physical_expr::{PhysicalExpr, create_physical_expr},
-    physical_plan::{ExecutionPlan, collect},
+    physical_plan::{ExecutionPlan, execute_stream},
     scalar::ScalarValue,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
@@ -73,19 +73,24 @@ use parquet::{
 };
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    task::{JoinError, spawn_blocking},
+    time::sleep,
+};
 use tracing::{Instrument, Span, warn};
 
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
-        ConnectionMemoryBudget, over_process_limit, process_limit, process_limit_exceeded,
-        process_over_limit,
+        ConnectionMemoryBudget, StatementMemory, collect_unless_stopped, kept_covers, let_go_since,
+        metered, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
+        release_kept, stopped_lately, tolerance,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
         op_stats::{OpStatsCollector, attached_to_future, timed_section},
-        rss::total_memory_bytes,
+        rss::{purge_allocator, total_memory_bytes},
     },
     superfile::{
         ReadError, SuperfileReader,
@@ -368,9 +373,10 @@ pub(crate) async fn collect_plan_metered(
     task_ctx: Arc<TaskContext>,
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> DfResult<Vec<RecordBatch>> {
-    let metered: Arc<dyn ExecutionPlan> =
+    let metered_plan: Arc<dyn ExecutionPlan> =
         Arc::new(MeteredExec::new(Arc::clone(plan), op_stats.clone()));
-    let batches = collect(metered, task_ctx).await?;
+    let stream = execute_stream(metered_plan, metered(task_ctx))?;
+    let batches = collect_unless_stopped(stream).await?;
     // Harvesting the unwrapped plan and the wrapped one reach the same
     // leaves — the walk dedupes by node identity and sums childless nodes
     // only, and the meter delegates `execute` to this same tree.
@@ -378,16 +384,44 @@ pub(crate) async fn collect_plan_metered(
     Ok(batches)
 }
 
+/// When [`make_room`] lets what is kept go, it goes on until the process is this fraction of its
+/// limit below it, so the statement has memory to run in.
+const ROOM_DIVISOR: u64 = 10;
+
+/// How long after [`make_room`] failed the next try waits or is skipped, unless a stopped
+/// statement let memory go since, so many refused statements don't purge once each.
+const FUTILE_ROOM_BACKOFF: Duration = Duration::from_millis(100);
+
+/// How long a statement that finds the process over its limit waits for room before it is refused:
+/// a stopped statement holds its memory until the work it had already started finishes. An update
+/// or delete holds its table's writer while its own scan waits.
+const ROOM_WAIT: Duration = Duration::from_secs(1);
+
+/// While memory is given back for a running statement, the process may grow by [`tolerance`] over
+/// this before the statement is refused. Counted from where the process is, not from the limit: a
+/// statement just stopped can leave it well past the limit without anything growing.
+const GROWTH_DIVISOR: u64 = 4;
+
+/// When [`make_room`] last started and ended, if it left the process over its limit. Held while it
+/// runs.
+static LAST_FUTILE_ROOM: Mutex<Option<(Instant, Instant)>> = Mutex::const_new(None);
+
 /// Run one SQL statement, planning through its last batch, raced against the process memory limit
 /// (see `memory::resident`). Planning holds the metadata of every file a scan keeps, which on a
 /// table of tens of thousands of files passes the limit before execution starts; execution streams
 /// batches the connection budget never sees. A refusal is `ResourcesExhausted`, a panic comes back
 /// as `ExecutionJoin`.
-///  - no limit: `statement` runs right here, nothing raced.
-///  - over the limit before it starts: refused, `statement` never runs.
-///  - otherwise it runs on a task of its own, as work over cached data can finish in one poll and a
-///    check in the same task would only run after it. The task keeps this call's span and
-///    `collector`.
+///  - over the limit before it starts: memory nothing uses is given back ([`make_room`]), and the
+///    statement waits a moment for more ([`ROOM_WAIT`]). Refused, and never run, if the process is
+///    still over.
+///  - over the limit while it runs: refused, unless giving back what a statement stopped lately
+///    freed, or what is kept between queries, brings the process back under. Left running while a
+///    larger statement accounts for the excess ([`StatementMemory::is_outweighed`]), as that one
+///    is being stopped, until the process is past the limit by [`tolerance`]. Refused as well if
+///    the process grows on while memory is given back ([`GROWTH_DIVISOR`]).
+///  - it runs on a task of its own, limit or not, as work over cached data can finish in one poll:
+///    a check in the same task would only run after it, and so would the caller's cancel. The task
+///    keeps this call's span and `collector`.
 ///  - limit wins: the task is dropped, which aborts it (file opens while planning, DataFusion's
 ///    partition tasks and the search fan-out while executing). Work already inside a poll finishes
 ///    that poll first.
@@ -396,18 +430,124 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static>(
     collector: Option<Arc<OpStatsCollector>>,
     statement: impl Future<Output = T> + Send + 'static,
 ) -> DfResult<T> {
-    let Some(limit) = process_limit() else {
-        return Ok(statement.await);
-    };
-    if let Some(anon) = process_over_limit(limit) {
+    let limit = process_limit();
+    if let Some(limit) = limit
+        && process_over_limit(limit).is_some()
+        && let Some(anon) = still_over_after_waiting(limit).await
+    {
         return Err(over_process_limit(anon, limit));
     }
-    let running = SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
-    tokio::select! {
-        biased;
-        anon = process_limit_exceeded(limit) => Err(over_process_limit(anon, limit)),
-        joined = running => joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join))),
+    let running = NoteIfStopped(StatementMemory::start());
+    let statement = attached_to_future(collector, statement.in_current_span());
+    let mut task = SpawnedTask::spawn(Arc::clone(&running.0).scope(statement));
+    loop {
+        tokio::select! {
+            biased;
+            (anon, limit) = passing(limit) => {
+                let excess = anon - limit;
+                let tolerance = tolerance(limit);
+                if running.0.is_outweighed(excess) {
+                    if excess < tolerance {
+                        continue;
+                    }
+                    return Err(over_process_limit(anon, limit));
+                }
+                // It may be what is growing, so it is stopped at once unless there is likely
+                // memory to give back: a stopped statement's, or kept memory that covers the
+                // excess. It grows on while that is given back, so it is still watched.
+                if !stopped_lately() && !kept_covers(excess) {
+                    return Err(over_process_limit(anon, limit));
+                }
+                let over = tokio::select! {
+                    biased;
+                    anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
+                    over = still_over_after_making_room(limit) => over,
+                    joined = &mut task => return finished(&running.0, joined),
+                };
+                // A larger statement may have grown meanwhile, and be the one to stop.
+                if let Some(anon) = over
+                    && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                {
+                    return Err(over_process_limit(anon, limit));
+                }
+            }
+            joined = &mut task => return finished(&running.0, joined),
+        }
     }
+}
+
+/// The result of a statement whose task ended.
+fn finished<T>(statement: &StatementMemory, joined: Result<T, JoinError>) -> DfResult<T> {
+    statement.finish();
+    joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))
+}
+
+/// Resolves with the process's memory and `limit` once it is over it; never without a limit.
+async fn passing(limit: Option<u64>) -> (u64, u64) {
+    match limit {
+        Some(limit) => (process_limit_exceeded(limit).await, limit),
+        None => pending().await,
+    }
+}
+
+/// Notes the statement as stopped if it drops before the statement finished: refused, or cancelled
+/// by its caller.
+struct NoteIfStopped(Arc<StatementMemory>);
+
+impl Drop for NoteIfStopped {
+    fn drop(&mut self) {
+        self.0.stop_unless_finished();
+    }
+}
+
+/// [`still_over_after_making_room`], tried again for up to [`ROOM_WAIT`]. Only for a statement not
+/// yet started, which holds no memory while it waits.
+async fn still_over_after_waiting(limit: u64) -> Option<u64> {
+    let give_up = Instant::now() + ROOM_WAIT;
+    loop {
+        let over = still_over_after_making_room(limit).await?;
+        if Instant::now() >= give_up {
+            return Some(over);
+        }
+        sleep(FUTILE_ROOM_BACKOFF).await;
+    }
+}
+
+/// [`make_room`] off the runtime's workers, as returning gigabytes to the OS takes a while, and
+/// for one statement at a time. Returns the process's memory if it is still over `limit`.
+async fn still_over_after_making_room(limit: u64) -> Option<u64> {
+    let mut last_futile = LAST_FUTILE_ROOM.lock().await;
+    // Another statement may have made the room while this one waited for the lock.
+    let over = process_over_limit(limit)?;
+    if last_futile.is_some_and(|(started, ended)| {
+        ended.elapsed() < FUTILE_ROOM_BACKOFF && !let_go_since(started)
+    }) {
+        return Some(over);
+    }
+    // The lock goes with the work, which runs on if this statement is dropped: two at once would
+    // each let go of what is kept for the same excess.
+    spawn_blocking(move || {
+        let started = Instant::now();
+        let over = make_room(limit);
+        *last_futile = over.map(|_| (started, Instant::now()));
+        over
+    })
+    .await
+    .unwrap_or(Some(over))
+}
+
+/// Bring the process back under `limit` by giving back memory no statement uses: first what is
+/// freed but still held by the allocator, as a stopped statement leaves behind, then what is kept
+/// between queries, least recently used first, if it can cover the rest. Returns the process's
+/// memory if it is still over.
+fn make_room(limit: u64) -> Option<u64> {
+    purge_allocator();
+    let anon = process_over_limit(limit)?;
+    if !release_kept(anon - limit, limit / ROOM_DIVISOR) {
+        return Some(anon);
+    }
+    purge_allocator();
+    process_over_limit(limit)
 }
 
 /// Fold DataFusion's row instrumentation into the per-query stats after a
@@ -468,7 +608,7 @@ pub(crate) async fn resolve_hits_named(
     // Stored shape: an index-only FTS column has no Parquet data to
     // project, so its name is rejected up front like any unknown column.
     let scalar_schema = reader.manifest().stored_schema();
-    let output_schema = output_schema_with_score(&scalar_schema);
+    let output_schema = reader.manifest().scored_schema();
     // `None` is the engine-native result: `_id` + `score` only.
     // `_id` decodes from its own dedicated id pages (cheap by
     // design) and `score` is synthesized from the hits, so the
@@ -554,7 +694,7 @@ impl SupertableReader {
     /// is the same one [`resolve_hits_named`] checks at output materialization,
     /// so the two share one source of truth and the error message is identical.
     pub(crate) fn check_projection(&self, projection: Option<&[&str]>) -> Result<(), QueryError> {
-        let output_schema = output_schema_with_score(&self.manifest().stored_schema());
+        let output_schema = self.manifest().scored_schema();
         validate_projection(
             projection,
             self.options().id_column.as_str(),

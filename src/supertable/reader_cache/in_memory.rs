@@ -39,7 +39,12 @@ use super::{
     kept_lazy::{KEPT_LAZY_MAX_BYTES, KeptLazyReaders},
 };
 use crate::{
-    memory::ConnectionMemoryBudget, superfile::SuperfileReader, supertable::manifest::SuperfileUri,
+    memory::{ConnectionMemoryBudget, Reclaim, register_kept},
+    superfile::{
+        SuperfileReader,
+        fts::reader::kept_ranges::{KEPT_RANGES_MAX_BYTES, KeptRanges, KeptRangesHandle},
+    },
+    supertable::manifest::SuperfileUri,
 };
 
 /// Per-URI entry. Holds the raw bytes alongside the parsed reader
@@ -77,14 +82,24 @@ pub struct InMemoryReaderCache {
     /// into it, and charged to the connection's memory budget once the
     /// table attached it (see [`KeptLazyReaders`]).
     kept_lazy: Arc<KeptLazyReaders>,
+    /// The postings and positions the kept readers fetched, by file and byte range: a kept reader
+    /// otherwise fetched each term's postings again for every query that asked for it. Bounded
+    /// apart from the readers, so keeping a range never drops a reader, and charged to the same
+    /// budget (see [`KeptRanges`]).
+    kept_ranges: Arc<KeptRanges>,
 }
 
 impl InMemoryReaderCache {
     /// Empty store.
     pub fn new() -> Self {
+        let kept_lazy = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept_ranges = Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES));
+        register_kept(&kept_lazy);
+        register_kept(&kept_ranges);
         Self {
             inner: RwLock::new(HashMap::new()),
-            kept_lazy: Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES)),
+            kept_lazy,
+            kept_ranges,
         }
     }
 
@@ -167,23 +182,60 @@ impl SuperfileReaderCache for InMemoryReaderCache {
             .expect("InMemoryReaderCache rwlock poisoned")
             .remove(uri);
         self.kept_lazy.remove(uri);
+        self.kept_ranges.forget(uri);
     }
 
     fn lazy(&self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
         self.kept_lazy.get(uri)
     }
 
-    fn keep_lazy(&self, uri: SuperfileUri, reader: Arc<SuperfileReader>) -> Arc<SuperfileReader> {
-        self.kept_lazy.keep(uri, reader)
+    fn keep_lazy(
+        &self,
+        uri: SuperfileUri,
+        reader: Arc<SuperfileReader>,
+        keep_ranges: bool,
+    ) -> Arc<SuperfileReader> {
+        let kept = self.kept_lazy.keep(uri, reader);
+        if keep_ranges {
+            kept.keep_ranges_in(KeptRangesHandle::new(Arc::clone(&self.kept_ranges), uri));
+        }
+        kept
     }
 
     fn attach_memory_budget(&self, budget: &Arc<ConnectionMemoryBudget>) {
         self.kept_lazy.attach(budget);
+        self.kept_ranges.attach(budget);
+    }
+
+    fn forget_query_data(&self) {
+        self.kept_lazy.keep_only_metadata();
+        self.kept_ranges.reclaim();
+    }
+
+    #[cfg(test)]
+    fn query_data_bytes(&self) -> usize {
+        self.kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| reader.query_data_bytes())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn kept_ranges_bytes(&self) -> usize {
+        self.kept_ranges.bytes()
+    }
+
+    #[cfg(test)]
+    fn kept_readers(&self) -> (usize, usize) {
+        let readers = self.kept_lazy.readers();
+        let bytes = readers.iter().map(|reader| reader.held_bytes()).sum();
+        (readers.len(), bytes)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     fn kept_lazy_bytes(&self) -> usize {
-        self.kept_lazy.bytes()
+        self.kept_lazy.bytes() + self.kept_ranges.bytes()
     }
 }
 
@@ -468,6 +520,42 @@ mod tests {
         Arc::new(SuperfileReader::open(minimal_superfile_bytes()).expect("open"))
     }
 
+    /// Bytes the kept-ranges tests keep for a file.
+    const KEPT_RANGE_TEST_BYTES: usize = 100;
+
+    /// Removing a file forgets the ranges its reader kept, and the table's ranges are charged to
+    /// the budget it attaches.
+    #[test]
+    fn a_removed_file_forgets_its_ranges_and_kept_ranges_charge_the_budget() {
+        let store = InMemoryReaderCache::new();
+        let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
+        store.attach_memory_budget(&budget);
+        let (kept_file, other_file) = (fresh_uri(), fresh_uri());
+        store.keep_lazy(kept_file, reader(), true);
+        let readers_only = store.kept_lazy_bytes();
+        let used_before = budget.used();
+        let range = 0..KEPT_RANGE_TEST_BYTES;
+        let bytes = vec![1u8; KEPT_RANGE_TEST_BYTES];
+        for file in [kept_file, other_file] {
+            KeptRangesHandle::new(Arc::clone(&store.kept_ranges), file).insert(&range, &bytes);
+        }
+        let with_ranges = store.kept_lazy_bytes();
+        assert!(with_ranges > readers_only, "the ranges are counted");
+        assert_eq!(
+            budget.used() - used_before,
+            with_ranges - readers_only,
+            "and charged to the attached budget"
+        );
+        store.remove(&kept_file);
+        let other = KeptRangesHandle::new(Arc::clone(&store.kept_ranges), other_file);
+        let removed = KeptRangesHandle::new(Arc::clone(&store.kept_ranges), kept_file);
+        assert!(
+            removed.get(&range).is_none(),
+            "the removed file's range is forgotten"
+        );
+        assert!(other.get(&range).is_some(), "another file's range stays");
+    }
+
     /// Kept readers are weighed by what they hold and bounded by bytes:
     /// past the bound the least recently used goes, and a hit makes a
     /// reader the newest. The first reader kept for a superfile wins.
@@ -546,9 +634,11 @@ mod tests {
     fn load_a_scan_footer(reader: &SuperfileReader) -> usize {
         let before = reader.held_bytes();
         reader
-            .scan_footer(reader.parquet_metadata(), |footer| {
-                Ok::<_, ()>(Arc::new((*footer).clone()))
-            })
+            .scan_footer(
+                reader.parquet_metadata(),
+                |footer| Ok::<_, ()>(Arc::new((*footer).clone())),
+                || true,
+            )
             .expect("derived");
         let added = reader.held_bytes() - before;
         assert!(added > 0, "a scan footer of its own adds to what it holds");
