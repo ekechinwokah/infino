@@ -23,7 +23,7 @@ use std::{
     mem,
     num::NonZeroUsize,
     ops::Range,
-    ptr,
+    ptr, slice,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
@@ -40,6 +40,7 @@ use tracing::debug;
 use super::{
     cursor::{BlockTableCache, CursorUse, TermCursor, TermMeta},
     filter::ExcludeFilter,
+    kept_ranges::KeptRangesHandle,
     metadata::{
         ColumnLengthStats, ColumnMeta, ColumnNorms, FewNorms, FtsColumnConfig, LENGTH_ARRAY,
         OpenOptions, StoredNorms, build_lut,
@@ -722,9 +723,13 @@ pub struct FtsReader {
     /// Where the term dictionary's key area starts, so its index reads without its blocks; the
     /// dictionary's end on a blob without a side dictionary.
     pub(super) dict_keys_at: usize,
-    /// The term dictionary's index, footer and CRC and the side dictionary, read once by the
-    /// first word pattern that needs them. Shared by every view cloned from this reader.
-    pub(super) word_index: Arc<OnceCell<Bytes>>,
+    /// The term dictionary's index: its key area, block table and footer, read once by the
+    /// first word pattern that needs it, with the side dictionary. Shared by every view cloned
+    /// from this reader.
+    pub(super) dict_index: Arc<OnceCell<Bytes>>,
+    /// The side dictionary's body, read once with the dictionary's index by the first word
+    /// pattern that needs it. Shared by every view cloned from this reader.
+    pub(super) side_dict: Arc<OnceCell<Bytes>>,
     /// One gate per column around reading its length array into its norms: concurrent scored
     /// queries (or one query's cursors) on a cold column wait on the read in flight, not issue
     /// their own. Held across the read's `await`, never across a thread: a waiter parks a task.
@@ -771,6 +776,11 @@ pub struct FtsReader {
     /// The heap budget a kept doc-id map or its kept pages are reserved against: the process one,
     /// or a test's own.
     pub(super) heap_budget: &'static HeapBudget,
+    /// Where this reader keeps the postings, positions and dictionary it fetches between queries: its table's
+    /// kept ranges, once the table keeps the reader itself (see [`Self::keep_ranges_in`]); unset
+    /// for a reader over local or cached bytes, which reads them again for nothing. Shared by
+    /// every view cloned from this reader.
+    pub(super) kept_ranges: Arc<OnceLock<KeptRangesHandle>>,
     /// Page reads of the map from the source, shared with this reader's views.
     #[cfg(test)]
     doc_map_reads: Arc<AtomicUsize>,
@@ -929,7 +939,50 @@ impl FtsReader {
             _ => self.kept_pages.held_bytes(),
         };
         doc_map
-            + self.word_index.get().map_or(0, Bytes::len)
+            + self.dict_index.get().map_or(0, Bytes::len)
+            + self.side_dict.get().map_or(0, Bytes::len)
+            + self.block_tables.held_bytes()
+            + self
+                .columns
+                .iter()
+                .map(ColumnMeta::held_bytes)
+                .sum::<usize>()
+    }
+
+    /// A reader of the same blob holding only what describes it: the header and directories
+    /// read at open, the columns' metadata and the term dictionary's index. What reads loaded
+    /// from the blob's data is left behind: the doc-id map (unless the blob is in row order, which
+    /// needs none) and its kept pages, each column's norms, long terms' block tables and the side
+    /// dictionary. It keeps its ranges where this reader does, in its table's kept ranges, which
+    /// a table keeping only metadata empties after each query. See
+    /// [`SuperfileReader::without_query_data`](crate::superfile::SuperfileReader).
+    pub(crate) fn without_query_data(&self) -> Self {
+        let mut fresh = self.clone();
+        let loads = LoadWatch::default();
+        fresh.block_tables = Arc::new(BlockTableCache::new(loads.clone()));
+        fresh.loads = loads;
+        fresh.side_dict = Arc::default();
+        fresh.norms_reads = self.columns.iter().map(|_| NormsGate::default()).collect();
+        for column in &mut fresh.columns {
+            column.base_norms = Arc::default();
+            column.view_norms = Arc::default();
+        }
+        if self.doc_map_region.is_some() {
+            fresh.doc_map = Arc::new(OnceCell::new());
+        }
+        fresh.kept_pages = Arc::default();
+        fresh
+    }
+
+    /// What [`Self::without_query_data`] leaves behind, in bytes, for a test that it was left.
+    #[cfg(test)]
+    pub(crate) fn query_data_bytes(&self) -> usize {
+        let doc_map = match (self.doc_map.get(), &self.doc_map_region) {
+            (Some(DocMap::Permuted(map)), Some(_)) => map.len().max(1),
+            _ => self.kept_pages.held_bytes(),
+        };
+        doc_map
+            + self.side_dict.get().map_or(0, Bytes::len)
             + self.block_tables.held_bytes()
             + self
                 .columns
@@ -1541,7 +1594,8 @@ impl FtsReader {
             dict_range,
             side_dict_range,
             dict_keys_at,
-            word_index: Arc::default(),
+            dict_index: Arc::default(),
+            side_dict: Arc::default(),
             norms_reads: columns.iter().map(|_| NormsGate::default()).collect(),
             postings_range,
             positions_range,
@@ -1554,6 +1608,7 @@ impl FtsReader {
             verify_crc: opts.verify_crc,
             loads,
             heap_budget: default_heap_budget(),
+            kept_ranges: Arc::default(),
             #[cfg(test)]
             doc_map_reads: Arc::default(),
         })
@@ -2262,13 +2317,10 @@ impl FtsReader {
     /// source it `await`s the object-store range on the caller's
     /// runtime (no sync bridge).
     pub(crate) async fn dict_bytes_async(&self) -> Result<Bytes, FtsError> {
-        self.source
-            .range_async(self.dict_range.clone())
-            .await
-            .map_err(|e| FtsError::RangeFetch {
-                what: "fts/dict",
-                source: e,
-            })
+        self.fetch_kept(slice::from_ref(&self.dict_range), "fts/dict", false)
+            .await?
+            .pop()
+            .ok_or_else(|| FtsError::Read(ReadError::Malformed("fts/dict read".into())))
     }
 
     /// Fetch the complete byte range of each requested term — metadata
@@ -2313,6 +2365,12 @@ impl FtsReader {
             .await
     }
 
+    /// Keep the postings and positions this reader fetches in `kept` from now on, and serve them
+    /// from there. The first call wins: a reader belongs to one table.
+    pub(crate) fn keep_ranges_in(&self, kept: KeptRangesHandle) {
+        let _ = self.kept_ranges.set(kept);
+    }
+
     /// Fetch `ranges` of the blob in input order, nearby ones sharing a
     /// request under the same gap and overfetch limits as a term's
     /// postings: a probe's covering blocks and position groups are many
@@ -2322,23 +2380,65 @@ impl FtsReader {
         ranges: &[Range<usize>],
         what: &'static str,
     ) -> Result<Vec<Bytes>, FtsError> {
-        let plan = RangeCoalescePlan::new(
-            ranges,
-            TERM_RANGE_COALESCE_MAX_GAP,
-            TERM_RANGE_COALESCE_MAX_OVERFETCH,
-        );
-        debug!(
-            what,
-            ranges = ranges.len(),
-            requests = plan.fetch_ranges().len(),
-            "coalesced fetch"
-        );
-        let fetched = self
-            .source
-            .get_ranges_parallel_async(plan.fetch_ranges())
-            .await
-            .map_err(|e| FtsError::RangeFetch { what, source: e })?;
-        Ok(plan.restore(&fetched))
+        self.fetch_kept(ranges, what, true).await
+    }
+
+    /// Fetch `ranges` of the blob in input order, serving each from the table's kept ranges when
+    /// it is kept there and keeping each one fetched. With `coalesce`, nearby ranges still to
+    /// fetch share a request (see [`Self::fetch_coalesced`]); without, each is its own.
+    pub(super) async fn fetch_kept(
+        &self,
+        ranges: &[Range<usize>],
+        what: &'static str,
+        coalesce: bool,
+    ) -> Result<Vec<Bytes>, FtsError> {
+        let kept = self.kept_ranges.get();
+        // A range the source already holds (an open batch the manifest carried) is served from
+        // it and not kept again: keeping it would save no request and charge its bytes twice.
+        let mut out: Vec<Option<Bytes>> = ranges
+            .iter()
+            .map(|range| {
+                kept.and_then(|kept| kept.get(range))
+                    .or_else(|| self.source.try_get_range_sync(range.clone()))
+            })
+            .collect();
+        let missing: Vec<usize> = (0..ranges.len()).filter(|&at| out[at].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(out.into_iter().flatten().collect());
+        }
+        let wanted: Vec<Range<usize>> = missing.iter().map(|&at| ranges[at].clone()).collect();
+        let fetched = if coalesce {
+            let plan = RangeCoalescePlan::new(
+                &wanted,
+                TERM_RANGE_COALESCE_MAX_GAP,
+                TERM_RANGE_COALESCE_MAX_OVERFETCH,
+            );
+            debug!(
+                what,
+                ranges = wanted.len(),
+                kept = ranges.len() - wanted.len(),
+                requests = plan.fetch_ranges().len(),
+                "coalesced fetch"
+            );
+            let fetched = self
+                .source
+                .get_ranges_parallel_async(plan.fetch_ranges())
+                .await
+                .map_err(|e| FtsError::RangeFetch { what, source: e })?;
+            plan.restore(&fetched)
+        } else {
+            self.source
+                .get_ranges_parallel_async(&wanted)
+                .await
+                .map_err(|e| FtsError::RangeFetch { what, source: e })?
+        };
+        for (&at, bytes) in missing.iter().zip(fetched) {
+            if let Some(kept) = kept {
+                kept.insert(&ranges[at], &bytes);
+            }
+            out[at] = Some(bytes);
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// Fetch each requested term's position-run bytes from the
@@ -2366,13 +2466,7 @@ impl FtsReader {
             }
             ranges.push(base + off..base + off + len);
         }
-        self.source
-            .get_ranges_parallel_async(&ranges)
-            .await
-            .map_err(|e| FtsError::RangeFetch {
-                what: "fts/positions term",
-                source: e,
-            })
+        self.fetch_kept(&ranges, "fts/positions term", false).await
     }
 
     /// Build one [`AnyCursor`] per requested atom, preserving input

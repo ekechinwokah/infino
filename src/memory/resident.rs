@@ -7,18 +7,23 @@
 //! streams between its operators are never reserved. This reads what a
 //! container or cgroup memory limit kills on instead — the process's anonymous
 //! resident memory — and ends a running statement once it passes the
-//! process's limit.
+//! process's limit, unless letting go of what is kept between queries
+//! (`kept`), or of what a statement stopped lately left behind, brings it back
+//! under, or another statement is what fills it (`statement`).
 //!
 //! The limit is resolved once per process: `memory.process_limit_bytes` from
 //! config when it is set (`0` sets none), otherwise [`CGROUP_LIMIT_PERCENT`]
-//! of the process's cgroup memory limit — the lowest `memory.high` or
+//! of the process's cgroup memory limit, less where that leaves too little
+//! room ([`LEAST_ROOM`]) — the lowest `memory.high` or
 //! `memory.max` from its cgroup v2 directory up to the root
 //! (`runtime_metrics::rss::cgroup_memory_limit_bytes`). With neither, there
 //! is no limit.
 //!
 //! One sampler thread serves the whole process. While at least one statement is
-//! watching it reads `RssAnon` every [`SAMPLE_EVERY`] and publishes the reading
-//! on a `watch` channel; with none watching it parks. A plain thread, not a
+//! watching it reads `RssAnon`, more often the closer the process is to its
+//! limit ([`sample_after`]), and publishes the reading
+//! on a `watch` channel; with none watching it parks, and another thread gives a
+//! stopped statement's memory back to the OS ([`statement_stopped`]). A plain thread, not a
 //! runtime timer: a statement's CPU-bound partitions can hold every runtime
 //! worker for a whole batch, and a timer needs a free worker to fire.
 
@@ -38,21 +43,65 @@ use tracing::{info, warn};
 
 use crate::{
     config,
-    runtime_metrics::rss::{cgroup_memory_limit_bytes, status_anon_rss_bytes},
+    runtime_metrics::rss::{cgroup_memory_limit_bytes, purge_allocator, status_anon_rss_bytes},
 };
 
-/// How often the sampler reads the process's anonymous memory while a
-/// statement is watching. Growth that lasts longer than this is seen; a
-/// shorter spike may not be.
+/// The longest the sampler goes between two reads of the process's anonymous
+/// memory while a statement is watching.
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+
+/// The shortest: at the limit, or over it. A read takes about 20 µs.
+const SAMPLE_AT_LIMIT: Duration = Duration::from_millis(2);
+
+/// Bytes a second the process is taken to grow by at most, to read it again before it can pass its
+/// limit unseen. A join feeding a sort was measured at 28 GiB a second on 8 cores.
+const FASTEST_GROWTH: f64 = (64u64 << 30) as f64;
+
+/// How long after a statement is stopped its memory is looked for: work it had already started
+/// frees its memory only when it finishes.
+const STOPPED_LATELY: Duration = Duration::from_secs(10);
+
+/// In that time, how often freed memory is given back to the OS while no statement is
+/// watching.
+const IDLE_PURGE_EVERY: Duration = Duration::from_secs(1);
+
+/// It does so only past this share of the limit, so a process with room to spare keeps its pages
+/// for the next statement.
+const IDLE_PURGE_PERCENT: u64 = 50;
+
+/// When a statement was last stopped, or the last of a stopped one's work finished.
+static LAST_STOP: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// When the last of a stopped statement's work finished, and let its memory go.
+static LAST_LET_GO: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How far past its limit the process may get, as a fraction of the limit, while what should
+/// bring it back under is under way ([`tolerance`]).
+const TOLERANCE_DIVISOR: u64 = 12;
+
+/// The most of the room between the limit and the cgroup's that may be, in percent.
+const TOLERANCE_ROOM_PERCENT: u64 = 75;
+
+/// The cgroup's memory limit, read on first use.
+static CGROUP_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
 
 /// The sampler thread's name, as a stack dump shows it.
 const SAMPLER_THREAD_NAME: &str = "infino-rss-sampler";
+
+/// The same for the thread that gives a stopped statement's memory back.
+const IDLE_PURGER_THREAD_NAME: &str = "infino-idle-purge";
 
 /// The share of the cgroup memory limit the process limit is set at: the rest
 /// is left for the page cache and for what is already in flight when a
 /// statement is refused.
 const CGROUP_LIMIT_PERCENT: u64 = 90;
+
+/// The least that is left. What a refused statement still takes before it stops is the batches its
+/// tasks are building, whatever the limit: up to 314 MiB was measured on 8 cores.
+const LEAST_ROOM: u64 = 512 << 20;
+
+/// The least room is never more than this fraction of the cgroup's limit.
+const LEAST_ROOM_DIVISOR: u64 = 4;
 
 /// Divisor turning a percent into a fraction.
 const PERCENT: u64 = 100;
@@ -109,14 +158,15 @@ fn configured_or_cgroup_limit() -> Option<u64> {
 }
 
 /// The SQL limit for a cgroup limit of `bytes`: [`CGROUP_LIMIT_PERCENT`] of
-/// it, exact across the whole range, and never 0, which would read as no
+/// it, or less where that leaves under [`LEAST_ROOM`]. Exact across the whole range, and never 0, which would read as no
 /// limit. The whole hundreds and the remainder are scaled apart: scaling all
 /// of `bytes` first would overflow near `u64::MAX`, and dividing first would
 /// round a limit under 100 bytes away.
 fn share_of_cgroup_limit(bytes: u64) -> u64 {
     let share =
         bytes / PERCENT * CGROUP_LIMIT_PERCENT + bytes % PERCENT * CGROUP_LIMIT_PERCENT / PERCENT;
-    share.max(1)
+    let room = LEAST_ROOM.min(bytes / LEAST_ROOM_DIVISOR);
+    share.min(bytes - room).max(1)
 }
 
 /// The shared sampler: the channel its readings go out on, and its thread, to
@@ -166,6 +216,7 @@ fn start_sampler() -> Option<Sampler> {
     let spawned = thread::Builder::new()
         .name(SAMPLER_THREAD_NAME.to_string())
         .spawn(move || {
+            let mut woken = Instant::now();
             loop {
                 // Nobody watching: sleep until a statement subscribes and
                 // unparks this thread. An unpark that lands before the park
@@ -174,10 +225,17 @@ fn start_sampler() -> Option<Sampler> {
                     thread::park();
                     continue;
                 }
-                if let Some(anon) = status_anon_rss_bytes() {
-                    publish.send_replace(anon);
+                let (anon, limit) = (status_anon_rss_bytes(), process_limit());
+                if let Some(anon) = anon {
+                    // Every watching statement wakes for a reading, so one under the limit is
+                    // only passed on as often as the slowest samples.
+                    let over = limit.is_none_or(|limit| anon > limit);
+                    if over || woken.elapsed() >= SAMPLE_EVERY {
+                        publish.send_replace(anon);
+                        woken = Instant::now();
+                    }
                 }
-                thread::sleep(SAMPLE_EVERY);
+                thread::sleep(sample_after(anon, limit));
             }
         });
     match spawned {
@@ -196,6 +254,45 @@ fn start_sampler() -> Option<Sampler> {
     }
 }
 
+/// The thread that gives a stopped statement's memory back while no statement is watching. Not the
+/// sampler: returning gigabytes takes a while, and a statement that started meanwhile would grow
+/// with nobody reading the process. `None` if it could not start; the next statement to find the
+/// process over its limit still gives the memory back.
+static IDLE_PURGER: OnceLock<Option<Thread>> = OnceLock::new();
+
+fn start_idle_purger() -> Option<Thread> {
+    thread::Builder::new()
+        .name(IDLE_PURGER_THREAD_NAME.to_string())
+        .spawn(|| {
+            loop {
+                if !stopped_lately() {
+                    thread::park();
+                    continue;
+                }
+                thread::park_timeout(IDLE_PURGE_EVERY);
+                let watched = SAMPLER
+                    .get()
+                    .is_some_and(|sampler| sampler.readings.receiver_count() > 0);
+                let line = process_limit().map(|limit| limit / PERCENT * IDLE_PURGE_PERCENT);
+                if !watched && line.and_then(process_over_limit).is_some() {
+                    purge_allocator();
+                }
+            }
+        })
+        .ok()
+        .map(|handle| handle.thread().clone())
+}
+
+/// How long after reading `anon` the sampler reads again: the time the process needs to grow to
+/// `limit` at [`FASTEST_GROWTH`].
+fn sample_after(anon: Option<u64>, limit: Option<u64>) -> Duration {
+    let (Some(anon), Some(limit)) = (anon, limit) else {
+        return SAMPLE_EVERY;
+    };
+    let room = limit.saturating_sub(anon) as f64;
+    Duration::from_secs_f64(room / FASTEST_GROWTH).clamp(SAMPLE_AT_LIMIT, SAMPLE_EVERY)
+}
+
 /// The last reading [`recent_anon_rss_bytes`] took, and when.
 static RECENT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
 
@@ -203,25 +300,32 @@ static RECENT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
 /// [`SAMPLE_EVERY`] old: for callers that ask far more often than memory moves, as a full-text
 /// query does once per file it opens. Reads even while no statement watches the sampler.
 pub(crate) fn recent_anon_rss_bytes() -> Option<u64> {
-    reading_within(&RECENT, Instant::now(), status_anon_rss_bytes)
+    reading_within(&RECENT, Instant::now(), status_anon_rss_bytes).1
+}
+
+/// [`recent_anon_rss_bytes`] with when it was read: a later time is a new reading, which shows
+/// what was allocated before it.
+pub(crate) fn recent_anon_rss_reading() -> Option<(Instant, u64)> {
+    let (taken, bytes) = reading_within(&RECENT, Instant::now(), status_anon_rss_bytes);
+    bytes.map(|bytes| (taken, bytes))
 }
 
 /// The reading in `last` while it is younger than [`SAMPLE_EVERY`] at `now`, else a new one from
-/// `read`, kept in `last`.
+/// `read`, kept in `last`; with when it was taken.
 fn reading_within(
     last: &Mutex<Option<(Instant, Option<u64>)>>,
     now: Instant,
     read: impl FnOnce() -> Option<u64>,
-) -> Option<u64> {
+) -> (Instant, Option<u64>) {
     let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((taken, bytes)) = *last
         && now.saturating_duration_since(taken) < SAMPLE_EVERY
     {
-        return bytes;
+        return (taken, bytes);
     }
     let bytes = read();
     *last = Some((now, bytes));
-    bytes
+    (now, bytes)
 }
 
 /// The process's anonymous resident bytes, if they are over `limit` now: one
@@ -249,6 +353,54 @@ pub(crate) async fn process_limit_exceeded(limit: u64) -> u64 {
         }
     }
     pending().await
+}
+
+/// The bytes the process may be past `limit` by before a running statement is refused whatever
+/// else would help: none where the limit leaves no room before the cgroup's.
+pub(crate) fn tolerance(limit: u64) -> u64 {
+    tolerance_under(limit, *CGROUP_LIMIT.get_or_init(cgroup_memory_limit_bytes))
+}
+
+fn tolerance_under(limit: u64, cgroup: Option<u64>) -> u64 {
+    let share = limit / TOLERANCE_DIVISOR;
+    cgroup.map_or(share, |cgroup| {
+        share.min(cgroup.saturating_sub(limit) / PERCENT * TOLERANCE_ROOM_PERCENT)
+    })
+}
+
+/// Note that a statement was refused or cancelled while it ran, and wake the thread that gives its
+/// memory back: the allocator keeps what it frees, and nothing else returns it while the process
+/// is idle.
+pub(crate) fn statement_stopped() {
+    *LAST_STOP.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    if process_limit().is_some()
+        && let Some(purger) = IDLE_PURGER.get_or_init(start_idle_purger)
+    {
+        purger.unpark();
+    }
+}
+
+/// Whether a statement was stopped in the last [`STOPPED_LATELY`], so memory it freed may still
+/// count against the process.
+pub(crate) fn stopped_lately() -> bool {
+    LAST_STOP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at.elapsed() < STOPPED_LATELY)
+}
+
+/// Note that the last of a stopped statement's work has finished, so its memory can be given back.
+pub(crate) fn stopped_memory_let_go() {
+    *LAST_LET_GO.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    statement_stopped();
+}
+
+/// Whether a stopped statement's memory was let go after `then`.
+pub(crate) fn let_go_since(then: Instant) -> bool {
+    LAST_LET_GO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at > then)
 }
 
 /// The refusal a statement ends with when the process passes its limit. It
@@ -284,8 +436,9 @@ mod tests {
     const START_TAKES: Duration = Duration::from_millis(50);
     /// The worker unit's throttle (`memory.high`).
     const WORKER_HIGH: u64 = 7_516_192_768;
-    /// A limit that is not a whole number of hundreds, so the remainder counts.
-    const NOT_WHOLE_HUNDREDS: u64 = 199;
+    /// Cgroup limits the least room decides for: a small one, and the most it does.
+    const SMALL_CGROUP: u64 = 1 << 30;
+    const ROOM_DECIDES_UP_TO: u64 = 5 << 30;
     /// Anonymous memory the first and a later reading report.
     const FIRST_ANON: u64 = 1 << 30;
     const LATER_ANON: u64 = 2 << 30;
@@ -301,11 +454,50 @@ mod tests {
 
     #[test]
     fn the_sql_limit_is_ninety_percent_of_the_cgroups_and_never_rounds_to_none() {
-        for bytes in [WORKER_HIGH, NOT_WHOLE_HUNDREDS, u64::MAX - 1, u64::MAX] {
+        for bytes in [ROOM_DECIDES_UP_TO, WORKER_HIGH, u64::MAX - 1, u64::MAX] {
             assert_eq!(share_of_cgroup_limit(bytes), wide_share(bytes), "{bytes}");
         }
         // Below 100 bytes the exact share is 0, which would read as no limit.
         assert_eq!(share_of_cgroup_limit(1), 1);
+    }
+
+    #[test]
+    fn a_small_cgroup_keeps_room_for_what_is_in_flight() {
+        // What a refused statement still takes does not shrink with the cgroup.
+        let two_gib = 2 * SMALL_CGROUP;
+        assert_eq!(share_of_cgroup_limit(two_gib), two_gib - LEAST_ROOM);
+        // Never more than a quarter of it, so a small one still runs SQL.
+        assert_eq!(share_of_cgroup_limit(SMALL_CGROUP), SMALL_CGROUP / 4 * 3);
+    }
+
+    #[test]
+    fn the_tolerance_stays_within_the_room_before_the_cgroup_limit() {
+        let default_limit = share_of_cgroup_limit(WORKER_HIGH);
+        let room = WORKER_HIGH - default_limit;
+        let default = tolerance_under(default_limit, Some(WORKER_HIGH));
+        assert!(default > room / 2 && default < room, "{default} of {room}");
+        // A limit set close to the cgroup's gets a share of what is left, one past it nothing.
+        let close = tolerance_under(WORKER_HIGH - PERCENT, Some(WORKER_HIGH));
+        assert_eq!(close, TOLERANCE_ROOM_PERCENT);
+        assert_eq!(tolerance_under(WORKER_HIGH + 1, Some(WORKER_HIGH)), 0);
+        assert_eq!(
+            tolerance_under(WORKER_HIGH, None),
+            WORKER_HIGH / TOLERANCE_DIVISOR
+        );
+    }
+
+    #[test]
+    fn the_closer_to_the_limit_the_sooner_the_next_sample() {
+        // What the process can grow by between two of the slowest samples.
+        let far = (FASTEST_GROWTH * SAMPLE_EVERY.as_secs_f64()) as u64;
+        let limit = 4 * far;
+        let after = |anon| sample_after(Some(anon), Some(limit));
+        assert_eq!(after(0), SAMPLE_EVERY);
+        assert_eq!(after(limit - far / 2), SAMPLE_EVERY / 2);
+        assert_eq!(after(limit), SAMPLE_AT_LIMIT);
+        assert_eq!(after(limit + 1), SAMPLE_AT_LIMIT);
+        assert_eq!(sample_after(None, Some(limit)), SAMPLE_EVERY);
+        assert_eq!(sample_after(Some(limit), None), SAMPLE_EVERY);
     }
 
     #[test]
@@ -403,7 +595,7 @@ mod tests {
         ];
         for (i, (now, reading, want, read_count)) in asks.into_iter().enumerate() {
             assert_eq!(
-                reading_within(&last, now, || read(reading)),
+                reading_within(&last, now, || read(reading)).1,
                 want,
                 "ask {i}"
             );

@@ -315,6 +315,11 @@ fn connect(
             opts = opts.with_connection_memory_budget_bytes(bytes);
             has_options = true;
         }
+        // Measurement build only: keep only metadata between queries.
+        if std::env::var("INFINO_MEASURE_KEEP_METADATA").as_deref() == Ok("1") {
+            opts = opts.with_keep_between_queries(infino::KeepBetweenQueries::Metadata);
+            has_options = true;
+        }
         if let Some(mode) = cold_fetch_mode {
             opts = opts.with_cold_fetch_mode(cold_fetch_from_str(&mode)?);
             has_options = true;
