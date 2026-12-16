@@ -27,6 +27,7 @@ use crate::{
     },
     supertable::{
         ManifestLoadError,
+        idempotency::{TokenRefused, TokenReused},
         manifest::{encoding::BoundRowsError, part, summaries, term_index::TermIndexError},
         schema::error::SchemaError,
     },
@@ -188,6 +189,14 @@ pub enum BuildError {
     #[error("{0}")]
     IdempotencyTokenReused(String),
 
+    /// The table holds a later epoch for the fence scope of this write's
+    /// token: another writer took the scope over (see
+    /// `IdempotencyToken::Fence`). Nothing is published, and every later
+    /// write under that epoch is refused the same way. Routes to
+    /// `InfinoError::Fenced`.
+    #[error("fenced: {0}")]
+    Fenced(String),
+
     /// The table was dropped and purged while this handle was open, so the
     /// commit had no pointer to fence against. Carried as its own variant
     /// rather than folded into [`Self::Store`] so the public mapping can
@@ -253,8 +262,15 @@ impl BuildError {
             BuildError::TableGone => BuildError::TableGone,
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
+            BuildError::Fenced(message) => BuildError::Fenced(message.clone()),
             other => BuildError::Store(other.to_string()),
         }
+    }
+
+    /// True when the commit was refused because another writer took this
+    /// writer's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        matches!(self, BuildError::Fenced(_))
     }
 
     /// The over-budget message if this is a budget refusal, else `None`.
@@ -337,9 +353,18 @@ impl From<ReadError> for BuildError {
     }
 }
 
-impl From<crate::supertable::idempotency::TokenReused> for BuildError {
-    fn from(e: crate::supertable::idempotency::TokenReused) -> Self {
+impl From<TokenReused> for BuildError {
+    fn from(e: TokenReused) -> Self {
         BuildError::IdempotencyTokenReused(e.to_string())
+    }
+}
+
+impl From<TokenRefused> for BuildError {
+    fn from(e: TokenRefused) -> Self {
+        match e {
+            TokenRefused::Reused(reused) => BuildError::from(reused),
+            TokenRefused::Fenced(fenced) => BuildError::Fenced(fenced.to_string()),
+        }
     }
 }
 
@@ -359,8 +384,11 @@ impl From<CommitError> for BuildError {
             // The commit's own refusals, which say what to do; a stringified
             // `Build` would read as a backend fault.
             CommitError::Build(
-                inner @ (BuildError::IdempotencyTokenReused(_) | BuildError::Unsupported(_)),
+                inner @ (BuildError::IdempotencyTokenReused(_)
+                | BuildError::Unsupported(_)
+                | BuildError::Fenced(_)),
             ) => inner,
+            CommitError::Fenced(message) => BuildError::Fenced(message),
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -425,6 +453,20 @@ pub enum CommitError {
     #[error("the table's schema moved from {expected} to {current} under this commit")]
     SchemaMoved { expected: u32, current: u32 },
 
+    /// The table holds a later epoch for the fence scope of the commit's
+    /// token: another writer took the scope over. Not retryable.
+    #[error("fenced: {0}")]
+    Fenced(String),
+
+    /// The commit carries an update's replacement rows, and the table
+    /// already records the update's token from another commit: another
+    /// attempt of the update, which published its own rows, or a later
+    /// number of the token's scope, by which its writer gave the update up.
+    /// Nothing is published; the update's WAL is dropped unless its rows
+    /// are found in the table after all.
+    #[error("superseded: {0}")]
+    Superseded(String),
+
     /// The commit trained the table's vector cell grid, and the table has
     /// one now: another writer's first batch published first. The commit's
     /// rows are placed in cells of its own grid, so it is rebuilt against
@@ -434,6 +476,22 @@ pub enum CommitError {
 }
 
 impl CommitError {
+    /// True when the commit was refused because another writer took this
+    /// writer's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            CommitError::Fenced(_) => true,
+            CommitError::Build(b) => b.is_fenced(),
+            _ => false,
+        }
+    }
+
+    /// True when the commit carried an update's replacement rows that
+    /// another attempt of the update already published.
+    pub(crate) fn is_superseded(&self) -> bool {
+        matches!(self, CommitError::Superseded(_))
+    }
+
     /// True when the commit failed because a concurrent writer won the
     /// pointer / part CAS, so reissuing against fresh state can succeed.
     ///
@@ -761,6 +819,8 @@ impl From<CompactionError> for OptimizeError {
                 OptimizeError::Seal(format!("seal retries exhausted for {superfile_id}"))
             }
             CompactionError::Seal(s) => OptimizeError::Seal(s),
+            e @ CompactionError::UnpublishedUpdate { .. } => OptimizeError::Seal(e.to_string()),
+            CompactionError::WalRead(s) => OptimizeError::Seal(s),
             CompactionError::Build(s) | CompactionError::ScratchFull(s) => OptimizeError::Build(s),
             CompactionError::Unsupported(s) => OptimizeError::Unsupported(s),
             CompactionError::Commit(s) | CompactionError::BatchDropped(s) => {
@@ -815,6 +875,24 @@ pub(crate) enum CompactionError {
     /// which is a storage error and means something is actually wrong.
     #[error("seal retries exhausted for {superfile_id}")]
     SealRetriesExhausted { superfile_id: uuid::Uuid },
+
+    /// An update has landed, or may be landing, the bits that retire rows
+    /// of this input, and has not yet published their replacements.
+    ///
+    /// A merge applies every bit in its inputs' sidecars, so merging this
+    /// input now would drop rows readers still need, for good if the update
+    /// never publishes. Not a failure: the job leaves the input for a later
+    /// pass, by which time the update has published.
+    #[error("superfile {superfile_id} holds rows update {wal_id} has not yet replaced")]
+    UnpublishedUpdate {
+        superfile_id: uuid::Uuid,
+        wal_id: String,
+    },
+
+    /// Reading the open mutation WALs failed, so the job cannot tell
+    /// whether an unpublished update holds rows in one of its inputs.
+    #[error("reading open mutation WALs failed: {0}")]
+    WalRead(String),
 
     /// A WAL-store I/O error occurred while sealing a sidecar.
     #[error("seal failed: {0}")]
