@@ -184,7 +184,7 @@ pub use catalog::hosted;
 /// open / drop / list tables.
 pub use catalog::{
     ColdFetchMode, ConnectOptions, Connection, FtsField, IndexSpec, KeepBetweenQueries,
-    QueryCancel, connect, connect_with,
+    QueryCancel, StorageAccess, StorageCheckError, connect, connect_with,
 };
 pub use config::{
     CompactionSettings, CompactionSteps, GcSettings, OptimizeOptions, OptimizeSteps,

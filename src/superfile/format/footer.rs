@@ -1336,8 +1336,7 @@ impl PassBodyEncoder {
                 .iter()
                 .map(|field| {
                     let name = field.name();
-                    (!candidates.contains(name.as_str()))
-                        .then(|| plan.plain_columns.contains(name))
+                    (!candidates.contains(name.as_str())).then(|| plan.plain_columns.contains(name))
                 })
                 .collect(),
             plan,
