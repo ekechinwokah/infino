@@ -513,13 +513,52 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
     ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        self.token_match_counted_in_blob_ids(column, tokens, mode, None, prefetched, dict)
+            .await
+    }
+
+    /// The rows holding at least [`WordCount`]'s count of `tokens`, each
+    /// token standing for its words in the count; otherwise as
+    /// [`Self::token_match_prefetched`] in [`BoolMode::Or`].
+    pub(crate) async fn token_match_at_least_prefetched(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        count: &WordCount,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<RowId>, MatchWork), FtsError> {
+        let (docs, work) = self
+            .token_match_counted_in_blob_ids(
+                column,
+                tokens,
+                BoolMode::Or,
+                Some(count),
+                prefetched,
+                dict,
+            )
+            .await?;
+        Ok((self.ids_to_rows_async(docs).await?, work))
+    }
+
+    /// [`Self::token_match_prefetched_in_blob_ids`], an `Or` narrowed to
+    /// the documents holding `at_least`'s count of words when it is given.
+    async fn token_match_counted_in_blob_ids(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        mode: BoolMode,
+        at_least: Option<&WordCount>,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
         // An unknown column is an error even with no tokens to look up.
         self.resolve_column_id(column)?;
         if tokens.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
-        let (cursors, mut work) = self
-            .term_cursors_prefetched(column, tokens, prefetched, dict)
+        let (cursors, mut work, gate) = self
+            .term_cursors_prefetched(column, tokens, at_least, prefetched, dict)
             .await?;
         let (docs, walk_ns) = timed_section(|| match mode {
             BoolMode::And => {
@@ -531,7 +570,14 @@ impl FtsReader {
                 }
                 self.collect_and_intersect(cursors)
             }
-            BoolMode::Or => or_blob_ids(cursors),
+            BoolMode::Or => match gate {
+                WordGate::Nothing => Vec::new(),
+                WordGate::AnyWord => or_blob_ids(cursors),
+                WordGate::Count(count) => or_merge_at_least(cursors, &count)
+                    .into_iter()
+                    .map(FtsDocId::new)
+                    .collect(),
+            },
         });
         work.kernel_cpu_ns = walk_ns;
         Ok((docs, work))
@@ -547,8 +593,8 @@ impl FtsReader {
         dict: &QueryDict,
         pool: Option<&ThreadPool>,
     ) -> Result<(RoaringBitmap, MatchWork), FtsError> {
-        let (cursors, mut work) = self
-            .term_cursors_prefetched(column, &[term], prefetched, dict)
+        let (cursors, mut work, _) = self
+            .term_cursors_prefetched(column, &[term], None, prefetched, dict)
             .await?;
         let n_docs = self.n_docs;
         let mass = cursors.iter().map(|cursor| cursor.df).sum();
@@ -570,8 +616,8 @@ impl FtsReader {
         dict: &QueryDict,
         pool: Option<&ThreadPool>,
     ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
-        let (cursors, mut work) = self
-            .term_cursors_prefetched(column, &[term], prefetched, dict)
+        let (cursors, mut work, _) = self
+            .term_cursors_prefetched(column, &[term], None, prefetched, dict)
             .await?;
         let mass = cursors.iter().map(|cursor| cursor.df).sum();
         let (docs, walk_ns) = on_pool_if_heavy(pool, mass, "term ids", move || {
@@ -583,15 +629,17 @@ impl FtsReader {
     }
 
     /// The cursors of `tokens` in `column` that this blob holds, each looked up in `prefetched`
-    /// where it holds the token and in the dictionary, read through `dict`, otherwise; and what
-    /// building them read.
+    /// where it holds the token and in the dictionary, read through `dict`, otherwise; what
+    /// building them read; and which documents an `Or` keeps: those holding `at_least`'s count
+    /// of words when it is given, any word otherwise.
     async fn term_cursors_prefetched(
         &self,
         column: &str,
         tokens: &[&str],
+        at_least: Option<&WordCount>,
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
-    ) -> Result<(Vec<TermCursor>, MatchWork), FtsError> {
+    ) -> Result<(Vec<TermCursor>, MatchWork, WordGate), FtsError> {
         let column_id = self.resolve_column_id(column)?;
         // The dictionary only for tokens the memo lacks, read through `dict`.
         let (dict_bytes, fetched) = match prefetched.is_some_and(|m| m.covers(tokens)) {
@@ -601,7 +649,7 @@ impl FtsReader {
                 (Some(bytes), fetched)
             }
         };
-        let cursors: Vec<TermCursor> = self
+        let slots = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,
@@ -612,10 +660,12 @@ impl FtsReader {
                 dict_bytes.as_ref().map(Bytes::as_ref),
                 false,
             )
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
+            .await?;
+        let gate = match at_least {
+            Some(count) => count.over_held(slots.iter().map(Option::is_some)),
+            None => WordGate::AnyWord,
+        };
+        let cursors: Vec<TermCursor> = slots.into_iter().flatten().collect();
         // The cursors are built, so a dictionary `dict` did not keep is let go before the walk and
         // any doc-id map read after it.
         drop(dict_bytes);
@@ -624,7 +674,7 @@ impl FtsReader {
         // this call made it.
         let mut work = MatchWork::for_cursors(&cursors);
         work.planned_ranges += u64::from(fetched);
-        Ok((cursors, work))
+        Ok((cursors, work, gate))
     }
 
     /// The documents of `column` holding every one of `tokens` whose length is
@@ -650,7 +700,7 @@ impl FtsReader {
                 (Some(bytes), fetched)
             }
         };
-        let cursors: Vec<TermCursor> = self
+        let slots = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,

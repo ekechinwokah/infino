@@ -104,6 +104,13 @@ pub struct Bm25SearchOptions {
     /// every hit's, a read of its own before the caller's on a file whose ids are stored. Set
     /// only inside the crate, by the SQL search.
     pub(crate) ties_only_ids: bool,
+    /// How many of the query's bare words a document must contain to match,
+    /// counting a repeated word once per repeat, as Lucene's
+    /// `minimum_should_match` counts clauses. `0` and `1` are a plain union.
+    /// Needs [`BoolMode::Or`] and a query of bare words only: a must, a
+    /// negation or a phrase is refused when the search runs. A count above
+    /// the query's word count matches nothing.
+    pub min_should_match: u32,
 }
 
 impl Bm25SearchOptions {
@@ -156,6 +163,13 @@ impl Bm25SearchOptions {
     /// ([`Bm25SearchOptions::ties_only_ids`]).
     pub(crate) fn resolving_ids_after(mut self) -> Self {
         self.ties_only_ids = true;
+        self
+    }
+
+    /// Match only documents holding at least `words` of the query's bare
+    /// words. See [`Bm25SearchOptions::min_should_match`].
+    pub fn with_min_should_match(mut self, words: u32) -> Self {
+        self.min_should_match = words;
         self
     }
 }
