@@ -475,6 +475,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("TermIndex", "fetch_budget_bytes", NotACache),
     c("TermIndex", "requests_at_once", NotACache),
     c("TermIndex", "missing", NotACache),
+    c("TermIndex", "lookup_pool", NotACache),
     c(
         "TierChunks",
         "resident",
