@@ -153,6 +153,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "last_pointer_check", NotACache),
     c("SupertableInner", "last_pointer_etag", NotACache),
     c("SupertableInner", "superseded", NotACache),
+    c("SupertableInner", "reclaim_fence", NotACache),
     c(
         "SupertableInner",
         "live_superfiles",
@@ -206,6 +207,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableOptions", "term_head_depth", NotACache),
     c("SupertableOptions", "tier_merge_gate", NotACache),
     c("SupertableOptions", "term_index", NotACache),
+    c("SupertableOptions", "block_scoring_min_rows", NotACache),
     c("SupertableOptions", "superfiles_in_flight", NotACache),
     c("SupertableOptions", "memory_budget_bytes", NotACache),
     c("SupertableOptions", "connection_memory_budget", NotACache),
@@ -338,6 +340,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("ManifestPartLoader", "open_blob_budget", NotACache),
     c("ManifestPartLoader", "term_index", Holds("TermIndex")),
     c("ManifestPartLoader", "tier_chunks", Holds("TierChunks")),
+    // The names of term-index objects reads found gone: what keeps reads working, not data.
+    c("ManifestPartLoader", "term_index_gone", NotACache),
     c("ManifestPartLoader", "legacy", NotACache),
     c("ManifestPartLoader", "statistics", NotACache),
     c("ManifestPartLoader", "keep", NotACache),
@@ -450,6 +454,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Bypassed("comes with the disk cache, which is refused"),
     ),
     c("TermIndex", "tier_chunks", Holds("TierChunks")),
+    // The handle's record of term-index objects reads found gone; see `ManifestPartLoader`.
+    c("TermIndex", "gone", NotACache),
     c(
         "TermIndex",
         "runs",
@@ -466,6 +472,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("TermIndex", "fetch_budget_bytes", NotACache),
     c("TermIndex", "requests_at_once", NotACache),
+    c("TermIndex", "missing", NotACache),
     c(
         "TierChunks",
         "resident",

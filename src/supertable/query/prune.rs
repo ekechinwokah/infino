@@ -36,8 +36,11 @@ use std::{
 };
 
 use datafusion::scalar::ScalarValue;
-use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
-use tokio::sync::{OnceCell, Semaphore};
+use futures::{StreamExt, future::BoxFuture, stream};
+use tokio::{
+    select,
+    sync::{OnceCell, Semaphore},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -46,7 +49,7 @@ use crate::{
     supertable::{
         error::QueryError,
         manifest::{
-            ManifestSnapshot, ScalarStats, ScalarStatsAgg, SuperfileEntry,
+            ManifestSnapshot, ScalarStats, ScalarStatsAgg, StopOnDrop, SuperfileEntry,
             list::Manifest,
             list_prune::{prune_parts_for_fts_prefix, prune_parts_for_fts_terms},
             load_part_groups,
@@ -57,9 +60,9 @@ use crate::{
             unkept_sections,
         },
         query::skip::{
-            ColumnTypeGuard, ScalarOp, ScalarPredicate, fts_bloom_skip, fts_prefix_skip,
-            null_check_may_match, null_check_skip, scalar_skip, scalar_value_may_match,
-            scalar_value_set_skip,
+            ColumnTypeGuard, ScalarOp, ScalarPredicate, ValueMatch, fts_bloom_skip,
+            fts_prefix_skip, null_check_may_match, null_check_skip, scalar_skip,
+            scalar_value_may_match, scalar_value_set_skip, value_match_skip,
         },
         reader_cache::disk::HeapBudget,
         schema::FieldId,
@@ -90,6 +93,10 @@ pub(crate) enum PruneLeaf {
     /// `column IS NULL` (`want_null`) / `IS NOT NULL` → keep via the
     /// per-column null count and all-null check.
     NullCheck { column: String, want_null: bool },
+    /// A `LIKE`, `ILIKE` or `=` a string column's value alone decides, the
+    /// value optionally folded by `lower()` / `upper()` → keep unless the
+    /// superfile's exact value table holds no value that passes.
+    ValueMatch { column: String, matcher: ValueMatch },
     /// `A OR B OR ...` → keep if some branch keeps. Each branch is a
     /// conjunction of leaves, like the whole predicate. Build it with
     /// [`PruneLeaf::any_of`], which never makes an empty branch.
@@ -118,7 +125,8 @@ impl PruneLeaf {
             PruneLeaf::Prefix { .. }
             | PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
-            | PruneLeaf::NullCheck { .. } => false,
+            | PruneLeaf::NullCheck { .. }
+            | PruneLeaf::ValueMatch { .. } => false,
         }
     }
 
@@ -129,7 +137,8 @@ impl PruneLeaf {
             PruneLeaf::AnyOf(branches) => branches.iter().flatten().any(Self::reads_term_index),
             PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
-            | PruneLeaf::NullCheck { .. } => false,
+            | PruneLeaf::NullCheck { .. }
+            | PruneLeaf::ValueMatch { .. } => false,
         }
     }
 
@@ -203,6 +212,9 @@ impl PruneLeaf {
                     *want_null,
                 ))
             }
+            // A part's statistics fold no value table, so only the
+            // per-superfile tier tests the values.
+            PruneLeaf::ValueMatch { .. } => None,
             // The union of what each branch keeps; a branch that keeps
             // every part makes the whole `OR` keep every part.
             PruneLeaf::AnyOf(branches) => {
@@ -504,32 +516,53 @@ async fn streamed_keep_mask_within(
     // it the statement reads one part at a time. Dropping the statement
     // stops it at the next run.
     let alone = Semaphore::new(1);
-    let (routes, alone) = (&routes, &alone);
-    let parts: Vec<(usize, Vec<bool>)> = stream::iter(chunks)
+    // Raised by the first run that fails. The other runs then stop waiting and stop checking,
+    // but each load is waited for, never dropped: a dropped load would go on decoding its
+    // section on a blocking thread, holding those groups after the error is returned and after
+    // its room is given back. Once raised, a load stops at its next section.
+    let failed = StopOnDrop::default();
+    let (routes, alone, failed) = (&routes, &alone, &failed);
+    let runs: Vec<Result<Option<(usize, Vec<bool>)>, QueryError>> = stream::iter(chunks)
         .map(|range| async move {
-            let _alone = match budget.is_some_and(HeapBudget::past_group_line) {
-                true => alone.acquire().await.ok(),
-                false => None,
-            };
             let entries = &superfiles[range.clone()];
-            // Room across the process for the run's groups until its mask is done, so many
-            // cores' runs cannot together carry the process past the group line. Nothing under
-            // the mask loads groups, so a run never waits for room while holding some.
-            let _room = match budget {
-                Some(budget) => Some(budget.read_room(run_group_bytes(entries, columns)).await),
-                None => None,
+            let waits = async {
+                let alone = match budget.is_some_and(HeapBudget::past_group_line) {
+                    true => alone.acquire().await.ok(),
+                    false => None,
+                };
+                // Room across the process for the run's groups until its mask is done, so many
+                // cores' runs cannot together carry the process past the group line. Nothing
+                // under the mask loads groups, so a run never waits for room while holding some.
+                let room = match budget {
+                    Some(budget) => Some(budget.read_room(run_group_bytes(entries, columns)).await),
+                    None => None,
+                };
+                (alone, room)
             };
-            let _held = load_part_groups(entries, columns).await;
-            let mask = keep_mask(manifest, entries, term_index, leaves, routes).await?;
-            Ok::<_, QueryError>((range.start, mask))
+            let (_alone, _room) = select! {
+                biased;
+                () = failed.until_raised() => return Ok(None),
+                held = waits => held,
+            };
+            let _held = load_part_groups(entries, columns, failed).await;
+            select! {
+                biased;
+                () = failed.until_raised() => Ok(None),
+                mask = keep_mask(manifest, entries, term_index, leaves, routes) => mask
+                    .map(|mask| Some((range.start, mask)))
+                    .inspect_err(|_| failed.raise()),
+            }
         })
         .buffer_unordered(tasks.max(1))
-        .try_collect()
-        .await?;
-    // The runs cover every superfile; one a run missed is kept, never lost.
+        .collect()
+        .await;
+    // The runs cover every superfile; one a run missed is kept, never lost. A run skips only
+    // once another failed, whose error is returned.
     let mut mask = vec![true; superfiles.len()];
-    for (start, part) in parts {
-        mask[start..start + part.len()].copy_from_slice(&part);
+    for run in runs {
+        if let Some((start, part)) = run? {
+            mask[start..start + part.len()].copy_from_slice(&part);
+        }
     }
     Ok(mask)
 }
@@ -664,9 +697,9 @@ fn statistics_columns<'a>(leaves: &'a [PruneLeaf], found: &mut dyn FnMut(&'a str
     for leaf in leaves {
         match leaf {
             PruneLeaf::Scalar(predicate) => found(&predicate.column),
-            PruneLeaf::ScalarValueSet { column, .. } | PruneLeaf::NullCheck { column, .. } => {
-                found(column)
-            }
+            PruneLeaf::ScalarValueSet { column, .. }
+            | PruneLeaf::NullCheck { column, .. }
+            | PruneLeaf::ValueMatch { column, .. } => found(column),
             PruneLeaf::AnyOf(branches) => {
                 for branch in branches {
                     statistics_columns(branch, found);
@@ -748,6 +781,15 @@ fn keep_mask<'a>(
                     and_into(
                         &mut mask,
                         &null_check_skip(manifest, superfiles, column_id, *want_null),
+                    );
+                }
+                PruneLeaf::ValueMatch { column, matcher } => {
+                    let Some(column_id) = manifest.field_id(column) else {
+                        continue;
+                    };
+                    and_into(
+                        &mut mask,
+                        &value_match_skip(manifest, superfiles, column_id, matcher),
                     );
                 }
                 // Scalar leaves handled above as one conjunction; an
@@ -836,6 +878,7 @@ mod tests {
     use std::{
         collections::{HashMap, HashSet},
         slice::from_ref,
+        time::Duration,
     };
 
     use arrow_array::{ArrayRef, Float64Array, Int64Array, LargeStringArray, RecordBatch};
@@ -843,6 +886,7 @@ mod tests {
     use bytes::Bytes;
     use datafusion::prelude::{col, lit};
     use tempfile::TempDir;
+    use tokio::{task::spawn_blocking, time::timeout};
     use uuid::Uuid;
 
     use super::{route_lookups, *};
@@ -854,13 +898,14 @@ mod tests {
         supertable::{
             Supertable, SupertableOptions,
             manifest::{
-                FtsSummaryAgg, ManifestSnapshot, ScalarStatsAgg, SuperfileEntry, SuperfileUri,
-                aggregates,
+                FtsSummaryAgg, ManifestSnapshot, ScalarStatsAgg, StopOnDrop, SuperfileEntry,
+                SuperfileUri, aggregates,
                 bloom::BloomBuilder,
                 disk_cache::MetadataDiskCache,
                 list::{FORMAT_VERSION, Manifest, ManifestPartEntry, PartitionStrategy},
                 load_part_groups,
                 part::{ContentHash, PartId},
+                section_gate::Gate,
                 summaries::{
                     SummariesSection,
                     test_support::{
@@ -1744,7 +1789,7 @@ mod tests {
             .await
             .map_err(QueryError::ManifestLoad)?;
         let columns = filter_columns(manifest, leaves);
-        let _held = load_part_groups(&superfiles, &columns).await;
+        let _held = load_part_groups(&superfiles, &columns, &StopOnDrop::default()).await;
         let term_index = manifest.term_index().await?;
         let mask = keep_mask(
             manifest,
@@ -2104,6 +2149,13 @@ mod tests {
     /// The term-index objects a route reads (not its root): failing them fails a route.
     const TERM_INDEX_READS: [&str; 2] = ["term-index/slice-", "term-index/tier-"];
 
+    /// How long a load stopped inside a section's decode goes on holding it: long enough that a
+    /// prune returning before the load does is seen holding its groups.
+    const STOPPED_DECODE: Duration = Duration::from_secs(1);
+
+    /// How long a streamed prune the tests park may take before the test gives up on it.
+    const PRUNE_LIMIT: Duration = Duration::from_secs(60);
+
     /// A table on storage that keeps a term index over `title`, and the fault-injecting storage
     /// under it.
     struct IndexedTable {
@@ -2351,6 +2403,58 @@ mod tests {
         sections.iter().fold((0, 0), |(held, kept), section| {
             (held + section.held_groups(), kept + section.kept_groups())
         })
+    }
+
+    /// A run that fails while another run's load is still reading a section waits for that load
+    /// before the streamed prune returns its error, so the prune holds no group once it returns
+    /// and holds nothing past the room it was given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_run_waits_for_a_load_still_reading_before_the_streamed_prune_returns() {
+        let indexed = indexed_table();
+        let (name, leaves) = routed_predicates()
+            .into_iter()
+            .find(|(name, _)| *name == "term or statistics")
+            .expect("the predicate");
+        let cold = cold_handle(&indexed, cold_budget(Memory::Spare));
+        let manifest = cold.table.manifest_snapshot();
+        let runs = cold_runs(&manifest, &leaves, ONE_SECTION_CHUNKS, name).await;
+        assert!(runs >= MIN_CHUNKS, "{name}: {runs} runs");
+        let superfiles = manifest
+            .get_pruned_superfiles(&leaves)
+            .await
+            .expect("tier A");
+        let unread = unkept_sections(&superfiles, &filter_columns(&manifest, &leaves));
+        let sections = sections_of(&manifest).await;
+        // The first run's load parks once it reads its section and, once stopped, stays as a
+        // load stopped inside a decode does. The other runs park too until it has read, so the
+        // run that fails does so while the first holds its groups.
+        let (first, rest) = unread.split_first().expect("an unread section");
+        let reading = Gate::lingering(from_ref(first), STOPPED_DECODE);
+        let failing = Gate::over(rest);
+        for fragment in TERM_INDEX_READS {
+            indexed.faults.fail(FaultOp::Get, fragment, usize::MAX);
+            indexed.faults.fail(FaultOp::GetRange, fragment, usize::MAX);
+        }
+        let opener = {
+            let (reading, failing) = (Arc::clone(&reading), Arc::clone(&failing));
+            spawn_blocking(move || {
+                reading.wait_for_a_read();
+                failing.open();
+            })
+        };
+        let result = timeout(
+            PRUNE_LIMIT,
+            streamed_survivors(&manifest, &leaves, ONE_SECTION_CHUNKS),
+        )
+        .await;
+        let (held, _) = held_and_kept(&sections);
+        reading.open();
+        indexed.faults.clear();
+        opener.await.expect("the opener");
+        let result = result.expect("the streamed prune ends");
+        assert!(result.is_err(), "{name}: the streamed prune fails");
+        assert_eq!(held, 0, "{name}: nothing held once it returns");
+        assert!(reading.idle(), "{name}: no load is still reading");
     }
 
     /// Over cold sections a budget charges, the streaming prune reads them a run at a time, with
