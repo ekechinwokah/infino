@@ -8,11 +8,12 @@
 //! A part holds its superfiles' identities, sizes, id ranges, partition
 //! tags and offsets, which a handle must have resident. The per-column
 //! statistics are the part's weight at thousands of columns, and a query
-//! reads a handful of columns of them. So they live here, grouped by
-//! Arrow type into a few record batches whose rows are (column,
-//! superfile) pairs, with a directory from column to its rows. A handle
-//! keeps the section's header and decodes a type group the first time a
-//! query asks for a column in it, reading the group's bytes back from the
+//! reads a handful of columns of them. So they live here, one record
+//! batch per column whose rows are (column, superfile) pairs, with a
+//! directory from column to its group: a query decodes the statistics of
+//! the columns it reads and no others, however wide the table. A handle
+//! keeps the section's header and decodes a column's group the first time
+//! a query asks for the column, reading the group's bytes back from the
 //! table's metadata disk cache, where the loader or the commit wrote the
 //! section, or, with no cache, by range from the section's object in
 //! storage, whose groups are read together on first use. Only a section
@@ -54,9 +55,11 @@
 //! `value_counts: List<Struct<value, count: UInt64>>`. Every column but
 //! the first two is nullable: a null bound is an all-null column, a null
 //! count or sketch or table is one the superfile does not carry. A
-//! superfile that lacks a column has no row for it. A column's rows sit
-//! in one run per group, sorted by superfile; a column retyped between
-//! superfiles has a run in each type's group.
+//! superfile that lacks a column has no row for it. A group holds one
+//! column's rows, sorted by superfile; a column retyped between
+//! superfiles has a group for each type. A reader goes through the
+//! directory alone, so it also reads sections that hold several columns
+//! in one group.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -64,7 +67,7 @@ use std::cell::Cell;
 use std::ptr;
 use std::{
     cell::OnceCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     io::Cursor,
     ops::Deref,
@@ -158,8 +161,8 @@ const GROUP_ENTRY_BYTES: usize = 2 * U64_BYTES;
 /// left to the array builders, which panic on the overflow.
 const MAX_GROUP_OFFSET: usize = i32::MAX as usize;
 /// Range reads of one section's groups from storage in flight at once: a
-/// section with many type groups (decimals of many precisions and scales)
-/// fetches them in waves this wide, not all at once.
+/// query asking for many columns' groups fetches them in waves this
+/// wide, not all at once.
 const STORED_GROUP_READS_IN_FLIGHT: usize = 16;
 /// How long a group whose read from storage failed reads as no statistics
 /// before a per-row read tries storage again, so a section whose object is
@@ -241,7 +244,7 @@ struct DirectoryEntry {
     row_count: u32,
 }
 
-/// One type group, decoded. The batch's `column` array is not kept: the
+/// One group, decoded. The batch's `column` array is not kept: the
 /// directory says which rows are a column's, and the array is on the
 /// wire for a reader of the bytes alone.
 struct Group {
@@ -1718,6 +1721,21 @@ impl fmt::Debug for SummariesSection {
     }
 }
 
+/// How the encoder groups a section's statistics.
+#[derive(Clone, Copy)]
+enum Grouping {
+    /// One group per column (per column and type, for a column retyped
+    /// between superfiles). A query decodes the groups of the columns it
+    /// reads, so a filter on one column decodes that column's statistics
+    /// only, however many columns the table has; a group per type would
+    /// decode every column of the type.
+    PerColumn,
+    /// One group per bounds' type, many columns to a group, so a column's run is a small share
+    /// of its group: a layout the reader reads, which the slice-read tests use.
+    #[cfg(test)]
+    ByType,
+}
+
 /// One row of the section as it is given to the encoder: a column's
 /// statistics for one superfile, read from wherever they live. A row
 /// read from an earlier section is carried into the new one array for
@@ -1744,9 +1762,29 @@ impl SummariesSection {
         ids: &[Uuid],
         rows: Vec<SummaryRow<'_>>,
     ) -> Result<Vec<u8>, SummariesError> {
-        // Group by the bounds' type, in a fixed order so equal input gives
-        // equal bytes, which content addressing relies on.
-        let mut by_type: Vec<(DataType, Vec<SummaryRow<'_>>)> = Vec::new();
+        Self::encode_grouped(part_id, ids, rows, Grouping::PerColumn)
+    }
+
+    /// [`Self::encode`] with one group per bounds' type ([`Grouping::ByType`]).
+    #[cfg(test)]
+    pub(crate) fn encode_by_type(
+        part_id: PartId,
+        ids: &[Uuid],
+        rows: Vec<SummaryRow<'_>>,
+    ) -> Result<Vec<u8>, SummariesError> {
+        Self::encode_grouped(part_id, ids, rows, Grouping::ByType)
+    }
+
+    fn encode_grouped(
+        part_id: PartId,
+        ids: &[Uuid],
+        rows: Vec<SummaryRow<'_>>,
+        grouping: Grouping,
+    ) -> Result<Vec<u8>, SummariesError> {
+        // Groups in a fixed order so equal input gives equal bytes, which
+        // content addressing relies on.
+        let mut groups: BTreeMap<(Option<FieldId>, String), (DataType, Vec<SummaryRow<'_>>)> =
+            BTreeMap::new();
         for row in rows {
             let (min, max) = (row.stats.min(), row.stats.max());
             if min.len() != 1 || max.len() != 1 {
@@ -1762,16 +1800,21 @@ impl SummariesSection {
                 continue;
             }
             let data_type = min.data_type().clone();
-            match by_type.iter_mut().find(|(t, _)| *t == data_type) {
-                Some((_, rows)) => rows.push(row),
-                None => by_type.push((data_type, vec![row])),
-            }
+            let column = match grouping {
+                Grouping::PerColumn => Some(row.column),
+                #[cfg(test)]
+                Grouping::ByType => None,
+            };
+            groups
+                .entry((column, data_type.to_string()))
+                .or_insert_with(|| (data_type, Vec::new()))
+                .1
+                .push(row);
         }
-        by_type.sort_by_key(|(data_type, _)| data_type.to_string());
 
         let mut directory: Vec<DirectoryEntry> = Vec::new();
-        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(by_type.len());
-        for (group_index, (data_type, mut rows)) in by_type.into_iter().enumerate() {
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(groups.len());
+        for (group_index, (data_type, mut rows)) in groups.into_values().enumerate() {
             rows.sort_by_key(|row| (row.column, row.superfile));
             let mut start = 0usize;
             while start < rows.len() {
@@ -5589,10 +5632,11 @@ mod tests {
         columns
     }
 
-    /// The wide section's bytes, and the section parsed whole to compare against.
+    /// The wide section's bytes, and the section parsed whole to compare against: a group per
+    /// type, so a run is a small share of its group.
     fn wide_section() -> (Vec<u8>, SummariesSection) {
         let (ids, owned) = wide_superfiles();
-        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let bytes = SummariesSection::encode_by_type(part(), &ids, owned.rows()).expect("encode");
         let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
         (bytes, whole)
     }
@@ -5658,6 +5702,31 @@ mod tests {
         paths
             .find(|path| fs::metadata(path).is_ok_and(|meta| meta.len() == size))
             .expect("file")
+    }
+
+    /// A read of one column of a wide section decodes that column's statistics alone: no other
+    /// column shares its group, so a filter on one string column of a table with thousands does not
+    /// decode every string column's.
+    #[test]
+    fn a_read_of_one_column_decodes_its_statistics_alone() {
+        let (ids, owned) = wide_superfiles();
+        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
+        let section = SummariesSection::parse(Bytes::from(bytes)).expect("parse");
+        let column = FieldId(WIDE_TEXTS + 1);
+        let groups: Vec<usize> = section.groups_of(&[column]).collect();
+        assert_eq!(groups.len(), 1, "one group for the column");
+        for other in wide_columns().into_iter().filter(|&other| other != column) {
+            assert!(
+                section.groups_of(&[other]).all(|group| group != groups[0]),
+                "{other:?} shares the group of {column:?}"
+            );
+        }
+        let held = section.hold_groups_of(&[column]);
+        assert_eq!(section.group_decodes(), 1, "only its group is decoded");
+        assert_same(&section, &whole, &[column]);
+        drop(held);
+        assert_eq!(section.group_decodes(), 1, "its reads decode nothing more");
     }
 
     #[tokio::test]

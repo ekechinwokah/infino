@@ -37,7 +37,7 @@ pub mod rollups;
 pub mod summaries;
 pub(crate) mod term_index;
 use arrow_schema::Schema;
-use term_index::{PermanentLoadFailure, TermIndex, TermIndexError};
+use term_index::{GoneObjects, PermanentLoadFailure, TermIndex, TermIndexError};
 
 use crate::{
     superfile::{
@@ -378,6 +378,24 @@ fn sorted_id_mins<'a>(
         .collect::<Option<_>>()?;
     id_mins.sort_unstable();
     Some(id_mins)
+}
+
+/// The manifest parts [`ManifestSnapshot::listed_of`] reads on a lazily
+/// loaded manifest, which holds only the parts read so far.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PartScope<'a> {
+    /// Every part.
+    Every,
+    /// The parts written after the manifest with this id. A commit stamps
+    /// its superfiles with a birth version past its base's id, and a part's
+    /// list entry records the newest birth version among its superfiles, so
+    /// a superfile published after that manifest is in a part whose newest
+    /// is past it. A part whose entry records no birth versions is read.
+    WrittenAfter(u64),
+    /// The parts whose id range covers one of these sorted row ids. A
+    /// superfile holding one of them is in such a part, as a part's id range
+    /// spans its superfiles'.
+    Covering(&'a [i128]),
 }
 
 /// The parts whose id range holds at least one of `sorted_id_mins`: the
@@ -1271,7 +1289,12 @@ impl ManifestSnapshot {
             options.summary_centroids_from_superfiles,
             options.legacy_names(),
         )
-        .keeping(options.keep_between_queries);
+        .keeping(options.keep_between_queries)
+        .after(
+            current_manifest
+                .as_ref()
+                .and_then(|current| current.loader.as_deref()),
+        );
         // A load keeps the snapshot it loads over as it is, with or without statistics (a statistics
         // read swaps the handle's snapshot in place, `with_statistics`); a first load follows the
         // open. Without them it reads no rollups and no summaries section.
@@ -2271,13 +2294,34 @@ impl ManifestSnapshot {
     }
 
     /// The loaded term index for this snapshot: `None` when the list
-    /// carries no reference or no storage is attached, an error when the
-    /// referenced index cannot be loaded.
+    /// carries no reference or no storage is attached, or when an object
+    /// the index needs is gone from storage; an error when it cannot be
+    /// loaded otherwise.
+    ///
+    /// An index with an object gone is answered around rather than failed
+    /// on. Objects are content-addressed and never rewritten, so every later
+    /// read would fail the same way: every query, and every write that
+    /// queries first, until maintenance rebuilds the index
+    /// (`stamp_term_index`). The index only narrows which superfiles a query
+    /// reads, and a table without one reads them by their statistics, with
+    /// the same results. The loader logs it once per root. A corrupt root or
+    /// one in a layout this engine no longer reads still fails the read: that
+    /// is a fault, or a repair the caller is told to run.
     pub(crate) async fn term_index(&self) -> Result<Option<Arc<TermIndex>>, TermIndexError> {
         let (Some(reference), Some(loader)) = (self.term_index_ref(), self.loader.as_ref()) else {
             return Ok(None);
         };
-        loader.term_index(reference).await.map(Some)
+        match loader.term_index(reference).await {
+            Ok(index) => Ok(Some(index)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The term-index objects reads through this handle found gone; see
+    /// [`GoneObjects`].
+    pub(crate) fn term_index_gone(&self) -> Option<&GoneObjects> {
+        self.loader.as_ref().map(|loader| &loader.term_index_gone)
     }
 
     /// This manifest with the term-index root reference replaced, id
@@ -2931,6 +2975,11 @@ impl ManifestSnapshot {
     /// lists, if any. One pass over the listed superfiles; none when
     /// `entries` is empty.
     ///
+    /// Reads no part. On a lazily loaded manifest it sees the flat view and
+    /// the parts already loaded, not the whole table: a commit that retries
+    /// settles whether an earlier attempt landed through [`Self::listed_of`]
+    /// before it publishes again, and that check reads the parts.
+    ///
     /// Runs on every commit, so the ids go in an Fx set: its hash is several
     /// times cheaper per lookup than the default SipHash, and SipHash's
     /// protection against crafted keys buys nothing for engine-minted ids.
@@ -2939,58 +2988,275 @@ impl ManifestSnapshot {
             return None;
         }
         let ids: FxHashSet<Uuid> = entries.iter().map(|e| e.superfile_id).collect();
-        self.get_all_superfiles()
-            .iter()
-            .map(|e| e.superfile_id)
-            .find(|id| ids.contains(id))
+        let first_in = |listed: &[Arc<SuperfileEntry>]| {
+            listed
+                .iter()
+                .map(|e| e.superfile_id)
+                .find(|id| ids.contains(id))
+        };
+        if let Some(all) = self.complete_flat_superfiles() {
+            return first_in(all);
+        }
+        first_in(self.get_all_superfiles()).or_else(|| {
+            self.get_all_list_entries()
+                .iter()
+                .filter_map(|entry| self.get_cached_part_by_id(&entry.part_id))
+                .find_map(|part| first_in(&part.superfiles))
+        })
     }
 
-    /// Which of `ids` this manifest lists. Reads the resident superfiles when
-    /// they are the whole table, and loads the list's parts otherwise: a
-    /// lazily loaded manifest holds only the parts read so far, and an id in
-    /// a part not yet read is listed all the same. One pass, stopping once
+    /// Which of `ids` this manifest lists.
+    ///
+    /// Resident superfiles that are the whole table are scanned in memory,
+    /// whatever `scope` says. Otherwise the parts `scope` selects are read,
+    /// newest first, as an earlier attempt of a commit lands in the newest,
+    /// without being kept (see [`Self::visit_parts_unkept`]), stopping once
     /// every id is found.
+    /// An id in a part not yet read is listed all the same, so a scope
+    /// narrower than [`PartScope::Every`] must be one no listing of `ids`
+    /// can fall outside.
     pub(crate) async fn listed_of(
         &self,
         mut ids: FxHashSet<Uuid>,
+        scope: PartScope<'_>,
     ) -> Result<FxHashSet<Uuid>, ManifestLoadError> {
         let mut listed = FxHashSet::default();
         if ids.is_empty() {
             return Ok(listed);
         }
-        let all = match self.resident_superfiles() {
-            Some(all) => all,
-            None => Cow::Owned(self.get_all_superfiles_loaded().await?),
-        };
-        for entry in all.iter() {
-            if ids.remove(&entry.superfile_id) {
-                listed.insert(entry.superfile_id);
-                if ids.is_empty() {
-                    break;
+        let mut take = |entries: &[Arc<SuperfileEntry>]| {
+            for entry in entries {
+                if ids.remove(&entry.superfile_id) {
+                    listed.insert(entry.superfile_id);
+                    if ids.is_empty() {
+                        return true;
+                    }
                 }
             }
+            false
+        };
+        if let Some(all) = self.complete_flat_superfiles() {
+            take(all);
+            return Ok(listed);
         }
+        let covering: HashSet<PartId> = match scope {
+            PartScope::Covering(sorted_ids) => {
+                parts_covering(self.get_all_list_entries(), sorted_ids).collect()
+            }
+            PartScope::Every | PartScope::WrittenAfter(_) => HashSet::new(),
+        };
+        let selected = |part: &ManifestPartEntry| match scope {
+            PartScope::Every => true,
+            PartScope::WrittenAfter(after) => part
+                .birth_version_range()
+                .is_none_or(|(_, newest)| newest > after),
+            PartScope::Covering(_) => covering.contains(&part.part_id),
+        };
+        self.visit_parts_unkept(selected, false, |part| take(&part.superfiles))
+            .await?;
         Ok(listed)
     }
 
-    /// The parts that hold any of `ids`, found without loading a part. A
-    /// complete flat view lists every part's superfiles in list order, so
-    /// each run of `n_superfiles` entries is one part. `None` when the flat
-    /// view is incomplete, as on a lazily loaded manifest.
-    fn parts_holding(&self, ids: &HashSet<Uuid>) -> Option<HashSet<PartId>> {
-        let mut rest = self.complete_flat_superfiles()?;
-        let mut holding = HashSet::new();
-        for part in self.get_all_list_entries() {
-            let (in_part, after) = rest.split_at_checked(part.n_superfiles as usize)?;
-            if in_part
-                .iter()
-                .any(|entry| ids.contains(&entry.superfile_id))
-            {
-                holding.insert(part.part_id);
-            }
-            rest = after;
+    /// The content hash of every part this manifest lists. A commit rewrites
+    /// or drops each part whose superfiles it changes and carries the rest
+    /// over as they are, so two manifests list different superfiles only in
+    /// the parts whose hash one of them lacks.
+    pub(crate) fn part_hashes(&self) -> HashSet<ContentHash> {
+        self.get_all_list_entries()
+            .iter()
+            .map(|part| part.content_hash)
+            .collect()
+    }
+
+    /// The superfile ids of the parts whose content hash is not in `known`
+    /// (see [`Self::part_hashes`]): from the flat view when it is complete,
+    /// otherwise read without being kept. Each side of a comparison reads
+    /// only its changed parts, whichever of its parts are resident, so the
+    /// two sides always cover the same parts.
+    async fn superfile_ids_of_parts_outside(
+        &self,
+        known: &HashSet<ContentHash>,
+    ) -> Result<HashSet<Uuid>, ManifestLoadError> {
+        if let Some(by_part) = self.resident_superfiles_by_part() {
+            return Ok(by_part
+                .filter(|(part, _)| !known.contains(&part.content_hash))
+                .flat_map(|(_, in_part)| in_part.iter().map(|entry| entry.superfile_id))
+                .collect());
         }
-        Some(holding)
+        let mut ids = HashSet::new();
+        self.visit_parts_unkept(
+            |part| !known.contains(&part.content_hash),
+            false,
+            |part| {
+                ids.extend(part.superfiles.iter().map(|e| e.superfile_id));
+                false
+            },
+        )
+        .await?;
+        Ok(ids)
+    }
+
+    /// The superfile ids `before` lists and those this manifest lists, each
+    /// read only from the parts whose content hash the other lacks (see
+    /// [`Self::part_hashes`]), as `(before, now)`: an id in the first and not
+    /// the second left the listing.
+    pub(crate) async fn superfiles_changed_since(
+        &self,
+        before: &Self,
+    ) -> Result<(HashSet<Uuid>, HashSet<Uuid>), ManifestLoadError> {
+        let now = self
+            .superfile_ids_of_parts_outside(&before.part_hashes())
+            .await?;
+        let was = before
+            .superfile_ids_of_parts_outside(&self.part_hashes())
+            .await?;
+        Ok((was, now))
+    }
+
+    /// Hands `visit` every superfile the table lists: the resident
+    /// superfiles at once when they are the whole table, as reading them
+    /// costs no I/O (a slow vector state's flat view is the whole table even
+    /// where it does not split by part); otherwise each part's as it is
+    /// read, without being kept or its statistics read (see
+    /// [`Self::visit_parts_unkept`]), so a lazily loaded handle holds no more
+    /// than the parts in flight.
+    pub(crate) async fn visit_listed_superfiles(
+        &self,
+        mut visit: impl FnMut(&[Arc<SuperfileEntry>]),
+    ) -> Result<(), ManifestLoadError> {
+        if let Some(all) = self.resident_superfiles() {
+            visit(&all);
+            return Ok(());
+        }
+        self.visit_parts_unkept(
+            |_| true,
+            false,
+            |part| {
+                visit(&part.superfiles);
+                false
+            },
+        )
+        .await
+    }
+
+    /// The superfiles that can hold a row whose id is one of `sorted_ids`,
+    /// in manifest order: every superfile when the table is resident,
+    /// otherwise those of the parts whose id range covers one of the ids,
+    /// read without being kept (see [`Self::visit_parts_unkept`]).
+    pub(crate) async fn superfiles_covering_ids(
+        &self,
+        sorted_ids: &[i128],
+    ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
+        if let Some(all) = self.resident_superfiles() {
+            return Ok(all);
+        }
+        let covering: HashSet<PartId> =
+            parts_covering(self.get_all_list_entries(), sorted_ids).collect();
+        self.superfiles_of_parts(|part| covering.contains(&part.part_id))
+            .await
+    }
+
+    /// The superfiles of the parts `select` keeps, in manifest order, read
+    /// without being kept (see [`Self::visit_parts_unkept`]).
+    async fn superfiles_of_parts(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+    ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
+        let mut newest_first = Vec::new();
+        self.visit_parts_unkept(select, true, |part| {
+            newest_first.push(part);
+            false
+        })
+        .await?;
+        Ok(Cow::Owned(
+            newest_first
+                .iter()
+                .rev()
+                .flat_map(|part| part.superfiles.iter().cloned())
+                .collect(),
+        ))
+    }
+
+    /// Hands each part `select` keeps to `visit`, newest part first, until
+    /// `visit` returns `true`. A resident part is read from
+    /// its cell; any other is fetched through the loader and dropped once
+    /// visited, so a lazily loaded handle keeps no extra part resident
+    /// however many parts this reads. Fetches up to
+    /// [`MANIFEST_PART_LOAD_CONCURRENCY`] parts at once. Without
+    /// `statistics`, a fetched part's summaries section is not read and its
+    /// superfiles' statistics read as unavailable (see
+    /// [`ManifestPartLoader::load_without_statistics`]).
+    async fn visit_parts_unkept(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+        statistics: bool,
+        mut visit: impl FnMut(Arc<ManifestPart>) -> bool,
+    ) -> Result<(), ManifestLoadError> {
+        // Pick the parts up front so the fetch futures own their inputs and
+        // borrow neither `select` nor the list entries.
+        let selected: Vec<(PartId, Option<Arc<ManifestPart>>)> = self
+            .get_all_list_entries()
+            .iter()
+            .rev()
+            .filter(|entry| select(entry))
+            .map(|entry| (entry.part_id, self.get_cached_part_by_id(&entry.part_id)))
+            .collect();
+        let loader = self.loader.clone();
+        let mut parts = stream::iter(selected)
+            .map(move |(part_id, resident)| {
+                let loader = loader.clone();
+                async move {
+                    match (resident, loader) {
+                        (Some(part), _) => Ok(part),
+                        (None, Some(loader)) if statistics => loader.load(part_id).await,
+                        (None, Some(loader)) => loader.load_without_statistics(part_id).await,
+                        (None, None) => Err(ManifestLoadError::NoLoaderAttached),
+                    }
+                }
+            })
+            .buffered(MANIFEST_PART_LOAD_CONCURRENCY);
+        while let Some(part) = parts.next().await {
+            if visit(part?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The parts that hold any of `ids`, found without loading a part (see
+    /// [`Self::resident_superfiles_by_part`]).
+    fn parts_holding(&self, ids: &HashSet<Uuid>) -> Option<HashSet<PartId>> {
+        Some(
+            self.resident_superfiles_by_part()?
+                .filter(|(_, in_part)| {
+                    in_part
+                        .iter()
+                        .any(|entry| ids.contains(&entry.superfile_id))
+                })
+                .map(|(part, _)| part.part_id)
+                .collect(),
+        )
+    }
+
+    /// Each part this manifest lists with its superfiles, read with no I/O.
+    /// A complete flat view lists every part's superfiles in list order, so
+    /// each run of `n_superfiles` entries is one part. `None` when the flat
+    /// view is incomplete, as on a lazily loaded manifest, or does not hold
+    /// exactly the superfiles the parts count.
+    fn resident_superfiles_by_part(
+        &self,
+    ) -> Option<impl Iterator<Item = (&ManifestPartEntry, &[Arc<SuperfileEntry>])>> {
+        let mut rest = self.complete_flat_superfiles()?;
+        let parts = self.get_all_list_entries();
+        let counted: u64 = parts.iter().map(|part| part.n_superfiles).sum();
+        if counted != rest.len() as u64 {
+            return None;
+        }
+        Some(parts.iter().map(move |part| {
+            let (in_part, after) = rest.split_at(part.n_superfiles as usize);
+            rest = after;
+            (part, in_part)
+        }))
     }
 
     async fn update_inner(
@@ -3540,7 +3806,8 @@ impl ManifestSnapshot {
                     false,
                     opts.legacy_names(),
                 )
-                .keeping(opts.keep_between_queries),
+                .keeping(opts.keep_between_queries)
+                .after(self.loader.as_deref()),
             )
         });
         // Inherit only the cached parts the new list still references —
@@ -3988,6 +4255,10 @@ pub struct ManifestPartLoader {
     /// new root and loads that instead. A root that can never load is kept
     /// as its failure.
     term_index: Arc<Mutex<Option<TermIndexSlot>>>,
+    /// Term-index objects reads found gone, shared with the loaders of the
+    /// manifests this handle loads after this one: a root that still names
+    /// one is read around from its first query (see [`GoneObjects`]).
+    term_index_gone: GoneObjects,
     /// The tier chunks read so far, shared by every root this loader goes
     /// through: a delta commit replaces the root, not the tiers.
     tier_chunks: term_index::TierChunkCache,
@@ -4078,6 +4349,7 @@ impl ManifestPartLoader {
             prefer_routing,
             open_blob_budget: Arc::new(OpenBlobBudget::new(DEFAULT_OPEN_BLOB_BUDGET_BYTES)),
             term_index: Arc::default(),
+            term_index_gone: GoneObjects::default(),
             tier_chunks: term_index::new_tier_chunk_cache(),
             legacy: Arc::new(legacy),
             statistics: true,
@@ -4088,6 +4360,14 @@ impl ManifestPartLoader {
     /// This loader keeping between queries what `keep` says.
     pub(crate) fn keeping(mut self, keep: KeepBetweenQueries) -> Self {
         self.keep = keep;
+        self
+    }
+
+    /// This loader sharing what `before`'s reads found gone of the term index.
+    fn after(mut self, before: Option<&ManifestPartLoader>) -> Self {
+        if let Some(before) = before {
+            self.term_index_gone = before.term_index_gone.clone();
+        }
         self
     }
 
@@ -4126,20 +4406,27 @@ impl ManifestPartLoader {
 
     /// The term index `reference` names, loaded on first use and reused
     /// while the reference is unchanged. A failure every retry would repeat
-    /// is kept too, so a broken root is fetched once.
+    /// is kept too, so a broken root is fetched once; an index a read found
+    /// an object of gone is dropped for that failure.
     pub(crate) async fn term_index(
         &self,
         reference: &RoutingRef,
     ) -> Result<Arc<TermIndex>, TermIndexError> {
         let mut slot = self.term_index.lock().await;
-        match slot.as_ref() {
+        let gone = match slot.as_ref() {
             Some(TermIndexSlot::Loaded(index)) if index.root_uri() == reference.uri => {
-                return Ok(Arc::clone(index));
+                match index.missing_object() {
+                    None => return Ok(Arc::clone(index)),
+                    Some(missing) => Some(missing.to_owned()),
+                }
             }
             Some(TermIndexSlot::Unusable { uri, failure }) if *uri == reference.uri => {
                 return Err(failure.clone().into());
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(missing) = gone {
+            return Err(Self::read_around(&mut slot, reference, missing));
         }
         match TermIndex::load(
             Arc::clone(&self.storage),
@@ -4149,7 +4436,25 @@ impl ManifestPartLoader {
         .await
         {
             Ok(index) => {
-                let mut index = index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks));
+                // A root a commit wrote after a read found one of its objects gone. Storage that
+                // cannot be asked leaves the root in use: a read through a gone object still
+                // fails and notes it, as the first read did.
+                match self
+                    .term_index_gone
+                    .still_gone(self.storage.as_ref(), index.root())
+                    .await
+                {
+                    Ok(Some(missing)) => {
+                        return Err(Self::read_around(&mut slot, reference, missing));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(root = %reference.uri, %error, "term index: could not ask storage about an object a read found gone; using the root");
+                    }
+                }
+                let mut index = index
+                    .with_tier_chunk_cache(Arc::clone(&self.tier_chunks))
+                    .noting_gone_in(self.term_index_gone.clone());
                 if self.keep == KeepBetweenQueries::Metadata {
                     index = index.without_promotion();
                 }
@@ -4159,6 +4464,13 @@ impl ManifestPartLoader {
             }
             Err(e) => {
                 if let Some(failure) = e.as_permanent() {
+                    if e.is_not_found() {
+                        warn!(
+                            root = %reference.uri,
+                            error = %e,
+                            "term index: the root is gone; queries read without the index until maintenance rebuilds it"
+                        );
+                    }
                     *slot = Some(TermIndexSlot::Unusable {
                         uri: reference.uri.clone(),
                         failure,
@@ -4167,6 +4479,27 @@ impl ManifestPartLoader {
                 Err(e)
             }
         }
+    }
+
+    /// Keep the root at `reference` as unusable for `missing`, an object of it
+    /// that is gone, so queries read without the index until maintenance
+    /// rebuilds it; the failure to hand back.
+    fn read_around(
+        slot: &mut Option<TermIndexSlot>,
+        reference: &RoutingRef,
+        missing: String,
+    ) -> TermIndexError {
+        warn!(
+            root = %reference.uri,
+            object = %missing,
+            "term index: an object the root names is gone; queries read without the index until maintenance rebuilds it"
+        );
+        let failure = PermanentLoadFailure::NotFound(missing);
+        *slot = Some(TermIndexSlot::Unusable {
+            uri: reference.uri.clone(),
+            failure: failure.clone(),
+        });
+        failure.into()
     }
 
     /// This loader reading no summaries sections: every part's superfiles read as unavailable.
@@ -4182,7 +4515,21 @@ impl ManifestPartLoader {
     /// on a miss the freshly-fetched bytes are written back to the
     /// cache (best-effort) before decoding.
     pub async fn load(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, self.prefer_routing).await
+        self.load_with_form(part_id, self.prefer_routing, self.statistics)
+            .await
+    }
+
+    /// [`Self::load`] without the part's summaries section, for a caller that
+    /// reads only which superfiles the part lists and where they are stored:
+    /// one GET instead of two, and no statistics decoded. The part's
+    /// superfiles read their statistics as unavailable, so it must not be
+    /// kept, served to a query or carried into a commit.
+    async fn load_without_statistics(
+        &self,
+        part_id: PartId,
+    ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
+        self.load_with_form(part_id, self.prefer_routing, false)
+            .await
     }
 
     /// [`Self::load`] forced to the FULL wire form (fp32 summaries intact)
@@ -4190,7 +4537,7 @@ impl ManifestPartLoader {
     /// centroid hydration reads full parts once even on consumers that
     /// open with routing siblings.
     pub async fn load_full(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, false).await
+        self.load_with_form(part_id, false, self.statistics).await
     }
 
     #[cfg_attr(
@@ -4210,6 +4557,7 @@ impl ManifestPartLoader {
         &self,
         part_id: PartId,
         prefer_routing: bool,
+        statistics: bool,
     ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
         let refs = self.refs(part_id)?;
         // Routing decode lands in the stripped in-memory shape; both forms
@@ -4222,7 +4570,13 @@ impl ManifestPartLoader {
         // The part and its summaries section are fetched together: the
         // list entry names both, so the section's round trip overlaps the
         // part's instead of following its decode.
-        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), self.section(refs));
+        let section = async {
+            match statistics {
+                true => self.section(refs).await,
+                false => Ok(None),
+            }
+        };
+        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), section);
         let mut part = parsed?;
         if part.part_id != part_id {
             return Err(ManifestLoadError::PartIdMismatch {
@@ -4230,7 +4584,7 @@ impl ManifestPartLoader {
                 decoded: part.part_id,
             });
         }
-        if !self.statistics && refs.summaries.is_some() {
+        if !statistics && refs.summaries.is_some() {
             mark_statistics_unavailable(&mut part);
             return Ok(Arc::new(part));
         }
