@@ -155,6 +155,7 @@ use crate::{
                 DEFAULT_SPILL_THRESHOLD_BYTES, FrozenLane, FrozenLanes, FtsBuilder, MAX_LANES,
                 Stretch, doc_lengths_entry_size, freeze_lanes,
             },
+            json_path::{JSON_PATH_TOKENIZER, listed_in_term_index},
         },
         reader::vector_layout_from_kv,
         vector::{
@@ -6022,11 +6023,14 @@ async fn write_superfile_terms(
     let Some(fts) = reader.fts() else {
         return Ok(());
     };
-    let mut columns: Vec<(Vec<u8>, String, FieldId)> = fts
+    // A `json_path` column lists only some of its terms (see
+    // `listed_in_term_index`), as the builder's own gathering does.
+    let mut columns: Vec<(Vec<u8>, String, FieldId, bool)> = fts
         .fts_columns_config()
         .filter_map(|c| {
             let id = legacy.resolve_stored(c.field_id, &c.name)?;
-            Some((id.term_key(""), c.name.clone(), id))
+            let json_path = c.tokenizer.name() == JSON_PATH_TOKENIZER;
+            Some((id.term_key(""), c.name.clone(), id, json_path))
         })
         .collect();
     columns.sort();
@@ -6037,7 +6041,7 @@ async fn write_superfile_terms(
             what: "term walk",
             source,
         })?;
-    for (_, column, column_id) in &columns {
+    for (_, column, column_id, json_path) in &columns {
         if let (Some(avgdl), Some(params)) =
             (fts.column_baked_avgdl(column), fts.column_params(column))
         {
@@ -6068,6 +6072,9 @@ async fn write_superfile_terms(
             let n_in_chunk = chunk.len();
             let last_term = chunk.last().map(|(term, _)| term.clone());
             for (term, fact) in chunk {
+                if *json_path && !listed_in_term_index(&term) {
+                    continue;
+                }
                 let term =
                     from_utf8(&term).map_err(|_| TermIndexError::Build("non-utf8 term".into()))?;
                 // A term the dictionary lists but no cursor could describe
@@ -18593,7 +18600,11 @@ mod tests {
         superfile::{
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
             builder::{FtsConfig, VectorConfig},
-            fts::reader::{Bm25SearchOptions, BoolMode},
+            fts::{
+                analysis::Analyzer,
+                json_path::{escaped_term, exists_term, string_term},
+                reader::{Bm25SearchOptions, BoolMode},
+            },
             vector::{
                 cell_posting,
                 distance::Metric,
@@ -18631,7 +18642,7 @@ mod tests {
             build_title_batch, decimal128_ids, default_supertable_options, distinct_unit_vectors,
             fault_storage::{FaultKind, FaultOp, FaultStorage},
         },
-        utils::nulls::test_support::distinct_buffer_bytes,
+        utils::{nulls::test_support::distinct_buffer_bytes, terms::KEY_SEPARATOR},
     };
 
     /// The name of the column a tightening schema document adds in
@@ -27074,17 +27085,24 @@ supertable:
     #[test]
     fn a_builder_gathered_contribution_is_the_reader_derived_one() {
         for positions in [false, true] {
-            gathered_matches_derived(positions);
+            gathered_matches_derived(positions, false);
         }
+        // A `json_path` column lists only some of its terms, the same ones
+        // either way.
+        gathered_matches_derived(false, true);
     }
 
     /// One run of the comparison, with the column's positions on or off:
     /// positions change which single-posting terms inline and give short
-    /// terms the positional form.
-    fn gathered_matches_derived(positions: bool) {
+    /// terms the positional form. With `json` the column is indexed by
+    /// `json_path` and each title is a JSON document holding the words.
+    fn gathered_matches_derived(positions: bool, json: bool) {
         const DOCS: usize = 300;
         const HEAD_DEPTH: usize = 64;
         let mut fts = FtsConfig::new("title");
+        if json {
+            fts = fts.analyzer(Analyzer::JsonPath);
+        }
         fts.positions = positions;
         let options =
             SupertableOptions::new(schema_id_title(), vec![fts], vec![]).expect("valid options");
@@ -27100,7 +27118,14 @@ supertable:
                 if i == 17 {
                     words.push("gamma");
                 }
-                words.join(" ")
+                let text = words.join(" ");
+                match json {
+                    true => format!(
+                        r#"{{"w":"{text}","n":{i},"tags":["t{}","esc\\n{i}"]}}"#,
+                        i % 3
+                    ),
+                    false => text,
+                }
             })
             .collect();
         let ids = Decimal128Array::from_iter_values((1..=DOCS as i128).collect::<Vec<_>>())
@@ -27157,6 +27182,37 @@ supertable:
             a == b,
             "positions {positions}: the gathered contribution is the derived one, byte for byte; first difference: {difference:?}"
         );
+        if json {
+            // Bare words and presence terms are listed; string values are not.
+            let terms: Vec<Vec<u8>> = term_index::contribution_keys(&gathered.path)
+                .expect("keys")
+                .into_iter()
+                .map(|key| {
+                    let at = key
+                        .iter()
+                        .position(|b| *b == KEY_SEPARATOR)
+                        .expect("separator");
+                    key[at + 1..].to_vec()
+                })
+                .collect();
+            assert!(
+                terms.iter().all(|t| listed_in_term_index(t)),
+                "only listed terms"
+            );
+            for term in [b"alpha".to_vec(), exists_term(".w").into_bytes()] {
+                assert!(
+                    terms.contains(&term),
+                    "{:?} is listed",
+                    String::from_utf8_lossy(&term)
+                );
+            }
+            for term in [string_term(".tags[]", "t1"), escaped_term(".tags[]")] {
+                assert!(
+                    !terms.contains(&term.into_bytes()),
+                    "a string value term is not listed"
+                );
+            }
+        }
     }
 
     /// The contribution a merge gathers as it writes the merged superfile

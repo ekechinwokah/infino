@@ -62,7 +62,7 @@ pub(crate) use build::{
     HeadSink, SliceFile, SliceSource, build_onto, scratch_dir, tier_path,
 };
 #[cfg(test)]
-pub(crate) use build::{Built, build, first_contribution_difference};
+pub(crate) use build::{Built, build, contribution_keys, first_contribution_difference};
 use build::{
     BuiltLayer, MERGE_RANGE_MIN_BYTES, SLICE_TARGET_BYTES, build_layer, merge_layers_into,
     rebase_run,
@@ -103,6 +103,7 @@ use crate::{
         fts::{
             bm25::BOUND_ROUNDING_SLACK,
             fuzzy_term::{FuzzyTerm, FuzzyWalker},
+            json_path::listed_in_term_index,
             reader::BoolMode,
         },
         lazy_source::RangeCoalescePlan,
@@ -3379,10 +3380,12 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Resident<K, V> {
 fn routable(leaf: &PruneLeaf, snapshot: &ManifestSnapshot) -> bool {
     match leaf {
         PruneLeaf::TermPresence { column, terms, .. } => {
-            !terms.is_empty() && snapshot.field_id(column).is_some()
+            !terms.is_empty() && snapshot.field_id(column).is_some() && all_listed(terms)
         }
         PruneLeaf::Prefix { column, prefix } => {
-            snapshot.field_id(column).is_some() && str::from_utf8(prefix).is_ok()
+            snapshot.field_id(column).is_some()
+                && str::from_utf8(prefix).is_ok()
+                && listed_in_term_index(prefix)
         }
         PruneLeaf::AnyOf(branches) => branches
             .iter()
@@ -3401,9 +3404,20 @@ fn term_leaf<'a>(
             column,
             terms,
             mode,
-        } if !terms.is_empty() => Some((snapshot.field_id(column)?, terms, *mode)),
+        } if !terms.is_empty() && all_listed(terms) => {
+            Some((snapshot.field_id(column)?, terms, *mode))
+        }
         _ => None,
     }
+}
+
+/// Whether the index lists every one of `terms` where a superfile holds
+/// it; a leaf naming one it may not list is not routed (see
+/// [`listed_in_term_index`]).
+fn all_listed(terms: &[String]) -> bool {
+    terms
+        .iter()
+        .all(|term| listed_in_term_index(term.as_bytes()))
 }
 
 /// `sets` joined under `mode`: their union for `Or`, their intersection
@@ -3600,14 +3614,14 @@ impl TermIndex {
                 column,
                 terms,
                 mode,
-            } if !terms.is_empty() => {
+            } if !terms.is_empty() && all_listed(terms) => {
                 let Some(column) = snapshot.field_id(column) else {
                     return Ok(None);
                 };
                 let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
                 self.route(column, &refs, *mode).await.map(Some)
             }
-            PruneLeaf::Prefix { column, prefix } => {
+            PruneLeaf::Prefix { column, prefix } if listed_in_term_index(prefix) => {
                 let Some(column) = snapshot.field_id(column) else {
                     return Ok(None);
                 };
