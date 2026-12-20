@@ -88,11 +88,11 @@ use tracing::{Instrument, Span, warn};
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
-        ConnectionMemoryBudget, LONGEST_REST, ROOM_WAIT, StatementMemory,
-        a_running_statement_accounts_for, collect_unless_stopped, hand_back_freed,
-        hand_back_freed_everywhere, handed_back_since, kept_covers, metered, over_process_limit,
-        over_process_limit_while_draining, process_limit, process_limit_exceeded,
-        process_over_limit, process_over_limit_after_hand_back, release_could_cover, release_kept,
+        ConnectionMemoryBudget, ROOM_WAIT, StatementMemory, a_running_statement_accounts_for,
+        collect_unless_stopped, hand_back_freed, hand_back_freed_everywhere, handed_back_since,
+        kept_covers, metered, over_process_limit, over_process_limit_while_draining, process_limit,
+        process_limit_exceeded, process_over_limit, process_over_limit_after_hand_back,
+        release_could_cover, release_kept,
         stop::{current as current_stop, stopping},
         stopped_lately, stopped_statements_hold, tolerance,
     },
@@ -454,7 +454,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
             limit,
             stopped_statements_hold,
             handed_back_since,
-            |kept, longest_rest| still_over_after_making_room(limit, kept, longest_rest),
+            |kept, last_try| still_over_after_making_room(limit, kept, last_try),
         )
         .await
     {
@@ -491,7 +491,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     let over = tokio::select! {
                         biased;
                         anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
-                        over = still_over_after_making_room(limit, Kept::MayGo, LONGEST_REST) => over,
+                        over = still_over_after_making_room(limit, Kept::MayGo, false) => over,
                         joined = &mut task => return finished(&running.0, joined),
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
@@ -598,7 +598,7 @@ async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
     limit: u64,
     draining: impl Fn() -> u64,
     handed_back_since: impl Fn(Instant) -> bool,
-    mut try_room: impl FnMut(Kept, Duration) -> F,
+    mut try_room: impl FnMut(Kept, bool) -> F,
 ) -> Option<u64> {
     let started = time::Instant::now();
     let (mut lowest, mut fell) = (draining(), started);
@@ -614,8 +614,7 @@ async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
             && over.is_some_and(|anon: u64| now >= anon.saturating_sub(limit));
         let last = waited >= ROOM_WAIT && !drains;
         let rests = !last || waiting_since.is_some_and(&handed_back_since);
-        let longest_rest = if rests { LONGEST_REST } else { Duration::ZERO };
-        let anon = try_room(mem::replace(&mut kept, Kept::Stays), longest_rest).await?;
+        let anon = try_room(mem::replace(&mut kept, Kept::Stays), !rests).await?;
         if last {
             return Some(anon);
         }
@@ -628,16 +627,10 @@ async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
 /// [`make_room`] through the hand-back every statement over the limit shares (see
 /// `memory::resident`): one at a time, off the runtime's workers, as returning gigabytes to the OS
 /// takes a while. Returns the process's memory if it is still over `limit`.
-async fn still_over_after_making_room(
-    limit: u64,
-    kept: Kept,
-    longest_rest: Duration,
-) -> Option<u64> {
+async fn still_over_after_making_room(limit: u64, kept: Kept, last_try: bool) -> Option<u64> {
     let kept_can_go = |anon| kept.may_go(anon - limit) && release_could_cover(anon - limit);
-    process_over_limit_after_hand_back(limit, longest_rest, kept_can_go, move || {
-        make_room(limit, kept)
-    })
-    .await
+    process_over_limit_after_hand_back(limit, last_try, kept_can_go, move || make_room(limit, kept))
+        .await
 }
 
 /// Whether making room may let go of what is kept between queries.
@@ -5867,20 +5860,20 @@ mod tests {
     #[tokio::test]
     async fn a_wait_for_room_ends_with_a_hand_back_however_slow_the_last() {
         for (handed_back, want) in [(false, 2), (true, 1)] {
-            let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+            let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false).holding_up_allocation();
             let purges = Arc::new(AtomicUsize::new(0));
             let over = still_over_after_waiting(
                 0,
                 || 0,
                 |_| handed_back,
-                |_, longest_rest| {
+                |_, last_try| {
                     let purges = Arc::clone(&purges);
                     let purge = move || {
                         purges.fetch_add(1, Ordering::Relaxed);
                         sleep(SLOW_PURGE);
                         (Some(OVER), SLOW_PURGE)
                     };
-                    hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
+                    hand_back.over_after(|| Some(OVER), last_try, |_| false, purge)
                 },
             )
             .await;
@@ -5916,16 +5909,15 @@ mod tests {
                 .last()
                 .is_some_and(|&at| at > then)
         };
-        let over =
-            still_over_after_waiting(OVER, draining, handed_back_since, |_, longest_rest| {
-                let purged = Arc::clone(&purged);
-                let purge = move || {
-                    purged.lock().expect("purged").push(Instant::now());
-                    (Some(OVER * 2), PURGE_TOOK)
-                };
-                hand_back.over_after(|| Some(OVER * 2), longest_rest, |_| false, purge)
-            })
-            .await;
+        let over = still_over_after_waiting(OVER, draining, handed_back_since, |_, last_try| {
+            let purged = Arc::clone(&purged);
+            let purge = move || {
+                purged.lock().expect("purged").push(Instant::now());
+                (Some(OVER * 2), PURGE_TOOK)
+            };
+            hand_back.over_after(|| Some(OVER * 2), last_try, |_| false, purge)
+        })
+        .await;
         assert_eq!(over, Some(OVER * 2), "refused once the drain is gone");
         let purged = purged.lock().expect("purged").clone();
         let waited = started.elapsed();
@@ -5970,7 +5962,7 @@ mod tests {
                     0,
                     || 0,
                     handed_back_since,
-                    |_, longest_rest| {
+                    |_, last_try| {
                         let purged = Arc::clone(purged);
                         let purge = move || {
                             let started = Instant::now();
@@ -5981,7 +5973,7 @@ mod tests {
                                 .push((started, Instant::now()));
                             (Some(OVER), PURGE)
                         };
-                        hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
+                        hand_back.over_after(|| Some(OVER), last_try, |_| false, purge)
                     },
                 )
                 .await
