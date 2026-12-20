@@ -53,6 +53,7 @@ pub(crate) mod options;
 mod retry;
 pub(crate) use retry::{hedged, stuck_after};
 pub mod s3;
+mod shared;
 #[cfg(test)]
 mod stalling_endpoint;
 
