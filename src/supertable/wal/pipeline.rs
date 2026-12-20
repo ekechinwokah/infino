@@ -77,7 +77,7 @@ use uuid::Uuid;
 
 use crate::{
     config::DEFAULT_STALE_SEAL_TIMEOUT_MS,
-    runtime_bridge::{bridge_sync_to_async, run_on_pool},
+    runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, run_on_pool},
     runtime_metrics::op_stats::{OpStatsCollector, timed_kernel},
     storage::{StorageError, StorageProvider},
     superfile::{
@@ -1303,7 +1303,7 @@ pub(crate) async fn land_update_tombstones(
     let lease_span = granted_lease_span(wal_doc);
     let landed = async {
         let (mut doc, etag) =
-            settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span).await?;
+            settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span, None).await?;
         // Persisted before the append, so the commit's stamps (read from the
         // settled targets) are the same on any replay.
         renew_lease(&mut doc, lease_span, Utc::now());
@@ -1426,6 +1426,18 @@ pub async fn run_tombstone_phase(
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
 ) -> Result<(TombstonePhaseOutcome, WalStateDoc, Etag), TombstonePhaseError> {
+    run_tombstone_phase_ahead(supertable, wal_store, wal_doc, wal_etag, None).await
+}
+
+/// [`run_tombstone_phase`] with its targets' coordinates looked up ahead,
+/// while the update's earlier steps ran (see [`resolve_ahead`]).
+pub(crate) async fn run_tombstone_phase_ahead(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+    wal_etag: &Etag,
+    ahead: Option<ResolvedAhead>,
+) -> Result<(TombstonePhaseOutcome, WalStateDoc, Etag), TombstonePhaseError> {
     // Pre-condition: state ↔ op-kind compatibility. The
     // tombstone phase only runs from `Appended` (UPDATE) or
     // `Intent` (DELETE); a `Complete` WAL is the idempotent
@@ -1450,7 +1462,7 @@ pub async fn run_tombstone_phase(
             return Err(TombstonePhaseError::InvalidPreState { op_kind, state });
         }
     }
-    do_tombstone_apply(supertable, wal_store, wal_doc, wal_etag).await
+    do_tombstone_apply(supertable, wal_store, wal_doc, wal_etag, ahead).await
 }
 
 /// Refuse a delete whose fence token a writer of a later epoch has passed,
@@ -1922,6 +1934,7 @@ async fn do_tombstone_apply(
     wal_store: &WalStore,
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
+    ahead: Option<ResolvedAhead>,
 ) -> Result<(TombstonePhaseOutcome, WalStateDoc, Etag), TombstonePhaseError> {
     let inner = supertable.inner();
     // Sampled before the loop starts moving `expires_at`: deriving the
@@ -1935,7 +1948,7 @@ async fn do_tombstone_apply(
         .map(|e| e.target_id.0)
         .collect();
     let (mut wal_cur, mut etag_cur) =
-        settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span).await?;
+        settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span, ahead).await?;
     // The superfiles this run landed bits in. For an update these bits came
     // after its append (an older engine appended first), so no stamp in the
     // manifest covers them yet.
@@ -2022,6 +2035,7 @@ async fn settle_targets(
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
     lease_span: Option<ChronoDuration>,
+    ahead: Option<ResolvedAhead>,
 ) -> Result<(WalStateDoc, Etag), TombstonePhaseError> {
     let inner = supertable.inner();
     if inner.options.storage.is_none() {
@@ -2037,6 +2051,7 @@ async fn settle_targets(
         &mut wal_cur,
         &mut etag_cur,
         lease_span,
+        ahead,
     )
     .await
     {
@@ -2063,6 +2078,7 @@ async fn tombstone_rounds(
     wal_cur: &mut WalStateDoc,
     etag_cur: &mut Etag,
     lease_span: Option<ChronoDuration>,
+    mut ahead: Option<ResolvedAhead>,
 ) -> Result<(), TombstonePhaseError> {
     let inner = supertable.inner();
     // Batched target loop. Every `Pending` entry is resolved in one
@@ -2110,8 +2126,14 @@ async fn tombstone_rounds(
         let pending_ids: Vec<RowId> = pending.iter().map(|(_, target_id)| *target_id).collect();
 
         // One manifest sweep for the whole pending set, instead of a
-        // manifest walk plus a full `_id`-column scan per target.
-        let resolved = resolve_all(inner, &pending_ids).await?;
+        // manifest walk plus a full `_id`-column scan per target. The
+        // first round takes the lookup made ahead for this same set, when
+        // there is one; a later round's set was sent back by a seal and is
+        // looked up again.
+        let resolved = match ahead.take() {
+            Some(ahead) if ahead.covers(&pending_ids) => ahead.hits().await?,
+            _ => resolve_all(inner, &pending_ids).await?,
+        };
 
         let mut doc_ids_in_superfile_map = HashMap::<Uuid, Vec<(u32, usize)>>::new();
         for &(idx, target_id) in &pending {
@@ -2251,6 +2273,7 @@ async fn tombstone_rounds(
 /// 1. Persist the settled targets. A crash or lost write before this costs
 ///    their resolve work, not their durability — the sidecar bits are down,
 ///    and replay re-resolves entries still marked `Pending` idempotently.
+///    So it runs beside step 2 rather than before it.
 /// 2. Stamp the touched superfiles' tombstone seqs into the manifest, so
 ///    readers — this process's own cache included — learn the sidecars
 ///    changed. Re-stamping on a replay is harmless (one extra seq bump).
@@ -2272,7 +2295,6 @@ async fn finish_retired(
 ) -> Result<(WalStateDoc, Etag), TombstonePhaseError> {
     let mut doc = settled.clone();
     renew_lease(&mut doc, lease_span, Utc::now());
-    let mut etag = wal_store.update_with_etag(doc.wal_id, etag, &doc).await?;
 
     let touched: Vec<Uuid> = {
         let mut ids: Vec<Uuid> = doc
@@ -2294,12 +2316,20 @@ async fn finish_retired(
         OpKind::Delete => touched,
         OpKind::Update => update_stamps_owed(inner, &doc, &touched, landed_now),
     };
-    let stamped = match owed.is_empty() {
-        true => Vec::new(),
-        false => stamp_tombstone_seqs(inner, &owed)
-            .await
-            .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?,
+    let stamp = async {
+        match owed.is_empty() {
+            true => Ok(Vec::new()),
+            false => stamp_tombstone_seqs(inner, &owed)
+                .await
+                .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e))),
+        }
     };
+    let (written, stamped) =
+        tokio::join!(wal_store.update_with_etag(doc.wal_id, etag, &doc), stamp);
+    // The stamp's failure first: a frozen table refused it, and its rows
+    // were then not retired, whatever became of the state write.
+    let stamped = stamped?;
+    let mut etag = written?;
 
     // The sidecars are read for the stamped seqs beside the steps that
     // finish the WAL: the capture only fills the cache, and the mutations of
@@ -2437,6 +2467,73 @@ fn update_stamps_owed(
                     .is_none_or(|&seq| seq < born)
         })
         .collect()
+}
+
+/// The coordinates of an update's pending targets, looked up on a task of
+/// its own while the update's earlier steps run (see [`resolve_ahead`]).
+pub(crate) struct ResolvedAhead {
+    targets: Vec<i128>,
+    found: tokio::sync::oneshot::Receiver<Result<HashMap<RowId, (Uuid, u32)>, TombstonePhaseError>>,
+}
+
+impl ResolvedAhead {
+    /// Whether it was looked up for exactly `pending`.
+    fn covers(&self, pending: &[RowId]) -> bool {
+        sorted_targets(pending.iter().copied()) == self.targets
+    }
+
+    async fn hits(self) -> Result<HashMap<RowId, (Uuid, u32)>, TombstonePhaseError> {
+        self.found
+            .await
+            .map_err(|_| TombstonePhaseError::IdLookupFailed {
+                targets: id_window_label(&self.targets),
+                message: "the lookup's thread stopped without an answer".to_string(),
+            })?
+    }
+}
+
+fn sorted_targets(targets: impl Iterator<Item = RowId>) -> Vec<i128> {
+    let mut ids: Vec<i128> = targets.map(|t| t.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Start looking up where update `wal_doc`'s pending targets are, for its
+/// tombstone phase to take, when the update publishes its replacement rows
+/// before it retires the old ones (see [`publishes_before_retiring`]). The
+/// targets are known once the WAL is built, and the lookup is a read: run
+/// beside the WAL writes and the append, it is not a round of its own
+/// after them. Coordinates from a manifest a merge has since replaced are
+/// what a lookup made just before the bits land can meet too: the merge
+/// seals the old superfile's sidecar, and the sealed round looks its
+/// targets up again.
+pub(crate) fn resolve_ahead(
+    supertable: &Supertable,
+    wal_doc: &WalStateDoc,
+) -> Option<ResolvedAhead> {
+    if !publishes_before_retiring(wal_doc) {
+        return None;
+    }
+    let pending: Vec<RowId> = wal_doc
+        .tombstone_progress
+        .iter()
+        .filter(|e| e.outcome == TombstoneOutcome::Pending)
+        .map(|e| e.target_id)
+        .collect();
+    if pending.is_empty() {
+        return None;
+    }
+    let inner = Arc::clone(supertable.inner());
+    let runtime = supertable.query_runtime();
+    let targets = sorted_targets(pending.iter().copied());
+    let (send, found) = tokio::sync::oneshot::channel();
+    // Driven on a thread of its own as the update's drive is, from a caller's
+    // thread: the lookup blocks on its reads.
+    std::thread::spawn(move || {
+        let _ = send.send(runtime.block_on(resolve_all(&inner, &pending)));
+    });
+    Some(ResolvedAhead { targets, found })
 }
 
 /// Resolve every `target_id` of one mutation against the current
