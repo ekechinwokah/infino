@@ -700,7 +700,7 @@ impl FtsReader {
                 (Some(bytes), fetched)
             }
         };
-        let slots = self
+        let cursors: Vec<TermCursor> = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,

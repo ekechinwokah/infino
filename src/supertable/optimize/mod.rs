@@ -203,7 +203,7 @@ impl Supertable {
                  later optimize republishes"
             );
         }
-        Ok(())
+        upgrade_failure.map_or(Ok(()), Err)
     }
 
     /// The gc steps of [`Self::optimize`]: the storage sweep, then the WAL
@@ -221,6 +221,6 @@ impl Supertable {
                 Err(e) => return Err(OptimizeError::WalGc(e)),
             }
         }
-        upgrade_failure.map_or(Ok(()), Err)
+        Ok(())
     }
 }

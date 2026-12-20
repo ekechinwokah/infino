@@ -387,6 +387,7 @@ fn graft(
                     },
                     vec![],
                     None,
+                    None,
                 )
                 .await;
                 match committed {
@@ -474,7 +475,7 @@ async fn splice_term_index(
         dst.inner(),
         storage,
         "term-index graft",
-        |old: Arc<ManifestSnapshot>| {
+        |old: Arc<ManifestSnapshot>, _| {
             let spliced = &spliced;
             async move {
                 spliced.store(false, Ordering::Relaxed);
@@ -519,7 +520,7 @@ fn freeze(table: &Supertable) -> Result<MergeFreeze, InfinoError> {
         frozen_ms: now_ms(),
     };
     table.block_on_query(async {
-        stamp_with_retries(inner, &storage, "merge freeze", |old| async move {
+        stamp_with_retries(inner, &storage, "merge freeze", |old, _| async move {
             // Checked on the manifest the freeze replaces, so a delete that
             // stamps first refuses the freeze, and one that stamps after
             // finds the table frozen and is refused itself.
